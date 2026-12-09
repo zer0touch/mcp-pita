@@ -1,0 +1,302 @@
+// Package models defines the core domain types, filters, and helpers for mcp-pita.
+package models
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"hash"
+	"sort"
+	"strings"
+	"time"
+)
+
+// TransportType identifies how an MCP server communicates with a client harness.
+type TransportType string
+
+const (
+	TransportStdio TransportType = "stdio"
+	TransportHTTP  TransportType = "http"
+	TransportSSE   TransportType = "sse"
+)
+
+// Scope identifies whether an installation targets a user-global or project-local config.
+type Scope string
+
+const (
+	ScopeGlobal  Scope = "global"
+	ScopeProject Scope = "project"
+)
+
+// ValidationStatus represents the security validation verdict for a skill or item.
+type ValidationStatus string
+
+const (
+	StatusPass    ValidationStatus = "pass"
+	StatusWarn    ValidationStatus = "warn"
+	StatusFail    ValidationStatus = "fail"
+	StatusPending ValidationStatus = "pending"
+)
+
+// Severity indicates the impact level of a validation finding.
+type Severity string
+
+const (
+	SeverityCritical Severity = "critical"
+	SeverityHigh     Severity = "high"
+	SeverityMedium   Severity = "medium"
+	SeverityLow      Severity = "low"
+)
+
+// MCPServer represents a managed Model Context Protocol server definition.
+type MCPServer struct {
+	ID          string            `json:"id"`
+	Slug        string            `json:"slug"`
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Transport   TransportType     `json:"transport"`
+	Command     string            `json:"command,omitempty"`
+	Args        []string          `json:"args,omitempty"`
+	URL         string            `json:"url,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	Cwd         string            `json:"cwd,omitempty"`
+	Tags        []string          `json:"tags,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Validated   bool              `json:"validated"`
+	Validation  *ValidationReport `json:"validation,omitempty"`
+	Shareable   bool              `json:"shareable"`
+	CreatedAt   time.Time         `json:"created_at"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+}
+
+// Skill represents a reusable agent skill package with optional auxiliary files.
+type Skill struct {
+	ID               string            `json:"id"`
+	Slug             string            `json:"slug"`
+	Name             string            `json:"name"`
+	Description      string            `json:"description,omitempty"`
+	Version          string            `json:"version,omitempty"`
+	Author           string            `json:"author,omitempty"`
+	Content          string            `json:"content"`
+	Files            map[string]string `json:"files,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	Source           string            `json:"source,omitempty"`
+	SHA256           string            `json:"sha256"`
+	ValidationStatus ValidationStatus  `json:"validation_status"`
+	RiskScore        int               `json:"risk_score"`
+	Validation       *ValidationReport `json:"validation,omitempty"`
+	Shareable        bool              `json:"shareable"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+}
+
+// ValidationFinding describes a single rule match raised during skill or config scanning.
+type ValidationFinding struct {
+	RuleID      string   `json:"rule_id"`
+	Category    string   `json:"category"`
+	Severity    Severity `json:"severity"`
+	Title       string   `json:"title"`
+	Message     string   `json:"message"`
+	File        string   `json:"file,omitempty"`
+	Line        int      `json:"line,omitempty"`
+	Match       string   `json:"match,omitempty"`
+	Remediation string   `json:"remediation,omitempty"`
+}
+
+// ValidationReport summarizes all security and policy findings for a scanned item.
+type ValidationReport struct {
+	Status       ValidationStatus    `json:"status"`
+	RiskScore    int                 `json:"risk_score"`
+	Summary      string              `json:"summary"`
+	Findings     []ValidationFinding `json:"findings"`
+	CheckedRules int                 `json:"checked_rules"`
+	ScannedAt    time.Time           `json:"scanned_at"`
+}
+
+// Installation tracks an MCP server or skill deployed to a specific coding harness.
+type Installation struct {
+	ID            string    `json:"id"`
+	ItemType      string    `json:"item_type"`
+	ItemSlug      string    `json:"item_slug"`
+	HarnessID     string    `json:"harness_id"`
+	Scope         Scope     `json:"scope"`
+	ProjectPath   string    `json:"project_path,omitempty"`
+	TargetPath    string    `json:"target_path"`
+	InstalledHash string    `json:"installed_hash,omitempty"`
+	InstalledAt   time.Time `json:"installed_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// ApplyResult records the outcome of applying or removing an item for one harness target.
+type ApplyResult struct {
+	HarnessID   string `json:"harness_id"`
+	HarnessName string `json:"harness_name"`
+	Scope       Scope  `json:"scope"`
+	TargetPath  string `json:"target_path"`
+	Action      string `json:"action"`
+	Error       string `json:"error,omitempty"`
+}
+
+// SyncPeer represents a remote mcp-pita node configured for catalogue synchronization.
+type SyncPeer struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	URL        string     `json:"url"`
+	APIToken   string     `json:"-"`
+	HasToken   bool       `json:"has_token"`
+	AutoSync   bool       `json:"auto_sync"`
+	LastSyncAt *time.Time `json:"last_sync_at,omitempty"`
+	LastStatus string     `json:"last_status,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// AuditEntry captures an append-only audit log event for catalogue and sync operations.
+type AuditEntry struct {
+	ID        int64     `json:"id"`
+	Action    string    `json:"action"`
+	Target    string    `json:"target"`
+	Details   string    `json:"details,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// HarnessInfo describes a supported AI coding harness and its detected config locations.
+type HarnessInfo struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Vendor           string   `json:"vendor"`
+	ConfigFormat     string   `json:"config_format"`
+	SupportsGlobal   bool     `json:"supports_global"`
+	SupportsProject  bool     `json:"supports_project"`
+	SupportsSkills   bool     `json:"supports_skills"`
+	GlobalMCPPath    string   `json:"global_mcp_path,omitempty"`
+	ProjectMCPPath   string   `json:"project_mcp_path,omitempty"`
+	GlobalSkillsDir  string   `json:"global_skills_dir,omitempty"`
+	ProjectSkillsDir string   `json:"project_skills_dir,omitempty"`
+	DetectedGlobal   bool     `json:"detected_global"`
+	DetectedProject  bool     `json:"detected_project"`
+	ProjectMarkers   []string `json:"project_markers,omitempty"`
+}
+
+// CatalogueBundle is the portable payload exchanged between mcp-pita peers.
+type CatalogueBundle struct {
+	Version     string      `json:"version"`
+	NodeName    string      `json:"node_name"`
+	GeneratedAt time.Time   `json:"generated_at"`
+	MCPServers  []MCPServer `json:"mcp_servers"`
+	Skills      []Skill     `json:"skills"`
+}
+
+// RejectedSkill describes a skill refused during peer synchronization.
+type RejectedSkill struct {
+	Slug      string           `json:"slug"`
+	Reason    string           `json:"reason"`
+	RiskScore int              `json:"risk_score"`
+	Status    ValidationStatus `json:"status"`
+}
+
+// SyncResult summarizes changes and rejections from syncing with a single peer.
+type SyncResult struct {
+	PeerURL        string          `json:"peer_url"`
+	MCPsAdded      int             `json:"mcps_added"`
+	MCPsUpdated    int             `json:"mcps_updated"`
+	SkillsAdded    int             `json:"skills_added"`
+	SkillsUpdated  int             `json:"skills_updated"`
+	SkillsRejected []RejectedSkill `json:"skills_rejected,omitempty"`
+	Errors         []string        `json:"errors,omitempty"`
+	SyncedAt       time.Time       `json:"synced_at"`
+}
+
+// CatalogueStats holds aggregate counts displayed in dashboards and CLI summaries.
+type CatalogueStats struct {
+	TotalMCPs          int `json:"total_mcps"`
+	ValidatedMCPs      int `json:"validated_mcps"`
+	ShareableMCPs      int `json:"shareable_mcps"`
+	TotalSkills        int `json:"total_skills"`
+	PassedSkills       int `json:"passed_skills"`
+	WarnSkills         int `json:"warn_skills"`
+	FailedSkills       int `json:"failed_skills"`
+	ShareableSkills    int `json:"shareable_skills"`
+	TotalInstallations int `json:"total_installations"`
+	TotalPeers         int `json:"total_peers"`
+}
+
+// MCPFilter filters MCPServer queries in the store.
+type MCPFilter struct {
+	Query         string        `json:"query,omitempty"`
+	Tag           string        `json:"tag,omitempty"`
+	Transport     TransportType `json:"transport,omitempty"`
+	ValidatedOnly bool          `json:"validated_only,omitempty"`
+	ShareableOnly bool          `json:"shareable_only,omitempty"`
+}
+
+// SkillFilter filters Skill queries in the store.
+type SkillFilter struct {
+	Query         string           `json:"query,omitempty"`
+	Tag           string           `json:"tag,omitempty"`
+	Status        ValidationStatus `json:"status,omitempty"`
+	ShareableOnly bool             `json:"shareable_only,omitempty"`
+	ValidatedOnly bool             `json:"validated_only,omitempty"`
+}
+
+// InstallFilter filters Installation queries in the store.
+type InstallFilter struct {
+	ItemType    string `json:"item_type,omitempty"`
+	ItemSlug    string `json:"item_slug,omitempty"`
+	HarnessID   string `json:"harness_id,omitempty"`
+	Scope       Scope  `json:"scope,omitempty"`
+	ProjectPath string `json:"project_path,omitempty"`
+}
+
+// NormalizeSlug converts an arbitrary identifier into a lowercase hyphenated slug.
+func NormalizeSlug(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+
+	prevDash := false
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+			prevDash = false
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+			prevDash = false
+		default:
+			if !prevDash && b.Len() > 0 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+
+	return strings.TrimRight(b.String(), "-")
+}
+
+// ComputeSkillSHA256 computes a deterministic SHA256 hex digest over skill content
+// and sorted auxiliary file entries using length-prefixed framing to prevent collisions.
+func ComputeSkillSHA256(content string, files map[string]string) string {
+	h := sha256.New()
+	writeFramedField(h, "content", content)
+
+	if len(files) > 0 {
+		keys := make([]string, 0, len(files))
+		for k := range files {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		for _, k := range keys {
+			writeFramedField(h, "file-key", k)
+			writeFramedField(h, "file-val", files[k])
+		}
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeFramedField(h hash.Hash, label, value string) {
+	_, _ = fmt.Fprintf(h, "%s:%d:", label, len(value))
+	_, _ = h.Write([]byte(value))
+	_, _ = h.Write([]byte{'\n'})
+}

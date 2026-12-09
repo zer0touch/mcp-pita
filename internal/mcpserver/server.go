@@ -1,0 +1,1188 @@
+// Package mcpserver implements a Model Context Protocol (MCP) JSON-RPC 2.0 server
+// over Streamable HTTP (/mcp, /mcp/sse) and line-delimited stdio transports.
+package mcpserver
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/zer0touch/mcp-pita/internal/harness"
+	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/store"
+	"github.com/zer0touch/mcp-pita/internal/validator"
+)
+
+const (
+	// ProtocolVersionLatest is the newest MCP protocol version supported by this server.
+	ProtocolVersionLatest = "2025-03-26"
+	// ProtocolVersion2024 is the baseline MCP protocol version supported by this server.
+	ProtocolVersion2024 = "2024-11-05"
+
+	maxRPCBodyBytes      = 4 << 20 // 4 MiB
+	maxBatchSize         = 128
+	sseKeepaliveInterval = 15 * time.Second
+
+	errCodeParseError     = -32700
+	errCodeInvalidRequest = -32600
+	errCodeMethodNotFound = -32601
+	errCodeInvalidParams  = -32602
+	errCodeInternalError  = -32603
+	errCodeResourceNotFnd = -32002
+)
+
+// Config configures an MCP Server instance.
+type Config struct {
+	Store             *store.Store
+	Registry          *harness.Registry
+	Version           string
+	AllowInstall      bool
+	DefaultProjectDir string
+}
+
+// Server exposes validated MCP servers, validated skills, and harness management
+// via the Model Context Protocol (JSON-RPC 2.0) over HTTP/SSE and stdio.
+type Server struct {
+	cfg               Config
+	keepaliveInterval time.Duration
+}
+
+// New constructs an MCP Server from cfg.
+func New(cfg Config) *Server {
+	if cfg.Registry == nil {
+		cfg.Registry = harness.NewDefaultRegistry()
+	}
+	if strings.TrimSpace(cfg.Version) == "" {
+		cfg.Version = "dev"
+	}
+	return &Server{
+		cfg:               cfg,
+		keepaliveInterval: sseKeepaliveInterval,
+	}
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any
+	Error   *rpcError
+}
+
+// MarshalJSON ensures JSON-RPC 2.0 mutual exclusivity between result and error
+// while preserving empty objects such as {} for ping results.
+func (r rpcResponse) MarshalJSON() ([]byte, error) {
+	id := normalizeResponseID(r.ID)
+	if r.Error != nil {
+		wire := struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Error   *rpcError       `json:"error"`
+		}{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   r.Error,
+		}
+		return marshalJSONNoEscape(wire)
+	}
+	wire := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
+	}{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  r.Result,
+	}
+	return marshalJSONNoEscape(wire)
+}
+
+// ToolDefinition describes an advertised MCP tool and its JSON Schema parameters.
+type ToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// ResourceDefinition describes an advertised MCP resource URI.
+type ResourceDefinition struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MimeType    string `json:"mimeType,omitempty"`
+}
+
+// ToolContent represents a single content block returned by tools/call.
+type ToolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// CallToolResult is the MCP response envelope returned by tools/call.
+type CallToolResult struct {
+	Content []ToolContent `json:"content"`
+	IsError bool          `json:"isError"`
+}
+
+// ServeHTTP handles MCP Streamable HTTP and SSE requests (POST, GET, DELETE).
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		s.handleHTTPPost(w, r)
+	case http.MethodGet:
+		s.handleHTTPGetSSE(w, r)
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodOptions:
+		w.Header().Set("Allow", "GET, POST, DELETE, OPTIONS")
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Header().Set("Allow", "GET, POST, DELETE, OPTIONS")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleHTTPPost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRPCBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONRPCStatus(w, http.StatusRequestEntityTooLarge, errorResponse(nil, errCodeInvalidRequest, "request body too large"))
+			return
+		}
+		writeJSONRPCStatus(w, http.StatusBadRequest, errorResponse(nil, errCodeParseError, "failed to read request body"))
+		return
+	}
+
+	payload, isNotif, status := s.processJSONPayload(r.Context(), body)
+	if isNotif {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeRawJSONStatus(w, status, payload)
+}
+
+func (s *Server) handleHTTPGetSSE(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := io.WriteString(w, "event: endpoint\ndata: /mcp\n\n"); err != nil {
+		return
+	}
+	flusher, hasFlusher := w.(http.Flusher)
+	if hasFlusher {
+		flusher.Flush()
+	}
+
+	interval := s.keepaliveInterval
+	if interval <= 0 {
+		interval = sseKeepaliveInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			if hasFlusher {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+type stdioLine struct {
+	data []byte
+	err  error
+}
+
+// ServeStdio reads line-delimited JSON-RPC 2.0 messages from r and writes JSON-RPC
+// responses to w until EOF or ctx cancellation.
+func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	lines := make(chan stdioLine)
+	go func() {
+		defer close(lines)
+		reader := bufio.NewReader(r)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				select {
+				case lines <- stdioLine{data: line}:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					select {
+					case lines <- stdioLine{err: err}:
+					case <-ctx.Done():
+					}
+				}
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msg, ok := <-lines:
+			if !ok {
+				return nil
+			}
+			if msg.err != nil {
+				return msg.err
+			}
+
+			trimmed := bytes.TrimSpace(msg.data)
+			if len(trimmed) == 0 {
+				continue
+			}
+			if len(trimmed) > maxRPCBodyBytes {
+				respBytes, err := marshalJSONNoEscape(errorResponse(nil, errCodeInvalidRequest, "request line exceeds max size"))
+				if err != nil {
+					return err
+				}
+				if err := writeLine(w, respBytes); err != nil {
+					return err
+				}
+				continue
+			}
+
+			payload, isNotif, _ := s.processJSONPayload(ctx, trimmed)
+			if isNotif {
+				continue
+			}
+			if err := writeLine(w, payload); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func writeLine(w io.Writer, data []byte) error {
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) processJSONPayload(ctx context.Context, raw []byte) (payload []byte, isNotification bool, httpStatus int) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		b, _ := marshalJSONNoEscape(errorResponse(nil, errCodeParseError, "invalid JSON payload"))
+		return b, false, http.StatusBadRequest
+	}
+
+	if trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			b, _ := marshalJSONNoEscape(errorResponse(nil, errCodeParseError, "invalid JSON-RPC batch"))
+			return b, false, http.StatusBadRequest
+		}
+		if len(batch) == 0 || len(batch) > maxBatchSize {
+			b, _ := marshalJSONNoEscape(errorResponse(nil, errCodeInvalidRequest, "JSON-RPC batch must contain between 1 and 128 items"))
+			return b, false, http.StatusBadRequest
+		}
+
+		responses := make([]rpcResponse, 0, len(batch))
+		for _, item := range batch {
+			if resp, hasResp := s.handleSingleRaw(ctx, item); hasResp {
+				responses = append(responses, resp)
+			}
+		}
+		if len(responses) == 0 {
+			return nil, true, http.StatusAccepted
+		}
+		b, err := marshalJSONNoEscape(responses)
+		if err != nil {
+			errResp, _ := marshalJSONNoEscape(errorResponse(nil, errCodeInternalError, "failed to encode response"))
+			return errResp, false, http.StatusInternalServerError
+		}
+		return b, false, http.StatusOK
+	}
+
+	if trimmed[0] != '{' {
+		b, _ := marshalJSONNoEscape(errorResponse(nil, errCodeInvalidRequest, "JSON-RPC request must be an object or array"))
+		return b, false, http.StatusBadRequest
+	}
+
+	resp, hasResp := s.handleSingleRaw(ctx, trimmed)
+	if !hasResp {
+		return nil, true, http.StatusAccepted
+	}
+	b, err := marshalJSONNoEscape(resp)
+	if err != nil {
+		errResp, _ := marshalJSONNoEscape(errorResponse(nil, errCodeInternalError, "failed to encode response"))
+		return errResp, false, http.StatusInternalServerError
+	}
+	return b, false, http.StatusOK
+}
+
+func (s *Server) handleSingleRaw(ctx context.Context, raw json.RawMessage) (rpcResponse, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errorResponse(nil, errCodeInvalidRequest, "JSON-RPC request must be a JSON object"), true
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		return errorResponse(extractRawID(trimmed), errCodeInvalidRequest, "malformed JSON-RPC request"), true
+	}
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		return errorResponse(req.ID, errCodeInvalidRequest, "invalid JSON-RPC 2.0 envelope: jsonrpc=\"2.0\" and non-empty method are required"), true
+	}
+	if !isValidIDToken(req.ID) {
+		return errorResponse(nil, errCodeInvalidRequest, "invalid JSON-RPC request id"), true
+	}
+
+	if isNotificationRequest(req) {
+		return rpcResponse{}, false
+	}
+
+	result, rpcErr := s.dispatchMethod(ctx, req.Method, req.Params)
+	if rpcErr != nil {
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   rpcErr,
+		}, true
+	}
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  result,
+	}, true
+}
+
+func isNotificationRequest(req rpcRequest) bool {
+	if req.Method == "notifications/initialized" {
+		return true
+	}
+	id := bytes.TrimSpace(req.ID)
+	if len(id) == 0 {
+		return true
+	}
+	if strings.HasPrefix(req.Method, "notifications/") && bytes.Equal(id, []byte("null")) {
+		return true
+	}
+	return false
+}
+
+func isValidIDToken(id json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 {
+		return true
+	}
+	switch trimmed[0] {
+	case '{', '[':
+		return false
+	default:
+		return true
+	}
+}
+
+func extractRawID(raw []byte) json.RawMessage {
+	var probe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil || !isValidIDToken(probe.ID) {
+		return nil
+	}
+	return probe.ID
+}
+
+func normalizeResponseID(id json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 || !isValidIDToken(trimmed) {
+		return json.RawMessage("null")
+	}
+	return trimmed
+}
+
+func errorResponse(id json.RawMessage, code int, msg string) rpcResponse {
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcError{
+			Code:    code,
+			Message: msg,
+		},
+	}
+}
+
+func (s *Server) dispatchMethod(ctx context.Context, method string, rawParams json.RawMessage) (any, *rpcError) {
+	switch method {
+	case "initialize":
+		return s.handleInitialize(rawParams)
+	case "ping":
+		return map[string]any{}, nil
+	case "tools/list":
+		return map[string]any{"tools": s.toolDefinitions()}, nil
+	case "tools/call":
+		return s.handleToolsCall(ctx, rawParams)
+	case "resources/list":
+		return map[string]any{"resources": s.resourceDefinitions()}, nil
+	case "resources/read":
+		return s.handleResourcesRead(ctx, rawParams)
+	default:
+		return nil, &rpcError{
+			Code:    errCodeMethodNotFound,
+			Message: fmt.Sprintf("method not found: %s", method),
+		}
+	}
+}
+
+func (s *Server) handleInitialize(rawParams json.RawMessage) (any, *rpcError) {
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := decodeOptionalParams(rawParams, &params); err != nil {
+		return nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
+	}
+
+	proto := ProtocolVersion2024
+	switch strings.TrimSpace(params.ProtocolVersion) {
+	case ProtocolVersionLatest:
+		proto = ProtocolVersionLatest
+	case ProtocolVersion2024:
+		proto = ProtocolVersion2024
+	}
+
+	return map[string]any{
+		"protocolVersion": proto,
+		"capabilities": map[string]any{
+			"tools":     map[string]any{},
+			"resources": map[string]any{},
+		},
+		"serverInfo": map[string]any{
+			"name":    "mcp-pita",
+			"version": s.cfg.Version,
+		},
+	}, nil
+}
+
+func (s *Server) resourceDefinitions() []ResourceDefinition {
+	return []ResourceDefinition{
+		{
+			URI:         "pita://catalogue/mcps",
+			Name:        "Validated MCP Servers",
+			Description: "Validated and secret-redacted MCP server definitions.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "pita://catalogue/skills",
+			Name:        "Validated Agent Skills",
+			Description: "Validated agent skills (pass or warn status only; fail and pending excluded).",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "pita://harnesses",
+			Name:        "Supported Coding Harnesses",
+			Description: "Supported AI coding harnesses and detected configuration paths.",
+			MimeType:    "application/json",
+		},
+	}
+}
+
+func (s *Server) handleResourcesRead(ctx context.Context, rawParams json.RawMessage) (any, *rpcError) {
+	var params struct {
+		URI string `json:"uri"`
+	}
+	if err := decodeRequiredParams(rawParams, &params); err != nil {
+		return nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
+	}
+
+	uri := strings.TrimSpace(params.URI)
+	if uri == "" {
+		return nil, &rpcError{Code: errCodeInvalidParams, Message: "resource uri is required"}
+	}
+
+	var payload any
+	switch uri {
+	case "pita://catalogue/mcps":
+		if s.cfg.Store == nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: "store is not configured"}
+		}
+		mcps, err := s.listRedactedValidatedMCPs(ctx, models.MCPFilter{ValidatedOnly: true})
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = mcps
+
+	case "pita://catalogue/skills":
+		if s.cfg.Store == nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: "store is not configured"}
+		}
+		skills, err := s.listSafeValidatedSkills(ctx, models.SkillFilter{ValidatedOnly: true})
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = skills
+
+	case "pita://harnesses":
+		payload = s.cfg.Registry.List(s.cfg.DefaultProjectDir)
+
+	default:
+		return nil, &rpcError{Code: errCodeResourceNotFnd, Message: fmt.Sprintf("resource not found: %s", uri)}
+	}
+
+	encoded, err := marshalJSONPrettyNoEscape(payload)
+	if err != nil {
+		return nil, &rpcError{Code: errCodeInternalError, Message: fmt.Sprintf("encode resource %s: %v", uri, err)}
+	}
+
+	return map[string]any{
+		"contents": []map[string]any{
+			{
+				"uri":      uri,
+				"mimeType": "application/json",
+				"text":     string(encoded),
+			},
+		},
+	}, nil
+}
+
+func (s *Server) toolDefinitions() []ToolDefinition {
+	tools := []ToolDefinition{
+		{
+			Name:        "search_validated_mcps",
+			Description: "Search validated MCP servers in the catalogue with secret values automatically redacted.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":     map[string]any{"type": "string", "description": "Substring filter on slug, name, or description."},
+					"tag":       map[string]any{"type": "string", "description": "Filter by tag."},
+					"transport": map[string]any{"type": "string", "enum": []string{"stdio", "http", "sse"}, "description": "Filter by transport."},
+				},
+			},
+		},
+		{
+			Name:        "get_mcp_config",
+			Description: "Fetch a single validated MCP server (secret-redacted), optionally rendered for a specific coding harness.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"slug":    map[string]any{"type": "string", "description": "MCP server slug."},
+					"harness": map[string]any{"type": "string", "description": "Optional target harness ID for config snippet rendering."},
+				},
+				"required": []string{"slug"},
+			},
+		},
+		{
+			Name:        "search_validated_skills",
+			Description: "Search validated skills (pass or warn only; fail and pending skills are never returned).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Substring filter on slug, name, or description."},
+					"tag":   map[string]any{"type": "string", "description": "Filter by tag."},
+				},
+			},
+		},
+		{
+			Name:        "get_validated_skill",
+			Description: "Retrieve a validated skill's full content, files, SHA256 digest, and validation report. Refuses fail or pending skills.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"slug": map[string]any{"type": "string", "description": "Skill slug."},
+				},
+			},
+		},
+		{
+			Name:        "validate_skill_content",
+			Description: "Run the static security & data-harvesting scanner on candidate SKILL.md content and auxiliary files.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"slug":    map[string]any{"type": "string", "description": "Skill slug."},
+					"name":    map[string]any{"type": "string", "description": "Skill display name."},
+					"content": map[string]any{"type": "string", "description": "SKILL.md content."},
+					"files":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of relative auxiliary file paths to contents."},
+				},
+			},
+		},
+		{
+			Name:        "list_supported_harnesses",
+			Description: "List all supported AI coding harnesses and their config/skills paths and detection state.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_dir": map[string]any{"type": "string", "description": "Optional project directory for project-level path/marker checks."},
+				},
+			},
+		},
+		{
+			Name:        "detect_project_harnesses",
+			Description: "Detect which AI coding harnesses are configured in a project directory.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_dir": map[string]any{"type": "string", "description": "Project directory to scan (defaults to server default project dir or '.')."},
+				},
+			},
+		},
+	}
+
+	if s.cfg.AllowInstall {
+		tools = append(tools, ToolDefinition{
+			Name:        "install_catalogue_item",
+			Description: "Deploy a validated MCP server or skill to one or more target coding harnesses.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"item_type", "slug", "scope", "harnesses"},
+				"properties": map[string]any{
+					"item_type":   map[string]any{"type": "string", "enum": []string{"mcp", "skill"}, "description": "Catalogue item type ('mcp' or 'skill')."},
+					"slug":        map[string]any{"type": "string", "description": "Item slug."},
+					"scope":       map[string]any{"type": "string", "enum": []string{"global", "project"}, "description": "Target scope."},
+					"harnesses":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target harness IDs, 'auto', or 'all'."},
+					"project_dir": map[string]any{"type": "string", "description": "Project directory (required for project scope if server has no default)."},
+				},
+			},
+		})
+	}
+
+	return tools
+}
+
+func (s *Server) handleToolsCall(ctx context.Context, rawParams json.RawMessage) (any, *rpcError) {
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := decodeRequiredParams(rawParams, &params); err != nil {
+		return nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
+	}
+
+	name := strings.TrimSpace(params.Name)
+	if name == "" {
+		return nil, &rpcError{Code: errCodeInvalidParams, Message: "tool name is required"}
+	}
+
+	args := bytes.TrimSpace(params.Arguments)
+	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
+		args = json.RawMessage("{}")
+	} else if args[0] != '{' {
+		return nil, &rpcError{Code: errCodeInvalidParams, Message: "tool arguments must be a JSON object"}
+	}
+
+	switch name {
+	case "search_validated_mcps":
+		return s.toolSearchValidatedMCPs(ctx, args), nil
+	case "get_mcp_config":
+		return s.toolGetMCPConfig(ctx, args), nil
+	case "search_validated_skills":
+		return s.toolSearchValidatedSkills(ctx, args), nil
+	case "get_validated_skill":
+		return s.toolGetValidatedSkill(ctx, args), nil
+	case "validate_skill_content":
+		return s.toolValidateSkillContent(args), nil
+	case "list_supported_harnesses":
+		return s.toolListSupportedHarnesses(args), nil
+	case "detect_project_harnesses":
+		return s.toolDetectProjectHarnesses(args), nil
+	case "install_catalogue_item":
+		if !s.cfg.AllowInstall {
+			return toolErrorResult("install_catalogue_item is disabled (AllowInstall is false)"), nil
+		}
+		return s.toolInstallCatalogueItem(ctx, args), nil
+	default:
+		return nil, &rpcError{
+			Code:    errCodeInvalidParams,
+			Message: fmt.Sprintf("unknown tool: %s", name),
+		}
+	}
+}
+
+func (s *Server) toolSearchValidatedMCPs(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Query     string `json:"query"`
+		Tag       string `json:"tag"`
+		Transport string `json:"transport"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	filter := models.MCPFilter{
+		Query:         args.Query,
+		Tag:           args.Tag,
+		Transport:     models.TransportType(strings.ToLower(strings.TrimSpace(args.Transport))),
+		ValidatedOnly: true,
+	}
+	mcps, err := s.listRedactedValidatedMCPs(ctx, filter)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(mcps, false)
+}
+
+func (s *Server) toolGetMCPConfig(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug    string `json:"slug"`
+		Harness string `json:"harness"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+
+	m, err := s.cfg.Store.GetMCPBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("mcp server %q not found: %v", slug, err))
+	}
+	if !m.Validated {
+		return toolErrorResult(fmt.Sprintf("mcp server %q is not validated and cannot be served", m.Slug))
+	}
+
+	redacted := validator.RedactMCPForSharing(*m)
+	resp := struct {
+		MCP     models.MCPServer `json:"mcp"`
+		Harness string           `json:"harness,omitempty"`
+		Format  string           `json:"format,omitempty"`
+		Snippet string           `json:"snippet,omitempty"`
+	}{
+		MCP: redacted,
+	}
+
+	harnessID := strings.TrimSpace(args.Harness)
+	if harnessID != "" {
+		format, snippet, renderErr := s.cfg.Registry.RenderMCPConfig(harnessID, redacted)
+		if renderErr != nil {
+			return toolErrorResult(renderErr.Error())
+		}
+		resp.Harness = harnessID
+		resp.Format = format
+		resp.Snippet = snippet
+	}
+
+	return toolJSONResult(resp, false)
+}
+
+func (s *Server) toolSearchValidatedSkills(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Query string `json:"query"`
+		Tag   string `json:"tag"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	skills, err := s.listSafeValidatedSkills(ctx, models.SkillFilter{
+		Query:         args.Query,
+		Tag:           args.Tag,
+		ValidatedOnly: true,
+	})
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(skills, false)
+}
+
+func (s *Server) toolGetValidatedSkill(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+
+	sk, err := s.cfg.Store.GetSkillBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("skill %q not found: %v", slug, err))
+	}
+	if !isAllowedSkillStatus(sk.ValidationStatus) {
+		return toolErrorResult(fmt.Sprintf("skill %q refused: validation status is %q (pass or warn required)", sk.Slug, sk.ValidationStatus))
+	}
+	return toolJSONResult(sk, false)
+}
+
+func (s *Server) toolValidateSkillContent(rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		Slug    string            `json:"slug"`
+		Name    string            `json:"name"`
+		Content string            `json:"content"`
+		Files   map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	skill := models.Skill{
+		Slug:    args.Slug,
+		Name:    args.Name,
+		Content: args.Content,
+		Files:   args.Files,
+	}
+	report := validator.ValidateSkill(&skill)
+	return toolJSONResult(report, false)
+}
+
+func (s *Server) toolListSupportedHarnesses(rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		ProjectDir string `json:"project_dir"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	projectDir := strings.TrimSpace(args.ProjectDir)
+	if projectDir == "" {
+		projectDir = s.cfg.DefaultProjectDir
+	}
+	return toolJSONResult(s.cfg.Registry.List(projectDir), false)
+}
+
+func (s *Server) toolDetectProjectHarnesses(rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		ProjectDir string `json:"project_dir"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	projectDir := strings.TrimSpace(args.ProjectDir)
+	if projectDir == "" {
+		projectDir = strings.TrimSpace(s.cfg.DefaultProjectDir)
+	}
+	if projectDir == "" {
+		projectDir = "."
+	}
+
+	ids := s.cfg.Registry.DetectProject(projectDir)
+	if ids == nil {
+		ids = []string{}
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+
+	allHarnesses := s.cfg.Registry.List(projectDir)
+	matched := make([]models.HarnessInfo, 0, len(ids))
+	for _, info := range allHarnesses {
+		if idSet[info.ID] {
+			matched = append(matched, info)
+		}
+	}
+
+	resp := struct {
+		ProjectDir  string               `json:"project_dir"`
+		DetectedIDs []string             `json:"detected_ids"`
+		Harnesses   []models.HarnessInfo `json:"harnesses"`
+	}{
+		ProjectDir:  projectDir,
+		DetectedIDs: ids,
+		Harnesses:   matched,
+	}
+	return toolJSONResult(resp, false)
+}
+
+func (s *Server) toolInstallCatalogueItem(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		ItemType   string   `json:"item_type"`
+		Slug       string   `json:"slug"`
+		Scope      string   `json:"scope"`
+		Harnesses  []string `json:"harnesses"`
+		ProjectDir string   `json:"project_dir"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	itemType := strings.ToLower(strings.TrimSpace(args.ItemType))
+	slug := strings.TrimSpace(args.Slug)
+	scope := models.Scope(strings.ToLower(strings.TrimSpace(args.Scope)))
+	projectDir := strings.TrimSpace(args.ProjectDir)
+	if projectDir == "" && scope == models.ScopeProject {
+		projectDir = strings.TrimSpace(s.cfg.DefaultProjectDir)
+	}
+
+	if itemType != "mcp" && itemType != "skill" {
+		return toolErrorResult(fmt.Sprintf("invalid item_type %q: must be 'mcp' or 'skill'", args.ItemType))
+	}
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+
+	var (
+		mcpItem   *models.MCPServer
+		skillItem *models.Skill
+		err       error
+	)
+	if itemType == "mcp" {
+		mcpItem, err = s.cfg.Store.GetMCPBySlug(ctx, slug)
+		if err != nil {
+			return toolErrorResult(fmt.Sprintf("mcp server %q not found: %v", slug, err))
+		}
+		if !mcpItem.Validated {
+			return toolErrorResult(fmt.Sprintf("mcp server %q is not validated and cannot be installed", mcpItem.Slug))
+		}
+	} else {
+		skillItem, err = s.cfg.Store.GetSkillBySlug(ctx, slug)
+		if err != nil {
+			return toolErrorResult(fmt.Sprintf("skill %q not found: %v", slug, err))
+		}
+		if !isAllowedSkillStatus(skillItem.ValidationStatus) {
+			return toolErrorResult(fmt.Sprintf("skill %q refused: validation status is %q (pass or warn required)", skillItem.Slug, skillItem.ValidationStatus))
+		}
+	}
+
+	adapters, err := s.cfg.Registry.ResolveTargets(args.Harnesses, scope, projectDir)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	results := make([]models.ApplyResult, 0, len(adapters))
+	appliedIDs := make([]string, 0, len(adapters))
+	hasError := false
+
+	instProjectPath := ""
+	if scope == models.ScopeProject {
+		instProjectPath = projectDir
+	}
+
+	var itemSlug string
+	var itemHash string
+	if itemType == "mcp" {
+		itemSlug = mcpItem.Slug
+		itemHash = computeMCPHash(*mcpItem)
+	} else {
+		itemSlug = skillItem.Slug
+		itemHash = skillItem.SHA256
+		if itemHash == "" {
+			itemHash = models.ComputeSkillSHA256(skillItem.Content, skillItem.Files)
+		}
+	}
+
+	for _, adapter := range adapters {
+		var res models.ApplyResult
+		var applyErr error
+		if itemType == "mcp" {
+			res, applyErr = s.cfg.Registry.ApplyMCP(adapter.ID(), *mcpItem, scope, projectDir)
+		} else {
+			res, applyErr = s.cfg.Registry.ApplySkill(adapter.ID(), *skillItem, scope, projectDir)
+		}
+
+		if applyErr != nil {
+			hasError = true
+			if res.Action == "" {
+				res.Action = "error"
+			}
+			if res.Error == "" {
+				res.Error = applyErr.Error()
+			}
+		} else if res.Action == "applied" {
+			inst := &models.Installation{
+				ItemType:      itemType,
+				ItemSlug:      itemSlug,
+				HarnessID:     adapter.ID(),
+				Scope:         scope,
+				ProjectPath:   instProjectPath,
+				TargetPath:    res.TargetPath,
+				InstalledHash: itemHash,
+			}
+			if recErr := s.cfg.Store.RecordInstallation(ctx, inst); recErr != nil {
+				hasError = true
+				res.Action = "error"
+				res.Error = fmt.Sprintf("record installation: %v", recErr)
+			} else {
+				appliedIDs = append(appliedIDs, adapter.ID())
+			}
+		}
+		results = append(results, res)
+	}
+
+	details := fmt.Sprintf("scope=%s harnesses=[%s] applied=%d", scope, strings.Join(appliedIDs, ","), len(appliedIDs))
+	if auditErr := s.cfg.Store.AppendAudit(ctx, "mcp_install", itemType+":"+itemSlug, details); auditErr != nil {
+		hasError = true
+	}
+
+	return toolJSONResult(results, hasError)
+}
+
+func (s *Server) listRedactedValidatedMCPs(ctx context.Context, filter models.MCPFilter) ([]models.MCPServer, error) {
+	filter.ValidatedOnly = true
+	raw, err := s.cfg.Store.ListMCPs(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.MCPServer, 0, len(raw))
+	for _, m := range raw {
+		if !m.Validated {
+			continue
+		}
+		out = append(out, validator.RedactMCPForSharing(m))
+	}
+	return out, nil
+}
+
+func (s *Server) listSafeValidatedSkills(ctx context.Context, filter models.SkillFilter) ([]models.Skill, error) {
+	filter.ValidatedOnly = true
+	raw, err := s.cfg.Store.ListSkills(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.Skill, 0, len(raw))
+	for _, sk := range raw {
+		if !isAllowedSkillStatus(sk.ValidationStatus) {
+			continue
+		}
+		out = append(out, sk)
+	}
+	return out, nil
+}
+
+func isAllowedSkillStatus(status models.ValidationStatus) bool {
+	return status != models.StatusFail &&
+		status != models.StatusPending &&
+		(status == models.StatusPass || status == models.StatusWarn)
+}
+
+func decodeOptionalParams(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return errors.New("params must be a JSON object")
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+func decodeRequiredParams(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("params must be a JSON object")
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+func toolJSONResult(v any, isError bool) CallToolResult {
+	b, err := marshalJSONPrettyNoEscape(v)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("failed to encode tool result: %v", err))
+	}
+	return CallToolResult{
+		Content: []ToolContent{{Type: "text", Text: string(b)}},
+		IsError: isError,
+	}
+}
+
+func toolErrorResult(msg string) CallToolResult {
+	return CallToolResult{
+		Content: []ToolContent{{Type: "text", Text: msg}},
+		IsError: true,
+	}
+}
+
+func computeMCPHash(m models.MCPServer) string {
+	redacted := validator.RedactMCPForSharing(m)
+	redacted.ID = ""
+	redacted.Validation = nil
+	redacted.CreatedAt = time.Time{}
+	redacted.UpdatedAt = time.Time{}
+	b, err := marshalJSONNoEscape(redacted)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+func marshalJSONPrettyNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+func writeJSONRPCStatus(w http.ResponseWriter, status int, resp rpcResponse) {
+	b, err := marshalJSONNoEscape(resp)
+	if err != nil {
+		http.Error(w, "internal json error", http.StatusInternalServerError)
+		return
+	}
+	writeRawJSONStatus(w, status, b)
+}
+
+func writeRawJSONStatus(w http.ResponseWriter, status int, payload []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+}

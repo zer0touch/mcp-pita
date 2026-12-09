@@ -1,0 +1,21 @@
+# Binaries and distribution artifacts
+bin/
+dist/
+/mcp-pita
+
+# SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Test and coverage outputs
+coverage.out
+*.test
+*.out
+tmp/
+
+# OS and editor files
+.DS_Store
+*.swp
+*.swo
+*~

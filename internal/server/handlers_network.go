@@ -1,0 +1,284 @@
+package server
+
+import (
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/network"
+	"github.com/zer0touch/mcp-pita/internal/store"
+)
+
+func (s *Server) handleListPeers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	peers, err := s.cfg.Store.ListPeers(r.Context())
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list peers: %v", err))
+		return
+	}
+	if peers == nil {
+		peers = []models.SyncPeer{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"peers": peers,
+		"items": peers,
+	})
+}
+
+type createPeerRequest struct {
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	APIToken string `json:"api_token"`
+	AutoSync bool   `json:"auto_sync"`
+}
+
+func (s *Server) handleAddPeer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	var req createPeerRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "peer name is required")
+		return
+	}
+	cleanURL, err := validateHTTPURL(req.URL)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	peer := models.SyncPeer{
+		Name:     name,
+		URL:      cleanURL,
+		APIToken: strings.TrimSpace(req.APIToken),
+		AutoSync: req.AutoSync,
+	}
+	if err := s.cfg.Store.AddPeer(r.Context(), &peer); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			writeErrorJSON(w, http.StatusConflict, fmt.Sprintf("peer with name %q or url %q already exists", name, cleanURL))
+			return
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("add peer: %v", err))
+		return
+	}
+	_ = s.cfg.Store.AppendAudit(r.Context(), "peer_add", peer.Name, peer.URL)
+
+	writeJSON(w, http.StatusCreated, peer)
+}
+
+func (s *Server) handleDeletePeer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.cfg.Store.DeletePeer(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErrorJSON(w, http.StatusNotFound, fmt.Sprintf("peer %q not found", id))
+			return
+		}
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("delete peer: %v", err))
+		return
+	}
+	_ = s.cfg.Store.AppendAudit(r.Context(), "peer_delete", id, "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"id":      id,
+	})
+}
+
+func (s *Server) handleSyncPeer(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := network.PullFromSavedPeer(r.Context(), s.cfg.Store, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErrorJSON(w, http.StatusNotFound, fmt.Sprintf("peer %q not found", id))
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":  err.Error(),
+			"result": res,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+type networkPullRequest struct {
+	URL      string `json:"url"`
+	APIToken string `json:"api_token"`
+}
+
+func (s *Server) handleNetworkPull(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	var req networkPullRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	cleanURL, err := validateHTTPURL(req.URL)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	res, err := network.PullFromPeer(r.Context(), s.cfg.Store, cleanURL, strings.TrimSpace(req.APIToken))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":  err.Error(),
+			"result": res,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleNetworkInfo(w http.ResponseWriter, r *http.Request) {
+	shareURLs := network.LocalShareURLs(s.cfg.BindAddr)
+	if shareURLs == nil {
+		shareURLs = []string{}
+	}
+	resp := map[string]any{
+		"node_name":      s.cfg.NodeName,
+		"bind_addr":      s.cfg.BindAddr,
+		"share_urls":     shareURLs,
+		"token_required": s.cfg.ShareToken != "",
+	}
+	if len(shareURLs) > 0 {
+		resp["cli_command"] = "mcp-pita sync pull " + shareURLs[0]
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	limit := parsePositiveIntQuery(r.URL.Query().Get("limit"), 100)
+	entries, err := s.cfg.Store.ListAudit(r.Context(), limit)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list audit: %v", err))
+		return
+	}
+	if entries == nil {
+		entries = []models.AuditEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"items":   entries,
+	})
+}
+
+func (s *Server) shareAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expected := s.cfg.ShareToken
+		if expected != "" {
+			token, ok := extractBearerToken(r.Header.Get("Authorization"))
+			if !ok || subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeErrorJSON(w, http.StatusUnauthorized, "unauthorized: valid bearer token required")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func extractBearerToken(header string) (string, bool) {
+	fields := strings.Fields(header)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+		return "", false
+	}
+	if fields[1] == "" {
+		return "", false
+	}
+	return fields[1], true
+}
+
+func (s *Server) handleShareManifest(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	bundle, err := network.BuildShareBundle(r.Context(), s.cfg.Store, s.cfg.NodeName, s.cfg.Version)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("build share manifest: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":        bundle.Version,
+		"node_name":      bundle.NodeName,
+		"generated_at":   bundle.GeneratedAt,
+		"mcp_count":      len(bundle.MCPServers),
+		"skill_count":    len(bundle.Skills),
+		"token_required": s.cfg.ShareToken != "",
+	})
+}
+
+func (s *Server) handleShareCatalogue(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	bundle, err := network.BuildShareBundle(r.Context(), s.cfg.Store, s.cfg.NodeName, s.cfg.Version)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("build share catalogue: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (s *Server) handleShareMCPs(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	bundle, err := network.BuildShareBundle(r.Context(), s.cfg.Store, s.cfg.NodeName, s.cfg.Version)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("build share mcps: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mcps": bundle.MCPServers,
+	})
+}
+
+func (s *Server) handleShareSkills(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	bundle, err := network.BuildShareBundle(r.Context(), s.cfg.Store, s.cfg.NodeName, s.cfg.Version)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("build share skills: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"skills": bundle.Skills,
+	})
+}
+
+func validateHTTPURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", errors.New("url is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid url %q (must be http:// or https://)", raw)
+	}
+	return trimmed, nil
+}

@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>MCP PITA — Because MCP is a Pain In The Ass</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="alternate icon" type="image/png" href="/icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- Ambient Animated Aurora Backdrop -->
+  <div class="aurora-backdrop" aria-hidden="true">
+    <div class="aurora-orb orb-indigo"></div>
+    <div class="aurora-orb orb-violet"></div>
+    <div class="aurora-orb orb-cyan"></div>
+    <div class="aurora-orb orb-coral"></div>
+    <div class="aurora-grid"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Material Design 3 Navigation Rail (Desktop) -->
+    <aside class="nav-rail glass-surface" aria-label="Primary Navigation">
+      <div class="rail-brand">
+        <button class="rail-logo-btn" data-nav="dashboard" title="MCP PITA Overview">
+          <img src="/icon.png" alt="MCP PITA Icon" class="rail-logo-img">
+        </button>
+      </div>
+
+      <div class="rail-fab-wrap">
+        <button id="global-fab" class="m3-fab" type="button" title="Add MCP Server or Skill" aria-label="Add item">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span class="fab-label">Add</span>
+        </button>
+      </div>
+
+      <nav class="rail-nav" id="rail-nav">
+        <button class="rail-item active" data-nav="dashboard" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="9" rx="2"/>
+              <rect x="14" y="3" width="7" height="5" rx="2"/>
+              <rect x="14" y="12" width="7" height="9" rx="2"/>
+              <rect x="3" y="16" width="7" height="5" rx="2"/>
+            </svg>
+          </span>
+          <span class="rail-text">Overview</span>
+        </button>
+
+        <button class="rail-item" data-nav="mcps" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="6" rx="2"/>
+              <rect x="3" y="14" width="18" height="6" rx="2"/>
+              <circle cx="7" cy="7" r="1" fill="currentColor"/>
+              <circle cx="7" cy="17" r="1" fill="currentColor"/>
+              <path d="M11 7h6M11 17h6"/>
+            </svg>
+          </span>
+          <span class="rail-text">MCPs</span>
+        </button>
+
+        <button class="rail-item" data-nav="skills" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.5 4.5 5.8v5.5c0 5 3.2 9.5 7.5 10.7 4.3-1.2 7.5-5.7 7.5-10.7V5.8L12 2.5Z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+          </span>
+          <span class="rail-text">Skills Lab</span>
+        </button>
+
+        <button class="rail-item" data-nav="harnesses" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="4" width="16" height="16" rx="3"/>
+              <path d="M9 9h6v6H9zM9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>
+            </svg>
+          </span>
+          <span class="rail-text">Harnesses</span>
+        </button>
+
+        <button class="rail-item" data-nav="network" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="6" cy="12" r="2.5"/>
+              <circle cx="18" cy="6" r="2.5"/>
+              <circle cx="18" cy="18" r="2.5"/>
+              <path d="M8.3 11 15.7 7M8.3 13l7.4 4"/>
+            </svg>
+          </span>
+          <span class="rail-text">Network</span>
+        </button>
+
+        <button class="rail-item" data-nav="playground" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="8 7 3 12 8 17"/>
+              <polyline points="16 7 21 12 16 17"/>
+              <line x1="13.5" y1="5" x2="10.5" y2="19"/>
+            </svg>
+          </span>
+          <span class="rail-text">Playground</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button id="rail-theme-btn" class="m3-icon-btn" type="button" title="Toggle Dark/Light Theme" aria-label="Toggle Theme">
+          <span class="theme-icon-slot"></span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="app-workspace">
+      <!-- Top App Bar -->
+      <header class="top-bar glass-surface">
+        <div class="top-bar-brand">
+          <img src="/icon.png" alt="MCP PITA" class="top-brand-icon">
+          <div class="top-brand-copy">
+            <div class="top-brand-title-row">
+              <span class="brand-name">MCP PITA</span>
+              <span id="version-badge" class="m3-badge badge-subtle">v0.1.0</span>
+            </div>
+            <p class="brand-tagline">Because MCP is a Pain In The Ass</p>
+          </div>
+        </div>
+
+        <div class="top-bar-meta">
+          <span id="db-driver-badge" class="m3-assist-chip chip-db" title="Active Database Driver">
+            <span class="status-dot dot-ok"></span>
+            <span id="db-driver-text">SQLite</span>
+          </span>
+
+          <button id="project-dir-btn" class="m3-assist-chip chip-project" type="button" title="Click to set active project workspace directory">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+            </svg>
+            <span id="project-dir-text" class="mono-truncate">.</span>
+          </button>
+
+          <button id="refresh-btn" class="m3-icon-btn" type="button" title="Refresh active view" aria-label="Refresh">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <polyline points="21 3 21 9 15 9"/>
+            </svg>
+          </button>
+
+          <button id="top-theme-btn" class="m3-icon-btn" type="button" title="Switch Dark / Light Mode" aria-label="Switch Theme">
+            <span class="theme-icon-slot"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Active View Stage -->
+      <main id="app-main" class="main-stage">
+        <div id="view-container" class="view-container">
+          <div class="loading-shell glass-surface">
+            <div class="spinner"></div>
+            <p>Connecting to MCP PITA engine...</p>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation Bar -->
+  <nav class="bottom-nav glass-surface" id="bottom-nav" aria-label="Mobile Navigation">
+    <button class="bottom-nav-item active" data-nav="dashboard" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+      <span>Home</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="mcps" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/></svg>
+      <span>MCPs</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="skills" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2.5 4.5 5.8v5.5c0 5 3.2 9.5 7.5 10.7 4.3-1.2 7.5-5.7 7.5-10.7V5.8L12 2.5Z"/></svg>
+      <span>Skills</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="harnesses" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>
+      <span>Agents</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="network" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 11 15.7 7M8.3 13l7.4 4"/></svg>
+      <span>Peers</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="playground" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><polyline points="8 7 3 12 8 17"/><polyline points="16 7 21 12 16 17"/></svg>
+      <span>MCP</span>
+    </button>
+  </nav>
+
+  <!-- M3 Modal Dialog Root -->
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+
+  <!-- M3 Snackbar Toast Stack -->
+  <div id="snackbar-root" class="snackbar-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

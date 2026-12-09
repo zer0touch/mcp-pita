@@ -1,0 +1,2174 @@
+// Package cli implements the command-line interface for mcp-pita.
+package cli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/zer0touch/mcp-pita/internal/harness"
+	"github.com/zer0touch/mcp-pita/internal/mcpserver"
+	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/network"
+	"github.com/zer0touch/mcp-pita/internal/server"
+	"github.com/zer0touch/mcp-pita/internal/store"
+	"github.com/zer0touch/mcp-pita/internal/ui"
+	"github.com/zer0touch/mcp-pita/internal/validator"
+	"gopkg.in/yaml.v3"
+)
+
+// Build metadata variables (overridden via -ldflags at build time).
+var (
+	Version = "0.1.0"
+	Commit  = "none"
+	Date    = "unknown"
+)
+
+type globalOptions struct {
+	DBPath     string
+	TursoToken string
+	ProjectDir string
+	JSON       bool
+	Verbose    bool
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+type csvSliceFlag []string
+
+func (c *csvSliceFlag) String() string { return strings.Join(*c, ",") }
+func (c *csvSliceFlag) Set(val string) error {
+	for _, part := range strings.Split(val, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			*c = append(*c, trimmed)
+		}
+	}
+	return nil
+}
+
+// knownValueFlags lists flags across all commands that consume the next argv token.
+var knownValueFlags = map[string]bool{
+	"db":          true,
+	"turso-token": true,
+	"project":     true,
+	"name":        true,
+	"transport":   true,
+	"cmd":         true,
+	"args":        true,
+	"arg":         true,
+	"url":         true,
+	"header":      true,
+	"env":         true,
+	"cwd":         true,
+	"tag":         true,
+	"desc":        true,
+	"description": true,
+	"scope":       true,
+	"harness":     true,
+	"file":        true,
+	"dir":         true,
+	"version":     true,
+	"author":      true,
+	"status":      true,
+	"query":       true,
+	"token":       true,
+	"addr":        true,
+	"node-name":   true,
+}
+
+// Run executes the mcp-pita CLI with the provided arguments and streams,
+// returning a process exit code without calling os.Exit.
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	gopts, rest, helpRequested, err := parseGlobalOptions(args)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+
+	fmtr := newFormatter(stdout, stderr)
+
+	if len(rest) == 0 {
+		printHelp(stdout)
+		return 0
+	}
+
+	cmd := strings.ToLower(rest[0])
+	if cmd == "help" || cmd == "--help" || cmd == "-h" {
+		if len(rest) > 1 {
+			printCommandHelp(stdout, strings.ToLower(rest[1]))
+			return 0
+		}
+		printHelp(stdout)
+		return 0
+	}
+	if helpRequested && len(rest) == 1 {
+		printCommandHelp(stdout, cmd)
+		return 0
+	}
+	if helpRequested {
+		printCommandHelp(stdout, cmd)
+		return 0
+	}
+
+	switch cmd {
+	case "version":
+		return runVersion(gopts, stdout)
+	case "mcp":
+		return runMCPCmd(ctx, gopts, rest[1:], fmtr)
+	case "skill":
+		return runSkillCmd(ctx, gopts, rest[1:], fmtr)
+	case "harness":
+		return runHarnessCmd(ctx, gopts, rest[1:], fmtr)
+	case "sync":
+		return runSyncCmd(ctx, gopts, rest[1:], fmtr)
+	case "serve":
+		return runServeCmd(ctx, gopts, rest[1:], stdout, stderr, false)
+	case "ui":
+		return runServeCmd(ctx, gopts, rest[1:], stdout, stderr, true)
+	case "mcp-stdio":
+		return runMCPStdioCmd(ctx, gopts, rest[1:], stdin, stdout, stderr)
+	default:
+		_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n", rest[0])
+		printHelp(stderr)
+		return 2
+	}
+}
+
+func parseGlobalOptions(args []string) (globalOptions, []string, bool, error) {
+	opts := globalOptions{
+		DBPath:     os.Getenv("MCP_PITA_DB"),
+		TursoToken: os.Getenv("MCP_PITA_TURSO_AUTH_TOKEN"),
+		ProjectDir: ".",
+	}
+
+	var rest []string
+	helpRequested := false
+	stopFlags := false
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if stopFlags {
+			rest = append(rest, arg)
+			continue
+		}
+		if arg == "--" {
+			stopFlags = true
+			rest = append(rest, arg)
+			continue
+		}
+		if arg == "-h" || arg == "--help" {
+			helpRequested = true
+			continue
+		}
+		if arg == "-v" || arg == "--verbose" {
+			opts.Verbose = true
+			continue
+		}
+		if arg == "--json" {
+			opts.JSON = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--json=") {
+			v, err := parseBoolFlagVal(strings.TrimPrefix(arg, "--json="))
+			if err != nil {
+				return opts, nil, false, fmt.Errorf("invalid --json value: %w", err)
+			}
+			opts.JSON = v
+			continue
+		}
+		if strings.HasPrefix(arg, "--verbose=") || strings.HasPrefix(arg, "-v=") {
+			val := strings.SplitN(arg, "=", 2)[1]
+			v, err := parseBoolFlagVal(val)
+			if err != nil {
+				return opts, nil, false, fmt.Errorf("invalid --verbose value: %w", err)
+			}
+			opts.Verbose = v
+			continue
+		}
+		if arg == "--db" || arg == "-db" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--db requires a value")
+			}
+			i++
+			opts.DBPath = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--db=") {
+			opts.DBPath = strings.TrimPrefix(arg, "--db=")
+			continue
+		}
+		if arg == "--turso-token" || arg == "-turso-token" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--turso-token requires a value")
+			}
+			i++
+			opts.TursoToken = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--turso-token=") {
+			opts.TursoToken = strings.TrimPrefix(arg, "--turso-token=")
+			continue
+		}
+		if arg == "--project" || arg == "-project" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--project requires a value")
+			}
+			i++
+			opts.ProjectDir = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--project=") {
+			opts.ProjectDir = strings.TrimPrefix(arg, "--project=")
+			continue
+		}
+
+		// Preserve non-global flags and their values intact so `--arg -v` does not trigger global flags.
+		if strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=") {
+			name := strings.TrimLeft(arg, "-")
+			if knownValueFlags[name] {
+				rest = append(rest, arg)
+				if i+1 < len(args) {
+					i++
+					rest = append(rest, args[i])
+				}
+				continue
+			}
+		}
+
+		rest = append(rest, arg)
+	}
+
+	return opts, rest, helpRequested, nil
+}
+
+func parseBoolFlagVal(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "t", "yes":
+		return true, nil
+	case "0", "false", "f", "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("expected true/false, got %q", v)
+	}
+}
+
+func reorderFlags(args []string) []string {
+	var flags []string
+	var positionals []string
+	stopFlags := false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if stopFlags {
+			positionals = append(positionals, a)
+			continue
+		}
+		if a == "--" {
+			stopFlags = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") {
+				name := strings.TrimLeft(a, "-")
+				if knownValueFlags[name] && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		positionals = append(positionals, a)
+	}
+	return append(flags, positionals...)
+}
+
+func newSubFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+func openStore(opts globalOptions) (*store.Store, error) {
+	return store.Open(opts.DBPath, opts.TursoToken)
+}
+
+func runVersion(opts globalOptions, stdout io.Writer) int {
+	if opts.JSON {
+		return writeJSONOut(stdout, map[string]string{
+			"version": Version,
+			"commit":  Commit,
+			"date":    Date,
+		})
+	}
+	_, _ = fmt.Fprintf(stdout, "mcp-pita %s (commit: %s, built: %s)\n", Version, Commit, Date)
+	return 0
+}
+
+// =========================================================================
+// `mcp` Subcommands
+// =========================================================================
+
+func runMCPCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	if len(args) == 0 {
+		printCommandHelp(f.err, "mcp")
+		return 2
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "add":
+		return runMCPAdd(ctx, opts, args[1:], f)
+	case "list":
+		return runMCPList(ctx, opts, args[1:], f)
+	case "show":
+		return runMCPShow(ctx, opts, args[1:], f)
+	case "remove":
+		return runMCPRemove(ctx, opts, args[1:], f)
+	case "apply":
+		return runMCPApply(ctx, opts, args[1:], f, true)
+	case "unapply":
+		return runMCPApply(ctx, opts, args[1:], f, false)
+	default:
+		_, _ = fmt.Fprintf(f.err, "unknown mcp subcommand %q\n", args[0])
+		printCommandHelp(f.err, "mcp")
+		return 2
+	}
+}
+
+func runMCPAdd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("mcp add", f.err)
+	var (
+		name      string
+		transport string
+		command   string
+		argsCSV   stringSliceFlag
+		argList   stringSliceFlag
+		urlStr    string
+		headers   stringSliceFlag
+		envs      stringSliceFlag
+		cwd       string
+		tags      csvSliceFlag
+		desc      string
+		descLong  string
+		shareable = true
+		noShare   bool
+	)
+	fs.StringVar(&name, "name", "", "Display name")
+	fs.StringVar(&transport, "transport", "", "Transport (stdio|http|sse)")
+	fs.StringVar(&command, "cmd", "", "Command for stdio transport")
+	fs.Var(&argsCSV, "args", "Command arguments (comma or space separated)")
+	fs.Var(&argList, "arg", "Single command argument (repeatable)")
+	fs.StringVar(&urlStr, "url", "", "Endpoint URL for http/sse transport")
+	fs.Var(&headers, "header", "HTTP header K=V (repeatable)")
+	fs.Var(&envs, "env", "Environment variable K=V (repeatable)")
+	fs.StringVar(&cwd, "cwd", "", "Working directory for stdio command")
+	fs.Var(&tags, "tag", "Tag (repeatable or comma-separated)")
+	fs.StringVar(&desc, "desc", "", "Description")
+	fs.StringVar(&descLong, "description", "", "Description")
+	fs.BoolVar(&shareable, "shareable", true, "Shareable with network peers")
+	fs.BoolVar(&noShare, "no-share", false, "Mark private (do not share with peers)")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	pos := fs.Args()
+	if len(pos) < 1 {
+		_, _ = fmt.Fprintln(f.err, "error: <slug> is required: mcp add <slug> [flags]")
+		return 2
+	}
+	slug := models.NormalizeSlug(pos[0])
+	if slug == "" {
+		_, _ = fmt.Fprintf(f.err, "error: invalid slug %q\n", pos[0])
+		return 2
+	}
+	if name == "" {
+		name = pos[0]
+	}
+	if desc == "" {
+		desc = descLong
+	}
+	if noShare {
+		shareable = false
+	}
+
+	tr := models.TransportType(strings.ToLower(strings.TrimSpace(transport)))
+	if tr == "" {
+		switch {
+		case strings.TrimSpace(command) != "":
+			tr = models.TransportStdio
+		case strings.TrimSpace(urlStr) != "":
+			tr = models.TransportHTTP
+		default:
+			_, _ = fmt.Fprintln(f.err, "error: --transport (stdio|http|sse) is required")
+			return 2
+		}
+	}
+
+	switch tr {
+	case models.TransportStdio:
+		if strings.TrimSpace(command) == "" {
+			_, _ = fmt.Fprintln(f.err, "error: --cmd is required for stdio transport")
+			return 2
+		}
+	case models.TransportHTTP, models.TransportSSE:
+		if strings.TrimSpace(urlStr) == "" {
+			_, _ = fmt.Fprintln(f.err, "error: --url is required for http/sse transport")
+			return 2
+		}
+	default:
+		_, _ = fmt.Fprintf(f.err, "error: unsupported transport %q (must be stdio, http, or sse)\n", tr)
+		return 2
+	}
+
+	var combinedArgs []string
+	for _, item := range argsCSV {
+		if strings.Contains(item, ",") {
+			for _, p := range strings.Split(item, ",") {
+				if t := strings.TrimSpace(p); t != "" {
+					combinedArgs = append(combinedArgs, t)
+				}
+			}
+		} else {
+			combinedArgs = append(combinedArgs, strings.Fields(item)...)
+		}
+	}
+	combinedArgs = append(combinedArgs, argList...)
+
+	envMap, err := parseKVPairs(envs, false)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error in --env: %v\n", err)
+		return 2
+	}
+	headerMap, err := parseKVPairs(headers, true)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error in --header: %v\n", err)
+		return 2
+	}
+
+	mcp := models.MCPServer{
+		Slug:        slug,
+		Name:        name,
+		Description: desc,
+		Transport:   tr,
+		Command:     strings.TrimSpace(command),
+		Args:        combinedArgs,
+		URL:         strings.TrimSpace(urlStr),
+		Headers:     headerMap,
+		Env:         envMap,
+		Cwd:         strings.TrimSpace(cwd),
+		Tags:        []string(tags),
+		Source:      "cli",
+		Shareable:   shareable,
+	}
+
+	report := validator.ValidateMCP(&mcp)
+	if !mcp.Validated {
+		mcp.Shareable = false
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	if err := st.UpsertMCP(ctx, &mcp); err != nil {
+		_, _ = fmt.Fprintf(f.err, "error saving mcp %q: %v\n", mcp.Slug, err)
+		return 1
+	}
+	_ = st.AppendAudit(ctx, "mcp_add", mcp.Slug, fmt.Sprintf("transport=%s validated=%t", mcp.Transport, mcp.Validated))
+
+	if opts.JSON {
+		return writeJSONOut(f.out, mcp)
+	}
+	if !mcp.Validated {
+		_, _ = fmt.Fprintf(f.err, "warning: saved MCP %q as unvalidated (%s)\n", mcp.Slug, report.Summary)
+	} else {
+		_, _ = fmt.Fprintf(f.out, "Added MCP server %q (%s, validated=%t, shareable=%t)\n", mcp.Slug, mcp.Transport, mcp.Validated, mcp.Shareable)
+	}
+	if opts.Verbose && mcp.Validation != nil {
+		f.printValidationReportTo(f.out, *mcp.Validation)
+	}
+	return 0
+}
+
+func runMCPList(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("mcp list", f.err)
+	var (
+		tag       string
+		transport string
+		query     string
+		validated bool
+	)
+	fs.StringVar(&tag, "tag", "", "Filter by tag")
+	fs.StringVar(&transport, "transport", "", "Filter by transport")
+	fs.StringVar(&query, "query", "", "Substring search")
+	fs.BoolVar(&validated, "validated", false, "Only validated MCPs")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	mcps, err := st.ListMCPs(ctx, models.MCPFilter{
+		Query:         query,
+		Tag:           tag,
+		Transport:     models.TransportType(strings.ToLower(strings.TrimSpace(transport))),
+		ValidatedOnly: validated,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing mcps: %v\n", err)
+		return 1
+	}
+	if mcps == nil {
+		mcps = []models.MCPServer{}
+	}
+	if opts.JSON {
+		return writeJSONOut(f.out, mcps)
+	}
+	f.printMCPList(mcps)
+	return 0
+}
+
+func runMCPShow(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("mcp show", f.err)
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(f.err, "error: <slug> is required: mcp show <slug>")
+		return 2
+	}
+	slug := fs.Arg(0)
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	m, err := st.GetMCPBySlug(ctx, slug)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error: mcp %q: %v\n", slug, err)
+		return 1
+	}
+	if opts.JSON {
+		return writeJSONOut(f.out, m)
+	}
+	f.printMCPDetail(m)
+	return 0
+}
+
+func runMCPRemove(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("mcp remove", f.err)
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(f.err, "error: <slug> is required: mcp remove <slug>")
+		return 2
+	}
+	slug := fs.Arg(0)
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	if err := st.DeleteMCP(ctx, slug); err != nil {
+		_, _ = fmt.Fprintf(f.err, "error removing mcp %q: %v\n", slug, err)
+		return 1
+	}
+	normSlug := models.NormalizeSlug(slug)
+	_ = st.AppendAudit(ctx, "mcp_delete", normSlug, "")
+	if opts.JSON {
+		return writeJSONOut(f.out, map[string]any{"deleted": true, "slug": normSlug})
+	}
+	_, _ = fmt.Fprintf(f.out, "Removed MCP server %q from catalogue.\n", normSlug)
+	return 0
+}
+
+func runMCPApply(ctx context.Context, opts globalOptions, args []string, f *formatter, apply bool) int {
+	cmdName := "mcp apply"
+	if !apply {
+		cmdName = "mcp unapply"
+	}
+	fs := newSubFlagSet(cmdName, f.err)
+	var (
+		scopeStr   = string(models.ScopeGlobal)
+		harnesses  csvSliceFlag
+		projectDir = opts.ProjectDir
+	)
+	fs.StringVar(&scopeStr, "scope", string(models.ScopeGlobal), "Target scope (global|project)")
+	fs.Var(&harnesses, "harness", "Target harness IDs, 'auto', or 'all'")
+	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory for project scope")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintf(f.err, "error: <slug> is required: %s <slug> [flags]\n", cmdName)
+		return 2
+	}
+	slug := fs.Arg(0)
+	scope := models.Scope(strings.ToLower(strings.TrimSpace(scopeStr)))
+	targets := []string(harnesses)
+	if len(targets) == 0 {
+		targets = []string{"auto"}
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	reg := harness.NewDefaultRegistry()
+	adapters, err := reg.ResolveTargets(targets, scope, projectDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error resolving targets: %v\n", err)
+		return 1
+	}
+
+	instProjectPath := ""
+	if scope == models.ScopeProject {
+		instProjectPath = projectDir
+	}
+
+	if apply {
+		m, err := st.GetMCPBySlug(ctx, slug)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: mcp %q: %v\n", slug, err)
+			return 1
+		}
+		if !m.Validated {
+			_, _ = fmt.Fprintf(f.err, "error: mcp %q is not validated and cannot be deployed\n", m.Slug)
+			return 1
+		}
+		itemHash := computeMCPHash(*m)
+		results := make([]models.ApplyResult, 0, len(adapters))
+		appliedIDs := make([]string, 0, len(adapters))
+		hasError := false
+
+		for _, adapter := range adapters {
+			res, applyErr := reg.ApplyMCP(adapter.ID(), *m, scope, projectDir)
+			if applyErr != nil {
+				hasError = true
+			} else if res.Action == "applied" {
+				inst := &models.Installation{
+					ItemType:      "mcp",
+					ItemSlug:      m.Slug,
+					HarnessID:     adapter.ID(),
+					Scope:         scope,
+					ProjectPath:   instProjectPath,
+					TargetPath:    res.TargetPath,
+					InstalledHash: itemHash,
+				}
+				if recErr := st.RecordInstallation(ctx, inst); recErr != nil {
+					hasError = true
+					res.Action = "error"
+					res.Error = fmt.Sprintf("record installation: %v", recErr)
+				} else {
+					appliedIDs = append(appliedIDs, adapter.ID())
+				}
+			}
+			results = append(results, res)
+		}
+		_ = st.AppendAudit(ctx, "mcp_apply", m.Slug, fmt.Sprintf("scope=%s targets=%s", scope, strings.Join(appliedIDs, ",")))
+
+		if opts.JSON {
+			if code := writeJSONOut(f.out, results); code != 0 {
+				return code
+			}
+		} else {
+			f.printApplyResults(results)
+		}
+		if hasError {
+			return 1
+		}
+		return 0
+	}
+
+	return executeCLIUnapply(ctx, st, reg, adapters, opts, f, "mcp", slug, scope, projectDir, instProjectPath)
+}
+
+func executeCLIUnapply(
+	ctx context.Context,
+	st *store.Store,
+	reg *harness.Registry,
+	adapters []*harness.Adapter,
+	opts globalOptions,
+	f *formatter,
+	itemType, slug string,
+	scope models.Scope,
+	projectDir, instProjectPath string,
+) int {
+	normSlug := models.NormalizeSlug(slug)
+	results := make([]models.ApplyResult, 0, len(adapters))
+	removedIDs := make([]string, 0, len(adapters))
+	hasError := false
+
+	for _, adapter := range adapters {
+		var (
+			res    models.ApplyResult
+			remErr error
+		)
+		if itemType == "mcp" {
+			res, remErr = reg.RemoveMCP(adapter.ID(), normSlug, scope, projectDir)
+		} else {
+			res, remErr = reg.RemoveSkill(adapter.ID(), normSlug, scope, projectDir)
+		}
+		if remErr != nil {
+			hasError = true
+		} else {
+			if delErr := st.DeleteInstallation(ctx, itemType, normSlug, adapter.ID(), scope, instProjectPath); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
+				hasError = true
+				res.Action = "error"
+				res.Error = fmt.Sprintf("delete installation: %v", delErr)
+			} else if res.Action == "removed" {
+				removedIDs = append(removedIDs, adapter.ID())
+			}
+		}
+		results = append(results, res)
+	}
+	_ = st.AppendAudit(ctx, itemType+"_unapply", normSlug, fmt.Sprintf("scope=%s targets=%s", scope, strings.Join(removedIDs, ",")))
+
+	if opts.JSON {
+		if code := writeJSONOut(f.out, results); code != 0 {
+			return code
+		}
+	} else {
+		f.printApplyResults(results)
+	}
+	if hasError {
+		return 1
+	}
+	return 0
+}
+
+// =========================================================================
+// `skill` Subcommands
+// =========================================================================
+
+func runSkillCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	if len(args) == 0 {
+		printCommandHelp(f.err, "skill")
+		return 2
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "add":
+		return runSkillAdd(ctx, opts, args[1:], f)
+	case "list":
+		return runSkillList(ctx, opts, args[1:], f)
+	case "show":
+		return runSkillShow(ctx, opts, args[1:], f)
+	case "validate":
+		return runSkillValidate(ctx, opts, args[1:], f)
+	case "remove":
+		return runSkillRemove(ctx, opts, args[1:], f)
+	case "apply":
+		return runSkillApply(ctx, opts, args[1:], f, true)
+	case "unapply":
+		return runSkillApply(ctx, opts, args[1:], f, false)
+	default:
+		_, _ = fmt.Fprintf(f.err, "unknown skill subcommand %q\n", args[0])
+		printCommandHelp(f.err, "skill")
+		return 2
+	}
+}
+
+func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("skill add", f.err)
+	var (
+		filePath    string
+		dirPath     string
+		name        string
+		desc        string
+		descLong    string
+		version     string
+		author      string
+		tags        csvSliceFlag
+		shareable   = true
+		noShare     bool
+		allowUnsafe bool
+	)
+	fs.StringVar(&filePath, "file", "", "Path to SKILL.md")
+	fs.StringVar(&dirPath, "dir", "", "Path to skill directory")
+	fs.StringVar(&name, "name", "", "Display name")
+	fs.StringVar(&desc, "desc", "", "Description")
+	fs.StringVar(&descLong, "description", "", "Description")
+	fs.StringVar(&version, "version", "", "Skill version")
+	fs.StringVar(&author, "author", "", "Skill author")
+	fs.Var(&tags, "tag", "Tag (repeatable or comma-separated)")
+	fs.BoolVar(&shareable, "shareable", true, "Shareable with network peers")
+	fs.BoolVar(&noShare, "no-share", false, "Mark private")
+	fs.BoolVar(&allowUnsafe, "allow-unsafe", false, "Quarantine skill on FAIL instead of rejecting")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(f.err, "error: <slug> is required: skill add <slug> [--file path | --dir path] [flags]")
+		return 2
+	}
+	slug := models.NormalizeSlug(fs.Arg(0))
+	if slug == "" {
+		_, _ = fmt.Fprintf(f.err, "error: invalid slug %q\n", fs.Arg(0))
+		return 2
+	}
+	if desc == "" {
+		desc = descLong
+	}
+	if noShare {
+		shareable = false
+	}
+
+	var (
+		content string
+		files   map[string]string
+		err     error
+		source  = "cli"
+	)
+	switch {
+	case dirPath != "" && filePath != "":
+		_, _ = fmt.Fprintln(f.err, "error: specify either --file or --dir, not both")
+		return 2
+	case dirPath != "":
+		content, files, err = loadSkillFromDir(dirPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error reading skill dir %q: %v\n", dirPath, err)
+			return 1
+		}
+		source = dirPath
+	case filePath != "":
+		raw, readErr := os.ReadFile(filePath)
+		if readErr != nil {
+			_, _ = fmt.Fprintf(f.err, "error reading skill file %q: %v\n", filePath, readErr)
+			return 1
+		}
+		content = string(raw)
+		source = filePath
+	default:
+		_, _ = fmt.Fprintln(f.err, "error: either --file or --dir is required")
+		return 2
+	}
+
+	fmName, fmDesc, fmVer, fmAuthor := parseSkillFrontmatter(content)
+	if name == "" {
+		name = fmName
+	}
+	if name == "" {
+		name = fs.Arg(0)
+	}
+	if desc == "" {
+		desc = fmDesc
+	}
+	if version == "" {
+		version = fmVer
+	}
+	if author == "" {
+		author = fmAuthor
+	}
+
+	sk := models.Skill{
+		Slug:        slug,
+		Name:        name,
+		Description: desc,
+		Version:     version,
+		Author:      author,
+		Content:     content,
+		Files:       files,
+		Tags:        []string(tags),
+		Source:      source,
+		SHA256:      models.ComputeSkillSHA256(content, files),
+		Shareable:   shareable,
+	}
+
+	report := validator.ValidateSkill(&sk)
+	if report.Status == models.StatusFail && !allowUnsafe {
+		if opts.JSON {
+			_ = writeJSONOut(f.out, map[string]any{
+				"error":      fmt.Sprintf("skill %q failed security validation (%s)", sk.Slug, report.Summary),
+				"slug":       sk.Slug,
+				"validation": report,
+			})
+		} else {
+			_, _ = fmt.Fprintf(f.err, "Refused to add skill %q: security validation failed (pass --allow-unsafe to quarantine).\n", sk.Slug)
+			f.printValidationReportTo(f.err, report)
+		}
+		return 1
+	}
+
+	if report.Status == models.StatusFail {
+		sk.Shareable = false
+		sk.ValidationStatus = models.StatusFail
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	if err := st.UpsertSkill(ctx, &sk); err != nil {
+		_, _ = fmt.Fprintf(f.err, "error saving skill %q: %v\n", sk.Slug, err)
+		return 1
+	}
+	auditAction := "skill_add"
+	if sk.ValidationStatus == models.StatusFail {
+		auditAction = "skill_add_quarantined"
+	}
+	_ = st.AppendAudit(ctx, auditAction, sk.Slug, fmt.Sprintf("status=%s risk=%d shareable=%t", sk.ValidationStatus, sk.RiskScore, sk.Shareable))
+
+	if opts.JSON {
+		return writeJSONOut(f.out, sk)
+	}
+	if sk.ValidationStatus == models.StatusFail {
+		_, _ = fmt.Fprintf(f.err, "Quarantined unsafe skill %q (status=fail, risk=%d/100, shareable=false)\n", sk.Slug, sk.RiskScore)
+	} else {
+		_, _ = fmt.Fprintf(f.out, "Added skill %q (status=%s, risk=%d/100, shareable=%t)\n", sk.Slug, sk.ValidationStatus, sk.RiskScore, sk.Shareable)
+	}
+	if opts.Verbose {
+		f.printValidationReportTo(f.out, report)
+	}
+	return 0
+}
+
+func runSkillList(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("skill list", f.err)
+	var (
+		status    string
+		tag       string
+		query     string
+		validated bool
+	)
+	fs.StringVar(&status, "status", "", "Filter by status (pass|warn|fail|pending)")
+	fs.StringVar(&tag, "tag", "", "Filter by tag")
+	fs.StringVar(&query, "query", "", "Substring search")
+	fs.BoolVar(&validated, "validated", false, "Only validated skills (pass or warn)")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	skills, err := st.ListSkills(ctx, models.SkillFilter{
+		Query:         query,
+		Tag:           tag,
+		Status:        models.ValidationStatus(strings.ToLower(strings.TrimSpace(status))),
+		ValidatedOnly: validated,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing skills: %v\n", err)
+		return 1
+	}
+	if skills == nil {
+		skills = []models.Skill{}
+	}
+	if opts.JSON {
+		return writeJSONOut(f.out, skills)
+	}
+	f.printSkillList(skills)
+	return 0
+}
+
+func runSkillShow(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("skill show", f.err)
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(f.err, "error: <slug> is required: skill show <slug>")
+		return 2
+	}
+	slug := fs.Arg(0)
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	sk, err := st.GetSkillBySlug(ctx, slug)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error: skill %q: %v\n", slug, err)
+		return 1
+	}
+	if opts.JSON {
+		return writeJSONOut(f.out, sk)
+	}
+	f.printSkillDetail(sk)
+	return 0
+}
+
+func runSkillValidate(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("skill validate", f.err)
+	var (
+		filePath string
+		dirPath  string
+	)
+	fs.StringVar(&filePath, "file", "", "Path to SKILL.md")
+	fs.StringVar(&dirPath, "dir", "", "Path to skill directory")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	var report models.ValidationReport
+
+	switch {
+	case dirPath != "" && filePath != "":
+		_, _ = fmt.Fprintln(f.err, "error: specify either --file or --dir, not both")
+		return 2
+	case dirPath != "":
+		content, files, err := loadSkillFromDir(dirPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error reading skill dir %q: %v\n", dirPath, err)
+			return 1
+		}
+		sk := models.Skill{
+			Slug:    models.NormalizeSlug(filepath.Base(dirPath)),
+			Content: content,
+			Files:   files,
+		}
+		report = validator.ValidateSkill(&sk)
+	case filePath != "":
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error reading skill file %q: %v\n", filePath, err)
+			return 1
+		}
+		sk := models.Skill{
+			Slug:    "skill-file",
+			Content: string(raw),
+		}
+		report = validator.ValidateSkill(&sk)
+	default:
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintln(f.err, "error: provide <slug>, --file path, or --dir path")
+			return 2
+		}
+		slug := fs.Arg(0)
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+
+		sk, err := st.GetSkillBySlug(ctx, slug)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: skill %q: %v\n", slug, err)
+			return 1
+		}
+		sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
+		report = validator.ValidateSkill(sk)
+		if err := st.UpsertSkill(ctx, sk); err != nil {
+			_, _ = fmt.Fprintf(f.err, "error updating skill %q: %v\n", sk.Slug, err)
+			return 1
+		}
+		_ = st.AppendAudit(ctx, "skill_validate", sk.Slug, fmt.Sprintf("status=%s risk=%d", sk.ValidationStatus, sk.RiskScore))
+	}
+
+	if opts.JSON {
+		if code := writeJSONOut(f.out, report); code != 0 {
+			return code
+		}
+	} else {
+		f.printValidationReportTo(f.out, report)
+	}
+	if report.Status == models.StatusFail {
+		return 1
+	}
+	return 0
+}
+
+func runSkillRemove(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("skill remove", f.err)
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(f.err, "error: <slug> is required: skill remove <slug>")
+		return 2
+	}
+	slug := fs.Arg(0)
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	if err := st.DeleteSkill(ctx, slug); err != nil {
+		_, _ = fmt.Fprintf(f.err, "error removing skill %q: %v\n", slug, err)
+		return 1
+	}
+	normSlug := models.NormalizeSlug(slug)
+	_ = st.AppendAudit(ctx, "skill_delete", normSlug, "")
+	if opts.JSON {
+		return writeJSONOut(f.out, map[string]any{"deleted": true, "slug": normSlug})
+	}
+	_, _ = fmt.Fprintf(f.out, "Removed skill %q from catalogue.\n", normSlug)
+	return 0
+}
+
+func runSkillApply(ctx context.Context, opts globalOptions, args []string, f *formatter, apply bool) int {
+	cmdName := "skill apply"
+	if !apply {
+		cmdName = "skill unapply"
+	}
+	fs := newSubFlagSet(cmdName, f.err)
+	var (
+		scopeStr   = string(models.ScopeGlobal)
+		harnesses  csvSliceFlag
+		projectDir = opts.ProjectDir
+	)
+	fs.StringVar(&scopeStr, "scope", string(models.ScopeGlobal), "Target scope (global|project)")
+	fs.Var(&harnesses, "harness", "Target harness IDs, 'auto', or 'all'")
+	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory for project scope")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintf(f.err, "error: <slug> is required: %s <slug> [flags]\n", cmdName)
+		return 2
+	}
+	slug := fs.Arg(0)
+	scope := models.Scope(strings.ToLower(strings.TrimSpace(scopeStr)))
+	targets := []string(harnesses)
+	if len(targets) == 0 {
+		targets = []string{"auto"}
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	reg := harness.NewDefaultRegistry()
+	instProjectPath := ""
+	if scope == models.ScopeProject {
+		instProjectPath = projectDir
+	}
+
+	if apply {
+		sk, err := st.GetSkillBySlug(ctx, slug)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: skill %q: %v\n", slug, err)
+			return 1
+		}
+		if sk.Validation == nil || sk.ValidationStatus == models.StatusPending {
+			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
+			validator.ValidateSkill(sk)
+			_ = st.UpsertSkill(ctx, sk)
+		}
+		if sk.ValidationStatus == models.StatusFail || (sk.ValidationStatus != models.StatusPass && sk.ValidationStatus != models.StatusWarn) {
+			if opts.JSON {
+				_ = writeJSONOut(f.out, map[string]any{
+					"error":      fmt.Sprintf("skill %q blocked from deployment: status is %s", sk.Slug, sk.ValidationStatus),
+					"slug":       sk.Slug,
+					"status":     sk.ValidationStatus,
+					"risk_score": sk.RiskScore,
+					"validation": sk.Validation,
+				})
+			} else {
+				_, _ = fmt.Fprintf(f.err, "error: skill %q refused for deployment (status=%s)\n", sk.Slug, sk.ValidationStatus)
+				if sk.Validation != nil {
+					f.printValidationReportTo(f.err, *sk.Validation)
+				}
+			}
+			return 1
+		}
+
+		adapters, err := reg.ResolveTargets(targets, scope, projectDir)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error resolving targets: %v\n", err)
+			return 1
+		}
+
+		itemHash := sk.SHA256
+		if itemHash == "" {
+			itemHash = models.ComputeSkillSHA256(sk.Content, sk.Files)
+		}
+		results := make([]models.ApplyResult, 0, len(adapters))
+		appliedIDs := make([]string, 0, len(adapters))
+		hasError := false
+
+		for _, adapter := range adapters {
+			res, applyErr := reg.ApplySkill(adapter.ID(), *sk, scope, projectDir)
+			if applyErr != nil {
+				hasError = true
+			} else if res.Action == "applied" {
+				inst := &models.Installation{
+					ItemType:      "skill",
+					ItemSlug:      sk.Slug,
+					HarnessID:     adapter.ID(),
+					Scope:         scope,
+					ProjectPath:   instProjectPath,
+					TargetPath:    res.TargetPath,
+					InstalledHash: itemHash,
+				}
+				if recErr := st.RecordInstallation(ctx, inst); recErr != nil {
+					hasError = true
+					res.Action = "error"
+					res.Error = fmt.Sprintf("record installation: %v", recErr)
+				} else {
+					appliedIDs = append(appliedIDs, adapter.ID())
+				}
+			}
+			results = append(results, res)
+		}
+		_ = st.AppendAudit(ctx, "skill_apply", sk.Slug, fmt.Sprintf("scope=%s targets=%s", scope, strings.Join(appliedIDs, ",")))
+
+		if opts.JSON {
+			if code := writeJSONOut(f.out, results); code != 0 {
+				return code
+			}
+		} else {
+			f.printApplyResults(results)
+		}
+		if hasError {
+			return 1
+		}
+		return 0
+	}
+
+	adapters, err := reg.ResolveTargets(targets, scope, projectDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error resolving targets: %v\n", err)
+		return 1
+	}
+
+	return executeCLIUnapply(ctx, st, reg, adapters, opts, f, "skill", slug, scope, projectDir, instProjectPath)
+}
+
+// =========================================================================
+// `harness` Subcommands
+// =========================================================================
+
+func runHarnessCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	if len(args) == 0 {
+		printCommandHelp(f.err, "harness")
+		return 2
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "list":
+		fs := newSubFlagSet("harness list", f.err)
+		projectDir := opts.ProjectDir
+		fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory")
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2
+		}
+		reg := harness.NewDefaultRegistry()
+		list := reg.List(projectDir)
+		if opts.JSON {
+			return writeJSONOut(f.out, list)
+		}
+		f.printHarnessList(list)
+		return 0
+
+	case "detect":
+		fs := newSubFlagSet("harness detect", f.err)
+		projectDir := opts.ProjectDir
+		fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory")
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2
+		}
+		reg := harness.NewDefaultRegistry()
+		globalIDs := reg.DetectGlobal()
+		if globalIDs == nil {
+			globalIDs = []string{}
+		}
+		projectIDs := reg.DetectProject(projectDir)
+		if projectIDs == nil {
+			projectIDs = []string{}
+		}
+		all := reg.List(projectDir)
+		detected := make([]models.HarnessInfo, 0)
+		for _, info := range all {
+			if info.DetectedGlobal || info.DetectedProject {
+				detected = append(detected, info)
+			}
+		}
+		if opts.JSON {
+			return writeJSONOut(f.out, map[string]any{
+				"project_dir":      projectDir,
+				"global_detected":  globalIDs,
+				"project_detected": projectIDs,
+				"harnesses":        detected,
+			})
+		}
+		if len(detected) == 0 {
+			_, _ = fmt.Fprintf(f.out, "No harnesses detected (project: %s).\n", projectDir)
+			return 0
+		}
+		f.printHarnessList(detected)
+		return 0
+
+	case "scan":
+		return runHarnessScan(ctx, opts, args[1:], f)
+
+	default:
+		_, _ = fmt.Fprintf(f.err, "unknown harness subcommand %q\n", args[0])
+		printCommandHelp(f.err, "harness")
+		return 2
+	}
+}
+
+func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("harness scan", f.err)
+	var (
+		harnesses  csvSliceFlag
+		scopeStr   = string(models.ScopeGlobal)
+		projectDir = opts.ProjectDir
+		doImport   bool
+	)
+	fs.Var(&harnesses, "harness", "Target harness ID, 'auto', or 'all'")
+	fs.StringVar(&scopeStr, "scope", string(models.ScopeGlobal), "Scope (global|project)")
+	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory")
+	fs.BoolVar(&doImport, "import", false, "Import discovered MCPs & skills into catalogue")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+	scope := models.Scope(strings.ToLower(strings.TrimSpace(scopeStr)))
+	if scope != models.ScopeGlobal && scope != models.ScopeProject {
+		_, _ = fmt.Fprintf(f.err, "error: unsupported scope %q (must be global or project)\n", scope)
+		return 2
+	}
+	targets := []string(harnesses)
+	if len(targets) == 0 {
+		targets = []string{"auto"}
+	}
+
+	reg := harness.NewDefaultRegistry()
+	var adapters []*harness.Adapter
+	if len(targets) == 1 && strings.EqualFold(targets[0], "auto") {
+		var ids []string
+		if scope == models.ScopeProject {
+			ids = reg.DetectProject(projectDir)
+		} else {
+			ids = reg.DetectGlobal()
+		}
+		for _, id := range ids {
+			if a, ok := reg.Get(id); ok && a.SupportsScope(scope) {
+				adapters = append(adapters, a)
+			}
+		}
+	} else {
+		var err error
+		adapters, err = reg.ResolveTargets(targets, scope, projectDir)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error resolving targets: %v\n", err)
+			return 1
+		}
+	}
+
+	var st *store.Store
+	if doImport {
+		var err error
+		st, err = openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+	}
+
+	scannedIDs := make([]string, 0, len(adapters))
+	allMCPs := make([]models.MCPServer, 0)
+	allSkills := make([]models.Skill, 0)
+	scanErrors := make([]string, 0)
+	mcpsImported := 0
+	skillsImported := 0
+
+	for _, a := range adapters {
+		scannedIDs = append(scannedIDs, a.ID())
+		mcps, skills, scanErr := reg.ScanHarness(a.ID(), scope, projectDir)
+		if scanErr != nil {
+			scanErrors = append(scanErrors, fmt.Sprintf("%s: %v", a.ID(), scanErr))
+			continue
+		}
+		for _, m := range mcps {
+			if norm := models.NormalizeSlug(m.Slug); norm != "" {
+				m.Slug = norm
+			}
+			if m.Name == "" {
+				m.Name = m.Slug
+			}
+			validator.ValidateMCP(&m)
+			if !m.Validated {
+				m.Shareable = false
+			}
+			if doImport {
+				if err := st.UpsertMCP(ctx, &m); err != nil {
+					scanErrors = append(scanErrors, fmt.Sprintf("import mcp %q: %v", m.Slug, err))
+					continue
+				}
+				mcpsImported++
+			}
+			allMCPs = append(allMCPs, m)
+		}
+		for _, sk := range skills {
+			if norm := models.NormalizeSlug(sk.Slug); norm != "" {
+				sk.Slug = norm
+			}
+			if sk.Name == "" {
+				sk.Name = sk.Slug
+			}
+			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
+			validator.ValidateSkill(&sk)
+			if doImport {
+				if err := st.UpsertSkill(ctx, &sk); err != nil {
+					scanErrors = append(scanErrors, fmt.Sprintf("import skill %q: %v", sk.Slug, err))
+					continue
+				}
+				skillsImported++
+			}
+			allSkills = append(allSkills, sk)
+		}
+	}
+
+	if doImport && len(scannedIDs) > 0 {
+		_ = st.AppendAudit(ctx, "harness_scan", strings.Join(scannedIDs, ","), fmt.Sprintf("scope=%s mcps_imported=%d skills_imported=%d", scope, mcpsImported, skillsImported))
+	}
+
+	if opts.JSON {
+		return writeJSONOut(f.out, map[string]any{
+			"scope":             scope,
+			"project_dir":       projectDir,
+			"imported":          doImport,
+			"scanned_harnesses": scannedIDs,
+			"mcps":              allMCPs,
+			"skills":            allSkills,
+			"mcps_imported":     mcpsImported,
+			"skills_imported":   skillsImported,
+			"errors":            scanErrors,
+		})
+	}
+
+	if len(scannedIDs) == 0 {
+		_, _ = fmt.Fprintf(f.out, "No harnesses detected for %s scope.\n", scope)
+		return 0
+	}
+	_, _ = fmt.Fprintf(f.out, "Scanned %d harness(es) (%s): discovered %d MCP(s), %d skill(s)\n",
+		len(scannedIDs), strings.Join(scannedIDs, ", "), len(allMCPs), len(allSkills))
+	if doImport {
+		_, _ = fmt.Fprintf(f.out, "Imported %d MCP(s) and %d skill(s) into catalogue.\n", mcpsImported, skillsImported)
+	}
+	if len(allMCPs) > 0 {
+		_, _ = fmt.Fprintln(f.out, "\nMCP Servers:")
+		f.printMCPList(allMCPs)
+	}
+	if len(allSkills) > 0 {
+		_, _ = fmt.Fprintln(f.out, "\nSkills:")
+		f.printSkillList(allSkills)
+	}
+	for _, e := range scanErrors {
+		_, _ = fmt.Fprintf(f.err, "warning: %s\n", e)
+	}
+	return 0
+}
+
+// =========================================================================
+// `sync` Subcommands
+// =========================================================================
+
+func runSyncCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	if len(args) == 0 {
+		printCommandHelp(f.err, "sync")
+		return 2
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "peer":
+		return runSyncPeerCmd(ctx, opts, args[1:], f)
+	case "pull":
+		return runSyncPullCmd(ctx, opts, args[1:], f)
+	default:
+		_, _ = fmt.Fprintf(f.err, "unknown sync subcommand %q\n", args[0])
+		printCommandHelp(f.err, "sync")
+		return 2
+	}
+}
+
+func runSyncPeerCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	if len(args) == 0 {
+		printCommandHelp(f.err, "sync")
+		return 2
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "add":
+		fs := newSubFlagSet("sync peer add", f.err)
+		var (
+			token    string
+			autoSync bool
+		)
+		fs.StringVar(&token, "token", "", "Bearer API token for peer")
+		fs.BoolVar(&autoSync, "auto", false, "Enable auto-sync")
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2
+		}
+		if fs.NArg() < 2 {
+			_, _ = fmt.Fprintln(f.err, "error: <name> and <url> are required: sync peer add <name> <url> [flags]")
+			return 2
+		}
+		name := strings.TrimSpace(fs.Arg(0))
+		rawURL := strings.TrimRight(strings.TrimSpace(fs.Arg(1)), "/")
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			_, _ = fmt.Fprintf(f.err, "error: invalid peer url %q (must be http:// or https://)\n", rawURL)
+			return 2
+		}
+
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+
+		peer := models.SyncPeer{
+			Name:     name,
+			URL:      rawURL,
+			APIToken: strings.TrimSpace(token),
+			AutoSync: autoSync,
+		}
+		if err := st.AddPeer(ctx, &peer); err != nil {
+			_, _ = fmt.Fprintf(f.err, "error adding peer %q: %v\n", name, err)
+			return 1
+		}
+		_ = st.AppendAudit(ctx, "peer_add", peer.Name, peer.URL)
+		if opts.JSON {
+			return writeJSONOut(f.out, peer)
+		}
+		_, _ = fmt.Fprintf(f.out, "Added peer %q (%s)\n", peer.Name, peer.URL)
+		return 0
+
+	case "list":
+		fs := newSubFlagSet("sync peer list", f.err)
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2
+		}
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+
+		peers, err := st.ListPeers(ctx)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error listing peers: %v\n", err)
+			return 1
+		}
+		if peers == nil {
+			peers = []models.SyncPeer{}
+		}
+		if opts.JSON {
+			return writeJSONOut(f.out, peers)
+		}
+		f.printPeerList(peers)
+		return 0
+
+	case "remove":
+		fs := newSubFlagSet("sync peer remove", f.err)
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2
+		}
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintln(f.err, "error: <name-or-id> is required: sync peer remove <name-or-id>")
+			return 2
+		}
+		target := fs.Arg(0)
+
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+
+		if err := st.DeletePeer(ctx, target); err != nil {
+			_, _ = fmt.Fprintf(f.err, "error removing peer %q: %v\n", target, err)
+			return 1
+		}
+		_ = st.AppendAudit(ctx, "peer_delete", target, "")
+		if opts.JSON {
+			return writeJSONOut(f.out, map[string]any{"deleted": true, "target": target})
+		}
+		_, _ = fmt.Fprintf(f.out, "Removed peer %q.\n", target)
+		return 0
+
+	default:
+		_, _ = fmt.Fprintf(f.err, "unknown sync peer subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func runSyncPullCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("sync pull", f.err)
+	var token string
+	fs.StringVar(&token, "token", "", "Bearer API token override")
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	if fs.NArg() >= 1 {
+		target := strings.TrimSpace(fs.Arg(0))
+		var res models.SyncResult
+
+		peer, lookupErr := st.GetPeerByNameOrURL(ctx, target)
+		switch {
+		case lookupErr == nil:
+			if strings.TrimSpace(token) != "" {
+				res, err = network.PullFromPeer(ctx, st, peer.URL, strings.TrimSpace(token))
+				status := "ok"
+				if err != nil {
+					status = "error: " + err.Error()
+				}
+				_ = st.UpdatePeerSyncStatus(ctx, peer.ID, res.SyncedAt, status)
+			} else {
+				res, err = network.PullFromSavedPeer(ctx, st, peer.ID)
+			}
+		case errors.Is(lookupErr, store.ErrNotFound):
+			res, err = network.PullFromPeer(ctx, st, target, strings.TrimSpace(token))
+		default:
+			_, _ = fmt.Fprintf(f.err, "error looking up peer %q: %v\n", target, lookupErr)
+			return 1
+		}
+
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error syncing from %q: %v\n", target, err)
+			return 1
+		}
+		if opts.JSON {
+			return writeJSONOut(f.out, res)
+		}
+		f.printSyncResult(res)
+		return 0
+	}
+
+	peers, err := st.ListPeers(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing peers: %v\n", err)
+		return 1
+	}
+	if len(peers) == 0 {
+		if opts.JSON {
+			return writeJSONOut(f.out, []models.SyncResult{})
+		}
+		_, _ = fmt.Fprintln(f.out, "No sync peers configured. Use 'mcp-pita sync peer add <name> <url>' or pass a URL.")
+		return 0
+	}
+
+	results := make([]models.SyncResult, 0, len(peers))
+	hasErr := false
+	for _, p := range peers {
+		res, pullErr := network.PullFromSavedPeer(ctx, st, p.ID)
+		if pullErr != nil {
+			hasErr = true
+			if res.PeerURL == "" {
+				res.PeerURL = p.URL
+			}
+			res.Errors = append(res.Errors, pullErr.Error())
+		}
+		results = append(results, res)
+	}
+
+	if opts.JSON {
+		if code := writeJSONOut(f.out, results); code != 0 {
+			return code
+		}
+	} else {
+		for _, res := range results {
+			f.printSyncResult(res)
+		}
+	}
+	if hasErr {
+		return 1
+	}
+	return 0
+}
+
+// =========================================================================
+// `serve`, `ui`, and `mcp-stdio` Commands
+// =========================================================================
+
+func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout, stderr io.Writer, isUI bool) int {
+	cmdName := "serve"
+	defaultAddr := ":8420"
+	if isUI {
+		cmdName = "ui"
+		defaultAddr = "127.0.0.1:8420"
+	}
+
+	fs := newSubFlagSet(cmdName, stderr)
+	var (
+		addr         = defaultAddr
+		token        string
+		allowInstall bool
+		nodeName     string
+		noOpen       bool
+	)
+	fs.StringVar(&addr, "addr", defaultAddr, "HTTP listen address")
+	fs.StringVar(&token, "token", "", "Optional Bearer token protecting /share/v1/*")
+	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item MCP tool")
+	fs.StringVar(&nodeName, "node-name", "", "Node display name")
+	if isUI {
+		fs.BoolVar(&noOpen, "no-open", false, "Do not auto-open the web browser")
+	}
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	if strings.TrimSpace(nodeName) == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			nodeName = h
+		} else {
+			nodeName = "mcp-pita"
+		}
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	reg := harness.NewDefaultRegistry()
+	mcpSrv := mcpserver.New(mcpserver.Config{
+		Store:             st,
+		Registry:          reg,
+		Version:           Version,
+		AllowInstall:      allowInstall,
+		DefaultProjectDir: opts.ProjectDir,
+	})
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error listening on %s: %v\n", addr, err)
+		return 1
+	}
+	actualAddr := ln.Addr().String()
+
+	srv := server.New(server.Config{
+		Store:      st,
+		Registry:   reg,
+		MCPServer:  mcpSrv,
+		UIHandler:  ui.Handler(),
+		Version:    Version,
+		NodeName:   nodeName,
+		BindAddr:   actualAddr,
+		ShareToken: strings.TrimSpace(token),
+		ProjectDir: opts.ProjectDir,
+	})
+
+	shareURLs := network.LocalShareURLs(actualAddr)
+	primaryURL := "http://" + actualAddr
+	if len(shareURLs) > 0 {
+		primaryURL = shareURLs[0]
+	}
+
+	_, _ = fmt.Fprintf(stdout, "mcp-pita %s listening on %s\n", Version, actualAddr)
+	_, _ = fmt.Fprintf(stdout, "  Node:        %s\n", nodeName)
+	_, _ = fmt.Fprintf(stdout, "  Store:       %s (%s)\n", st.DriverName(), st.DSN())
+	_, _ = fmt.Fprintf(stdout, "  Web UI:      %s\n", primaryURL)
+	_, _ = fmt.Fprintf(stdout, "  MCP HTTP:    %s/mcp\n", primaryURL)
+	for _, u := range shareURLs {
+		_, _ = fmt.Fprintf(stdout, "  Share URL:   %s\n", u)
+	}
+	if strings.TrimSpace(token) != "" {
+		_, _ = fmt.Fprintln(stdout, "  Share Auth:  Bearer token required")
+	} else {
+		_, _ = fmt.Fprintln(stdout, "  Share Auth:  open (no --token set)")
+	}
+
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          log.New(stderr, "", log.LstdFlags),
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+			return
+		}
+		errCh <- nil
+	}()
+
+	if isUI && !noOpen {
+		go openBrowser(primaryURL)
+	}
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		<-errCh
+		return 0
+	case serveErr := <-errCh:
+		if serveErr != nil {
+			_, _ = fmt.Fprintf(stderr, "server error: %v\n", serveErr)
+			return 1
+		}
+		return 0
+	}
+}
+
+func runMCPStdioCmd(ctx context.Context, opts globalOptions, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := newSubFlagSet("mcp-stdio", stderr)
+	var (
+		allowInstall bool
+		projectDir   = opts.ProjectDir
+	)
+	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item tool")
+	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Default project directory")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	reg := harness.NewDefaultRegistry()
+	mcpSrv := mcpserver.New(mcpserver.Config{
+		Store:             st,
+		Registry:          reg,
+		Version:           Version,
+		AllowInstall:      allowInstall,
+		DefaultProjectDir: projectDir,
+	})
+
+	if err := mcpSrv.ServeStdio(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
+		_, _ = fmt.Fprintf(stderr, "mcp-stdio error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func openBrowser(targetURL string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	_ = cmd.Start()
+}
+
+// =========================================================================
+// Skill File / Frontmatter / KV Helpers
+// =========================================================================
+
+func loadSkillFromDir(dir string) (string, map[string]string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("%q is not a directory", dir)
+	}
+
+	skillMDPath := filepath.Join(dir, "SKILL.md")
+	mdBytes, err := os.ReadFile(skillMDPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("read SKILL.md: %w", err)
+	}
+
+	files := make(map[string]string)
+	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if path == dir {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		slashRel := filepath.ToSlash(rel)
+		name := d.Name()
+
+		if d.IsDir() {
+			if name == ".git" {
+				return filepath.SkipDir
+			}
+			if strings.HasPrefix(name, ".") && !isAllowedHiddenSubpath(slashRel) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if slashRel == "SKILL.md" || name == ".DS_Store" || name == "Thumbs.db" {
+			return nil
+		}
+		if strings.HasPrefix(name, ".") && !isAllowedHiddenSubpath(slashRel) {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files[slashRel] = string(raw)
+		return nil
+	})
+	if walkErr != nil {
+		return "", nil, walkErr
+	}
+	if len(files) == 0 {
+		files = nil
+	}
+	return string(mdBytes), files, nil
+}
+
+func isAllowedHiddenSubpath(slashRel string) bool {
+	return strings.HasPrefix(slashRel, "scripts/") || strings.HasPrefix(slashRel, "references/")
+}
+
+func parseSkillFrontmatter(content string) (name, description, version, author string) {
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "---\n") {
+		return "", "", "", ""
+	}
+	rest := norm[len("---\n"):]
+
+	var fmBlock string
+	if idx := strings.Index(rest, "\n---\n"); idx >= 0 {
+		fmBlock = rest[:idx]
+	} else if strings.HasSuffix(rest, "\n---") {
+		fmBlock = rest[:len(rest)-len("\n---")]
+	} else {
+		return "", "", "", ""
+	}
+
+	var fm struct {
+		Name        string `yaml:"name"`
+		Description string `yaml:"description"`
+		Version     string `yaml:"version"`
+		Author      string `yaml:"author"`
+		Metadata    struct {
+			Version string `yaml:"version"`
+			Author  string `yaml:"author"`
+		} `yaml:"metadata"`
+	}
+	if err := yaml.Unmarshal([]byte(fmBlock), &fm); err != nil {
+		return "", "", "", ""
+	}
+	ver := fm.Version
+	if ver == "" {
+		ver = fm.Metadata.Version
+	}
+	auth := fm.Author
+	if auth == "" {
+		auth = fm.Metadata.Author
+	}
+	return strings.TrimSpace(fm.Name), strings.TrimSpace(fm.Description), strings.TrimSpace(ver), strings.TrimSpace(auth)
+}
+
+func parseKVPairs(items []string, allowColon bool) (map[string]string, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(items))
+	for _, raw := range items {
+		idx := strings.IndexByte(raw, '=')
+		if idx < 0 && allowColon {
+			idx = strings.IndexByte(raw, ':')
+		}
+		if idx <= 0 {
+			return nil, fmt.Errorf("expected KEY=VALUE, got %q", raw)
+		}
+		k := strings.TrimSpace(raw[:idx])
+		v := strings.TrimSpace(raw[idx+1:])
+		if k == "" {
+			return nil, fmt.Errorf("empty key in %q", raw)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func computeMCPHash(m models.MCPServer) string {
+	redacted := validator.RedactMCPForSharing(m)
+	redacted.ID = ""
+	redacted.Validation = nil
+	redacted.CreatedAt = time.Time{}
+	redacted.UpdatedAt = time.Time{}
+	b, err := json.Marshal(redacted)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// =========================================================================
+// Help Text
+// =========================================================================
+
+func printHelp(w io.Writer) {
+	_, _ = fmt.Fprint(w, `mcp-pita — Manage MCP servers & validated agent skills across 12 coding harnesses
+
+Usage:
+  mcp-pita [global flags] <command> [subcommand] [flags]
+
+Global Flags:
+  --db <path|url>       SQLite file path or Turso/libSQL URL (env: MCP_PITA_DB, default: ~/.mcp-pita/pita.db)
+  --turso-token <tok>   Turso/libSQL auth token (env: MCP_PITA_TURSO_AUTH_TOKEN)
+  --project <dir>       Project directory (default: ".")
+  --json                Output machine-readable JSON
+  -v, --verbose         Verbose output
+  -h, --help            Show help
+
+Commands:
+  mcp add|list|show|remove|apply|unapply      Manage MCP servers
+  skill add|list|show|validate|remove|apply|unapply
+                                              Manage & security-scan agent skills
+  harness list|detect|scan                    Inspect & reverse-import coding harnesses
+  sync peer add|list|remove | sync pull       Share & pull catalogues over LAN/peers
+  serve                                       Start REST API, peer share server, /mcp, and Web UI
+  ui                                          Launch Web UI server and open browser
+  mcp-stdio                                   Run MCP JSON-RPC 2.0 server over stdio
+  version                                     Print version information
+  help                                        Show this help
+`)
+}
+
+func printCommandHelp(w io.Writer, cmd string) {
+	switch cmd {
+	case "mcp":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita mcp <subcommand> [flags]
+
+Subcommands:
+  add <slug> --name ... --transport stdio|http|sse [--cmd ... --arg ... --args ... --cwd ... --env K=V] [--url ... --header K=V] [--desc ...] [--tag ...] [--shareable=true] [--no-share]
+  list [--tag ...] [--transport ...] [--query ...] [--validated]
+  show <slug>
+  remove <slug>
+  apply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+  unapply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+`)
+	case "skill":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita skill <subcommand> [flags]
+
+Subcommands:
+  add <slug> (--file path/to/SKILL.md | --dir path/to/skill-dir) [--name ...] [--desc ...] [--version ...] [--author ...] [--tag ...] [--shareable=true] [--allow-unsafe]
+  list [--status ...] [--tag ...] [--query ...] [--validated]
+  show <slug>
+  validate [<slug> | --file path | --dir path]
+  remove <slug>
+  apply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+  unapply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+`)
+	case "harness":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita harness <subcommand> [flags]
+
+Subcommands:
+  list [--project dir]
+  detect [--project dir]
+  scan [--harness auto|all|<id>] [--scope global|project] [--project dir] [--import]
+`)
+	case "sync":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita sync <subcommand> [flags]
+
+Subcommands:
+  peer add <name> <url> [--token ...] [--auto]
+  peer list
+  peer remove <name-or-id>
+  pull [<peer-name-or-url>] [--token ...]
+`)
+	case "serve":
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita serve [--addr :8420] [--token ...] [--allow-install] [--node-name ...]\n")
+	case "ui":
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita ui [--addr 127.0.0.1:8420] [--no-open] [--allow-install] [--token ...] [--node-name ...]\n")
+	case "mcp-stdio":
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita mcp-stdio [--allow-install] [--project dir]\n")
+	default:
+		printHelp(w)
+	}
+}
