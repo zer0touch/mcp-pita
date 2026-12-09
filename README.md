@@ -56,23 +56,38 @@ Every AI coding agent stores Model Context Protocol (MCP) servers and reusable S
 
 ```mermaid
 flowchart LR
-    CLI["CLI (mcp-pita)"] --> CORE
-    UI["Embedded Web UI (M3 Glass SPA)"] --> REST["HTTP Server (/api/v1 & /share/v1)"]
-    AGENT["AI Agents (/mcp, /mcp/sse, mcp-stdio)"] --> MCPSRV["MCP JSON-RPC 2.0 Server"]
-    PEER["LAN / Tailscale Peers"] --> REST
+    subgraph Entrypoints["Clients & Entrypoints"]
+        CLI["CLI (mcp-pita)"]
+        UI["Embedded Web UI<br/>(M3 Glass SPA)"]
+        AGENT["AI Agents<br/>(/mcp, /mcp/sse, mcp-stdio)"]
+        PEER["LAN / Tailscale Peers"]
+    end
 
-    REST --> CORE
-    MCPSRV --> CORE
+    subgraph Servers["Protocol & HTTP Layer"]
+        REST["HTTP Server<br/>(/api/v1 & /share/v1)"]
+        MCPSRV["MCP JSON-RPC 2.0 Server"]
+    end
 
-    subgraph CORE["Core Services"]
+    subgraph Core["Core Services"]
         STORE["Store (SQLite / TursoDB)"]
         VAL["Static Validator & Redactor"]
         REG["12-Harness Registry & Atomic I/O"]
         SYNC["Zero-Trust Peer Sync"]
     end
 
-    STORE --> DB[("SQLite (~/.mcp-pita/pita.db)\nor TursoDB (libsql://)")]
-    REG --> HARNESSES["12 Coding Agent Harnesses\n(Global & Project Scopes)"]
+    subgraph Targets["Persistence & Harnesses"]
+        DB[("SQLite (~/.mcp-pita/pita.db)<br/>or TursoDB (libSQL)")]
+        HARNESSES["12 Coding Agent Harnesses<br/>(Global & Project Scopes)"]
+    end
+
+    CLI --> Core
+    UI --> REST
+    PEER --> REST
+    AGENT --> MCPSRV
+    REST --> Core
+    MCPSRV --> Core
+    STORE --> DB
+    REG --> HARNESSES
 ```
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for full package boundaries, SQL schema definitions, and atomic deployment sequences.

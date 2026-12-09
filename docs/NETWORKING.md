@@ -65,19 +65,19 @@ sequenceDiagram
     participant Val as Local Validator
     participant DB as Local Store (SQLite/Turso)
 
-    Client->>Peer: GET /share/v1/catalogue (Authorization: Bearer ...)
-    Peer->>Peer: Filter Shareable=true & Validated/Pass|Warn only
-    Peer->>Peer: RedactMCPForSharing (Env/Headers -> ${KEY}, strip URL creds)
-    Peer-->>Client: 200 OK CatalogueBundle (MCPs + Skills + SHA256)
+    Client->>Peer: GET /share/v1/catalogue (Bearer token)
+    Peer->>Peer: Filter Shareable=true and pass or warn only
+    Peer->>Peer: RedactMCPForSharing (Env/Headers to placeholders, strip URL creds)
+    Peer-->>Client: 200 OK CatalogueBundle (MCPs, Skills, SHA256)
 
     loop Each Skill in Bundle
-        Client->>Client: Normalize slug & compute local SHA256(Content, Files)
+        Client->>Client: Normalize slug and compute local SHA256(Content, Files)
         alt SHA256 mismatch
-            Client->>Client: Reject into SyncResult.SkillsRejected ("sha256 mismatch")
+            Client->>Client: Reject into SyncResult.SkillsRejected (sha256 mismatch)
         else SHA256 verified
-            Client->>Val: ValidateSkill(&skill) (ignores remote validation_status)
+            Client->>Val: ValidateSkill(skill) (ignores remote validation_status)
             alt StatusFail
-                Client->>Client: Reject into SyncResult.SkillsRejected (rule IDs + risk score)
+                Client->>Client: Reject into SyncResult.SkillsRejected (rule IDs and risk score)
             else StatusPass or StatusWarn
                 Client->>DB: UpsertSkill (Source = peer URL)
             end
@@ -85,9 +85,9 @@ sequenceDiagram
     end
 
     loop Each MCP in Bundle
-        Client->>Val: RedactMCPForSharing + ValidateMCP(&mcp)
+        Client->>Val: RedactMCPForSharing and ValidateMCP(mcp)
         alt StatusFail
-            Client->>Client: Record in SyncResult.Errors & skip
+            Client->>Client: Record in SyncResult.Errors and skip
         else Validated
             Client->>DB: UpsertMCP (Source = peer URL)
         end

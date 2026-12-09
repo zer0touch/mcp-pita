@@ -12,7 +12,7 @@ flowchart LR
         CLI["CLI (mcp-pita)"]
         WEB["Embedded Web UI (SPA)"]
         AGENT["AI Coding Agents (HTTP / SSE / Stdio)"]
-        PEER["Remote Peer Nodes (/share/v1/*)"]
+        PEER["Remote Peer Nodes (/share/v1)"]
     end
 
     subgraph HTTP["HTTP & Protocol Layer"]
@@ -22,6 +22,7 @@ flowchart LR
     end
 
     subgraph Core["Core Domain Services"]
+        STORE["Store Layer (internal/store)"]
         VAL["Static Security Scanner (internal/validator)"]
         HAR["Harness Registry & Atomic I/O (internal/harness)"]
         NET["Peer Bundle & Zero-Trust Sync (internal/network)"]
@@ -30,10 +31,11 @@ flowchart LR
 
     subgraph Storage["Persistence & Targets"]
         SQL["Local SQLite (~/.mcp-pita/pita.db, WAL)"]
-        TURSO["Remote TursoDB (libsql:// / https://)"]
+        TURSO["Remote TursoDB (libSQL / HTTPS)"]
         AGENTS["12 Harness Configs & Skills Dirs"]
     end
 
+    CLI --> STORE
     CLI --> VAL
     CLI --> HAR
     CLI --> NET
@@ -46,10 +48,12 @@ flowchart LR
 
     SRV --> UI
     SRV --> MCPSRV
+    SRV --> STORE
     SRV --> VAL
     SRV --> HAR
     SRV --> NET
 
+    MCPSRV --> STORE
     MCPSRV --> VAL
     MCPSRV --> HAR
     NET --> VAL
@@ -57,12 +61,8 @@ flowchart LR
     VAL --> MOD
     HAR --> MOD
     NET --> MOD
-    SRV --> SQL
-    SRV --> TURSO
-    CLI --> SQL
-    CLI --> TURSO
-    MCPSRV --> SQL
-    MCPSRV --> TURSO
+    STORE --> SQL
+    STORE --> TURSO
     HAR --> AGENTS
 ```
 
@@ -202,14 +202,14 @@ sequenceDiagram
     loop Each Resolved Adapter
         alt Item is MCP Server
             Reg->>FS: Read existing JSON/JSONC/TOML into map[string]any
-            Note over Reg,FS: Strip JSONC comments/trailing commas;<br/>abort cleanly if syntax invalid
+            Note over Reg,FS: Strip JSONC comments and trailing commas,<br/>abort cleanly if syntax is invalid
             Reg->>Reg: Transform MCPServer to target schema<br/>(Standard / VSCode / OpenCode / Zed / Codex)
             Reg->>Reg: Merge under rootKey[slug], preserving all other keys
-            Reg->>FS: CreateTemp -> Write -> Chmod -> Sync -> Close -> os.Rename
+            Reg->>FS: CreateTemp, Write, Chmod, Sync, Close, os.Rename
         else Item is Skill
-            Reg->>Reg: Validate slug & every file path against traversal
-            Reg->>FS: Stage SKILL.md + auxiliary files in .mcp-pita-skill-*
-            Reg->>FS: Backup existing dir (if any) & os.Rename stage -> target
+            Reg->>Reg: Validate slug and every file path against traversal
+            Reg->>FS: Stage SKILL.md and auxiliary files in .mcp-pita-skill-*
+            Reg->>FS: Backup existing dir (if any) and os.Rename stage to target
         end
         Caller->>Store: RecordInstallation(item_type, slug, harness_id, scope, hash)
     end
