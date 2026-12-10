@@ -103,7 +103,7 @@ func (s *Server) handleSyncPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	res, err := network.PullFromSavedPeer(r.Context(), s.cfg.Store, id)
+	res, err := network.PullFromSavedPeerWithEmbedder(r.Context(), s.cfg.Store, id, s.embedder())
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErrorJSON(w, http.StatusNotFound, fmt.Sprintf("peer %q not found", id))
@@ -139,7 +139,7 @@ func (s *Server) handleNetworkPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := network.PullFromPeer(r.Context(), s.cfg.Store, cleanURL, strings.TrimSpace(req.APIToken))
+	res, err := network.PullFromPeerWithEmbedder(r.Context(), s.cfg.Store, cleanURL, strings.TrimSpace(req.APIToken), s.embedder())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error":  err.Error(),
@@ -227,6 +227,8 @@ func (s *Server) handleShareManifest(w http.ResponseWriter, r *http.Request) {
 		"generated_at":   bundle.GeneratedAt,
 		"mcp_count":      len(bundle.MCPServers),
 		"skill_count":    len(bundle.Skills),
+		"role_count":     len(bundle.Roles),
+		"memory_count":   len(bundle.Memories),
 		"token_required": s.cfg.ShareToken != "",
 	})
 }

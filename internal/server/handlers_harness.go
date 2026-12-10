@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -117,6 +118,14 @@ func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
 				m.Shareable = false
 			}
 			if req.Import {
+				emb := s.embedder()
+				vec, embErr := emb.Embed(r.Context(), embeddings.TextForMCP(m))
+				if embErr != nil {
+					scanErrors = append(scanErrors, fmt.Sprintf("embed mcp %q: %v", m.Slug, embErr))
+					continue
+				}
+				m.Embedding = vec
+				m.EmbeddingModel = emb.Model()
 				if err := s.cfg.Store.UpsertMCP(r.Context(), &m); err != nil {
 					scanErrors = append(scanErrors, fmt.Sprintf("import mcp %q: %v", m.Slug, err))
 					continue
@@ -138,6 +147,14 @@ func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
 			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
 			validator.ValidateSkill(&sk)
 			if req.Import {
+				emb := s.embedder()
+				vec, embErr := emb.Embed(r.Context(), embeddings.TextForSkill(sk))
+				if embErr != nil {
+					scanErrors = append(scanErrors, fmt.Sprintf("embed skill %q: %v", sk.Slug, embErr))
+					continue
+				}
+				sk.Embedding = vec
+				sk.EmbeddingModel = emb.Model()
 				if err := s.cfg.Store.UpsertSkill(r.Context(), &sk); err != nil {
 					scanErrors = append(scanErrors, fmt.Sprintf("import skill %q: %v", sk.Slug, err))
 					continue

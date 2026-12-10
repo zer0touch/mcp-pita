@@ -1,15 +1,41 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
 )
+
+type skillInputRequest struct {
+	models.Skill
+	SkipAgentScan bool   `json:"skip_agent_scan"`
+	AgentScanner  string `json:"agent_scanner"`
+}
+
+type revalidateSkillRequest struct {
+	SkipAgentScan bool   `json:"skip_agent_scan"`
+	AgentScanner  string `json:"agent_scanner"`
+}
+
+func (s *Server) validateSkillDual(ctx context.Context, sk *models.Skill, skipAgentScan bool, agentScanner string) models.ValidationReport {
+	report := validator.ValidateSkill(sk)
+	if !skipAgentScan {
+		scanner := s.scannerForRequest(agentScanner)
+		if scanner != nil {
+			agentRes := scanner.ScanSkill(ctx, sk)
+			report = agentscan.MergeValidation(report, agentRes, sk)
+		}
+	}
+	return report
+}
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	if !s.requireStore(w) {
@@ -41,11 +67,12 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 	if !s.requireStore(w) {
 		return
 	}
-	var sk models.Skill
-	if err := decodeJSONBody(w, r, &sk); err != nil {
+	var req skillInputRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sk := req.Skill
 
 	normSlug, err := resolveSkillSlugInput(sk.Slug, sk.Name)
 	if err != nil {
@@ -63,7 +90,16 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
-	validator.ValidateSkill(&sk)
+	s.validateSkillDual(r.Context(), &sk, req.SkipAgentScan, req.AgentScanner)
+
+	emb := s.embedder()
+	vec, err := emb.Embed(r.Context(), embeddings.TextForSkill(sk))
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("embed skill: %v", err))
+		return
+	}
+	sk.Embedding = vec
+	sk.EmbeddingModel = emb.Model()
 
 	if err := s.cfg.Store.UpsertSkill(r.Context(), &sk); err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("save skill: %v", err))
@@ -80,17 +116,18 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleValidateSkill(w http.ResponseWriter, r *http.Request) {
-	var sk models.Skill
-	if err := decodeJSONBody(w, r, &sk); err != nil {
+	var req skillInputRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sk := req.Skill
 	if sk.Content == "" && sk.Files != nil {
 		if md, ok := sk.Files["SKILL.md"]; ok {
 			sk.Content = md
 		}
 	}
-	report := validator.ValidateSkill(&sk)
+	report := s.validateSkillDual(r.Context(), &sk, req.SkipAgentScan, req.AgentScanner)
 	writeJSON(w, http.StatusOK, report)
 }
 
@@ -126,11 +163,12 @@ func (s *Server) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var sk models.Skill
-	if err := decodeJSONBody(w, r, &sk); err != nil {
+	var req skillInputRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sk := req.Skill
 	sk.Slug = existing.Slug
 	if strings.TrimSpace(sk.Name) == "" {
 		sk.Name = existing.Name
@@ -145,7 +183,16 @@ func (s *Server) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
-	validator.ValidateSkill(&sk)
+	s.validateSkillDual(r.Context(), &sk, req.SkipAgentScan, req.AgentScanner)
+
+	emb := s.embedder()
+	vec, err := emb.Embed(r.Context(), embeddings.TextForSkill(sk))
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("embed skill: %v", err))
+		return
+	}
+	sk.Embedding = vec
+	sk.EmbeddingModel = emb.Model()
 
 	if err := s.cfg.Store.UpsertSkill(r.Context(), &sk); err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("update skill: %v", err))
@@ -186,6 +233,11 @@ func (s *Server) handleRevalidateSkill(w http.ResponseWriter, r *http.Request) {
 	if !s.requireStore(w) {
 		return
 	}
+	var req revalidateSkillRequest
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	slug := r.PathValue("slug")
 	sk, err := s.cfg.Store.GetSkillBySlug(r.Context(), slug)
 	if err != nil {
@@ -198,7 +250,16 @@ func (s *Server) handleRevalidateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
-	validator.ValidateSkill(sk)
+	s.validateSkillDual(r.Context(), sk, req.SkipAgentScan, req.AgentScanner)
+
+	emb := s.embedder()
+	vec, err := emb.Embed(r.Context(), embeddings.TextForSkill(*sk))
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("embed skill: %v", err))
+		return
+	}
+	sk.Embedding = vec
+	sk.EmbeddingModel = emb.Model()
 
 	if err := s.cfg.Store.UpsertSkill(r.Context(), sk); err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("save revalidated skill: %v", err))
@@ -231,7 +292,7 @@ func (s *Server) handleApplySkill(w http.ResponseWriter, r *http.Request) {
 
 	if sk.Validation == nil || sk.ValidationStatus == models.StatusPending {
 		sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
-		validator.ValidateSkill(sk)
+		s.validateSkillDual(r.Context(), sk, false, "")
 		_ = s.cfg.Store.UpsertSkill(r.Context(), sk)
 	}
 

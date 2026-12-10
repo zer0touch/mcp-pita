@@ -2,9 +2,9 @@
 
 MCP PITA serves two HTTP APIs and a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server from the same HTTP multiplexer ([`internal/server`](../internal/server/server.go) and [`internal/mcpserver`](../internal/mcpserver/server.go)):
 
-1. **Management REST API** (`/api/v1/*`) — Used by the embedded Web UI and automation scripts (`8 MiB` max JSON body).
-2. **Peer Sharing API** (`/share/v1/*`) — Read-only catalogue distribution endpoints optionally protected by Bearer token authentication.
-3. **MCP JSON-RPC 2.0 Server** (`/mcp`, `/mcp/sse`, and `mcp-pita mcp-stdio`) — Agent-facing tool and resource protocol (`4 MiB` max JSON-RPC payload, up to `128` requests per batch).
+1. **Management REST API** (`/api/v1/*`) — Used by the embedded 8-view Web UI and automation scripts (`8 MiB` max JSON body).
+2. **Peer Sharing API** (`/share/v1/*`) — Read-only catalogue & knowledge distribution endpoints optionally protected by Bearer token authentication.
+3. **MCP JSON-RPC 2.0 Server** (`/mcp`, `/mcp/sse`, and `mcp-pita mcp-stdio`) — Agent-facing tool and resource protocol (`4 MiB` max JSON-RPC payload, up to `128` requests per batch), exposing up to **16 tools** and **6 resources**.
 
 All endpoints include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, Accept`).
 
@@ -20,19 +20,22 @@ Errors return JSON with an `"error"` message field:
 }
 ```
 
-### Health & Stats
+### Health, Stats & Scanner Status
 
 #### `GET /api/v1/health`
-Returns server status, build version, active database driver (`"sqlite"` or `"turso/libsql"`), node name, default project directory, and aggregate catalogue statistics.
+Returns server status, build version, active SurrealDB driver (`"surrealdb/surrealkv"`, `"surrealdb/mem"`, or `"surrealdb/remote"`), node name, default project directory, embedded `libghostty-vt` version, active embedding provider/model, and aggregate catalogue + knowledge statistics.
 
 **Response (`200 OK`)**:
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
-  "driver": "sqlite",
+  "version": "2.0.0",
+  "driver": "surrealdb/surrealkv",
   "node_name": "dev-mac",
   "project_dir": ".",
+  "ghostty_version": "libghostty-vt 1.0.3-dev+45b9942",
+  "embed_provider": "local",
+  "embed_model": "mcp-pita-hash-384-v1",
   "stats": {
     "total_mcps": 4,
     "validated_mcps": 4,
@@ -43,8 +46,30 @@ Returns server status, build version, active database driver (`"sqlite"` or `"tu
     "failed_skills": 0,
     "shareable_skills": 5,
     "total_installations": 9,
-    "total_peers": 2
+    "total_peers": 2,
+    "total_roles": 3,
+    "total_memories": 14,
+    "total_relations": 8,
+    "indexed_embeddings": 27
   }
+}
+```
+
+#### `GET /api/v1/scanner/agents`
+Lists locally detected coding agent CLIs (and `MCP_PITA_AGENT_SCANNER_CMD` when set) available for Ghostty PTY skill security scanning alongside the embedded `libghostty-vt` version.
+
+**Response (`200 OK`)**:
+```json
+{
+  "agents": [
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "binary_path": "/usr/local/bin/claude",
+      "source": "path"
+    }
+  ],
+  "ghostty_version": "libghostty-vt 1.0.3-dev+45b9942"
 }
 ```
 
@@ -71,7 +96,7 @@ Lists MCP servers ordered by `slug`.
 ```
 
 #### `POST /api/v1/mcps`
-Creates or updates an MCP server by normalized `slug` (falling back to `name`), runs `validator.ValidateMCP`, and forces `shareable = false` if validation fails (`validated = false`).
+Creates or updates an MCP server by normalized `slug` (falling back to `name`), runs `validator.ValidateMCP`, forces `shareable = false` if validation fails (`validated = false`), and computes semantic vector embeddings (`embedding_model`).
 
 **Request Body**:
 ```json
@@ -91,13 +116,13 @@ Creates or updates an MCP server by normalized `slug` (falling back to `name`), 
 }
 ```
 
-**Response (`201 Created`)**: Full `MCPServer` object including `id`, `validated`, `validation`, `created_at`, `updated_at`.
+**Response (`201 Created`)**: Full `MCPServer` object including `id`, `validated`, `validation`, `embedding_model`, `created_at`, `updated_at` (`embedding` is omitted from JSON via `json:"-"`).
 
 #### `GET /api/v1/mcps/{slug}`
 Fetches a single MCP server (`200 OK` or `404 Not Found`).
 
 #### `PUT /api/v1/mcps/{slug}`
-Updates an existing MCP server (`slug` stays locked to the existing record), re-runs `ValidateMCP`, and returns `200 OK` with the updated `MCPServer` (or `404 Not Found`).
+Updates an existing MCP server (`slug` stays locked to the existing record), re-runs `ValidateMCP`, recomputes embeddings, and returns `200 OK` with the updated `MCPServer` (or `404 Not Found`).
 
 #### `DELETE /api/v1/mcps/{slug}`
 Deletes an MCP server from the catalogue (`200 OK`: `{"deleted": true, "slug": "..."}`, or `404 Not Found`).
@@ -151,7 +176,7 @@ Removes an MCP server entry from target harness configs and deletes matching ins
 
 ---
 
-### Agent Skills & Validation
+### Agent Skills & Dual Validation
 
 #### `GET /api/v1/skills`
 Lists skills ordered by `slug`.
@@ -172,7 +197,7 @@ Lists skills ordered by `slug`.
 ```
 
 #### `POST /api/v1/skills`
-Creates or updates a skill, computes `sha256` via `models.ComputeSkillSHA256`, runs `validator.ValidateSkill` (automatically forcing `shareable = false` if `status == "fail"`), stores the skill, and returns `201 Created` with the `Skill` object.
+Creates or updates a skill, computes `sha256` via `models.ComputeSkillSHA256`, runs **Dual Skill Validation** (`validator.ValidateSkill` + `agentscan.Scanner.ScanSkill` via Ghostty PTY merged with `agentscan.MergeValidation`, unless `skip_agent_scan: true`), forces `shareable = false` if `status == "fail"`, embeds via `TextForSkill`, persists the skill, and returns `201 Created` with the `Skill` object.
 
 **Request Body**:
 ```json
@@ -187,41 +212,65 @@ Creates or updates a skill, computes `sha256` via `models.ComputeSkillSHA256`, r
     "scripts/lint.sh": "#!/usr/bin/env bash\ngo vet ./...\n"
   },
   "tags": ["go", "review"],
-  "shareable": true
+  "shareable": true,
+  "skip_agent_scan": false,
+  "agent_scanner": ""
 }
 ```
+- `skip_agent_scan` *(optional `bool`, default `false`)*: When `true`, skips the sandboxed agent-harness Ghostty PTY scan and runs static validation only.
+- `agent_scanner` *(optional `string`)*: Preferred scanner harness ID (`claude-code`, `gemini-cli`, `codex`, `opencode`, `antigravity`, `cursor`, `custom`) for this request.
 
 #### `POST /api/v1/skills/validate`
-Runs a live static security pre-scan (`validator.ValidateSkill`) **without persisting** to the database.
+Runs a live **Dual Security Pre-Scan** (`ValidateSkill` + optional Ghostty PTY `ScanSkill`) **without persisting** to the database.
 
-**Request Body**: Same fields as `POST /api/v1/skills` (`content` and optional `slug`, `name`, `files`).
+**Request Body**: Same fields as `POST /api/v1/skills` (`content`, optional `slug`, `name`, `files`, `skip_agent_scan`, `agent_scanner`).
 
 **Response (`200 OK`)**: `models.ValidationReport`:
 ```json
 {
   "status": "pass",
   "risk_score": 0,
-  "summary": "PASS (risk 0/100): 0 findings across 30 rules",
+  "summary": "PASS (risk 0/100): 0 findings across 30 rules | Agent (pass): Clean skill",
   "findings": [],
   "checked_rules": 30,
-  "scanned_at": "2026-12-09T11:00:00Z"
+  "agent_scan": {
+    "status": "pass",
+    "harness_id": "claude-code",
+    "command": "claude -p <review-prompt> --output-format text",
+    "summary": "Clean skill",
+    "risk_score": 0,
+    "terminal_plain": "...",
+    "terminal_html": "<style>...</style>...",
+    "duration_ms": 1420,
+    "scanned_at": "2026-12-10T11:00:00Z"
+  },
+  "scanned_at": "2026-12-10T11:00:00Z"
 }
 ```
+*(When no local agent CLI is installed, `agent_scan.status` is `"skipped_no_agent"` and static validation remains authoritative. When `skip_agent_scan` is `true`, `agent_scan` is omitted.)*
 
 #### `GET /api/v1/skills/{slug}`
-Fetches a single skill including `content`, `files`, `sha256`, and `validation` (`200 OK` or `404 Not Found`).
+Fetches a single skill including `content`, `files`, `sha256`, `embedding_model`, and `validation` (with `agent_scan` if executed) (`200 OK` or `404 Not Found`).
 
 #### `PUT /api/v1/skills/{slug}`
-Updates an existing skill (`slug` stays locked), recomputes `sha256`, re-validates, persists, and returns `200 OK` with the updated `Skill`.
+Updates an existing skill (`slug` stays locked), recomputes `sha256`, re-runs Dual Skill Validation (honoring `skip_agent_scan` / `agent_scanner`), re-embeds, persists, and returns `200 OK` with the updated `Skill`.
 
 #### `DELETE /api/v1/skills/{slug}`
 Deletes a skill (`200 OK`: `{"deleted": true, "slug": "..."}`, or `404 Not Found`).
 
 #### `POST /api/v1/skills/{slug}/revalidate`
-Recomputes `sha256`, re-runs `validator.ValidateSkill` on the stored skill, saves the updated status/report, and returns `200 OK` with the updated `Skill`.
+Recomputes `sha256`, re-runs Dual Skill Validation on the stored skill, re-embeds, saves the updated status/report, and returns `200 OK` with the updated `Skill`.
+
+**Optional Request Body**:
+```json
+{
+  "skip_agent_scan": false,
+  "agent_scanner": ""
+}
+```
 
 #### `POST /api/v1/skills/{slug}/apply`
-Deploys a validated skill (`pass` or `warn`) to target harnesses. If the skill has `pending` or missing validation, runs `ValidateSkill` first.
+Deploys a validated skill (`pass` or `warn`) to target harnesses. If the skill has `pending` or missing validation, runs Dual Skill Validation first.
 
 **Security Gate (`422 Unprocessable Entity`)**: Refuses skills with `validation_status == "fail"` (or non-`pass`/`warn` status):
 ```json
@@ -237,6 +286,210 @@ Deploys a validated skill (`pass` or `warn`) to target harnesses. If the skill h
 
 #### `POST /api/v1/skills/{slug}/remove`
 Removes `<skillsDir>/<slug>/` from target harnesses and cleans up installation records (`200 OK`: `{"results": [...]}`).
+
+---
+
+### Agent Roles & Personas
+
+#### `GET /api/v1/roles`
+Lists agent role personas ordered by `slug`.
+
+**Query Parameters**:
+- `query` — Case-insensitive substring match against `slug`, `name`, `description`, `system_prompt`, `capabilities`, and `tags`.
+- `tag` — Case-insensitive tag filter.
+- `shareable` — Truthy returns only shareable roles.
+
+**Response (`200 OK`)**: `{"roles": [...], "items": [...]}`.
+
+#### `POST /api/v1/roles`
+Creates or updates an agent role persona by normalized `slug` (falling back to `name`), computes vector embeddings via `TextForRole`, stores the role, appends a `"role_upsert"` audit entry, and returns `201 Created` with the `Role` object.
+
+**Request Body**:
+```json
+{
+  "slug": "security-auditor",
+  "name": "Security Auditor",
+  "description": "Defensive code and skill reviewer",
+  "system_prompt": "Inspect every diff for credential leaks and injection vectors.",
+  "capabilities": ["static-analysis", "threat-modeling"],
+  "recommended_skills": ["go-review"],
+  "recommended_mcps": ["context7"],
+  "default_harness": "claude-code",
+  "tags": ["security", "review"],
+  "shareable": true
+}
+```
+
+#### `GET /api/v1/roles/{slug}`
+Fetches a single role persona (`200 OK` or `404 Not Found`).
+
+#### `PUT /api/v1/roles/{slug}`
+Updates an existing role persona (`slug` stays locked), recomputes embeddings, and returns `200 OK` with the updated `Role` (or `404 Not Found`).
+
+#### `DELETE /api/v1/roles/{slug}`
+Deletes a role persona (`200 OK`: `{"deleted": true, "slug": "..."}`, or `404 Not Found`).
+
+---
+
+### Agent Memories & Semantic Recall
+
+#### `GET /api/v1/memories`
+Lists non-expired memories ordered by `importance DESC`, `updated_at DESC`, `slug ASC`.
+
+**Query Parameters**:
+- `query` — Substring match across `slug`, `title`, `summary`, `content`, and `tags`.
+- `kind` — `fact`, `decision`, `preference`, `architecture`, `convention`, `gotcha`, `context`, or `session`.
+- `scope` — `global`, `project`, `role`, or `session`.
+- `project_path` *(alias `project`)* — Filter by project path.
+- `role_slug` *(alias `role`)* — Filter by normalized role slug.
+- `tag` — Case-insensitive tag filter.
+- `shareable` — Truthy returns only shareable memories.
+- `limit` — Positive integer cap.
+
+**Response (`200 OK`)**: `{"memories": [...], "items": [...]}`.
+
+#### `POST /api/v1/memories`
+Creates or updates a memory record by normalized `slug` (falling back to `title`), embeds via `TextForMemory`, appends `"memory_upsert"` audit entry, and returns `201 Created`.
+
+**Request Body**:
+```json
+{
+  "slug": "surreal-cgo-flags",
+  "title": "SurrealDB v3 CGO Build Flags",
+  "content": "Always set PKG_CONFIG_PATH and CGO_LDFLAGS for libghostty-vt and libsurrealdb_c.",
+  "summary": "Required CGO flags for native libs",
+  "kind": "convention",
+  "scope": "project",
+  "project_path": "/path/to/repo",
+  "role_slug": "backend-engineer",
+  "agent_id": "claude-code",
+  "tags": ["cgo", "build"],
+  "metadata": { "source": "review" },
+  "importance": 0.9,
+  "confidence": 0.95,
+  "shareable": true,
+  "expires_at": "2026-12-31T23:59:59Z"
+}
+```
+- `kind` defaults to `"context"`.
+- `scope` defaults to `"project"` when `project_path` is non-empty, otherwise `"global"`.
+- `importance` defaults to `0.5` (clamped to `[0, 1]`); `confidence` defaults to `1.0` (clamped to `[0, 1]`).
+
+#### `POST /api/v1/memories/search`
+Runs semantic cosine + lexical search (or filtered listing when `query` is empty) across non-expired memories and increments `access_count` (`TouchMemoryAccess`) for every returned memory.
+
+**Optional Request Body**:
+```json
+{
+  "query": "cgo build flags",
+  "kind": "convention",
+  "scope": "project",
+  "project_path": "/path/to/repo",
+  "role_slug": "",
+  "tag": "",
+  "limit": 10
+}
+```
+
+**Response (`200 OK`)**:
+```json
+{
+  "memories": [ ... ],
+  "hits": [
+    {
+      "item_type": "memory",
+      "slug": "surreal-cgo-flags",
+      "name": "SurrealDB v3 CGO Build Flags",
+      "description": "Required CGO flags for native libs",
+      "score": 0.8921,
+      "tags": ["cgo", "build"],
+      "scope": "project",
+      "kind": "convention",
+      "metadata": { "access_count": 1, "confidence": 0.95, "importance": 0.9, "project_path": "/path/to/repo", "role_slug": "backend-engineer" }
+    }
+  ]
+}
+```
+
+#### `GET /api/v1/memories/{slug}`
+Fetches a single memory (`200 OK` or `404 Not Found`).
+
+#### `PUT /api/v1/memories/{slug}`
+Updates an existing memory (`slug` locked, `access_count` preserved), re-embeds via `TextForMemory`, appends `"memory_update"` audit entry, and returns `200 OK` (or `404 Not Found`).
+
+#### `DELETE /api/v1/memories/{slug}`
+Deletes a memory (`200 OK`: `{"deleted": true, "slug": "..."}`, or `404 Not Found`).
+
+---
+
+### Knowledge Graph Relations
+
+#### `GET /api/v1/relations`
+Lists directed weighted knowledge graph edges stored in SurrealDB's `relates_to` relation table.
+
+**Query Parameters**:
+- `from_type` *(alias `type`)* — Optional entity type (`memory`, `role`, `skill`, or `mcp`).
+- `from_slug` *(alias `slug`)* — Optional entity slug (matches edges where entity is source or target).
+
+**Response (`200 OK`)**: `{"relations": [...], "items": [...]}`.
+
+#### `POST /api/v1/relations`
+Creates or updates a directed graph edge using `RELATE $from -> relates_to -> $to CONTENT $data` (`weight` defaults to `1.0`).
+
+**Request Body**:
+```json
+{
+  "from_type": "memory",
+  "from_slug": "surreal-cgo-flags",
+  "relation": "applies_to",
+  "to_type": "role",
+  "to_slug": "backend-engineer",
+  "weight": 0.9,
+  "note": "Needed for building native dependencies"
+}
+```
+
+**Response (`201 Created`)**: Created/updated `MemoryRelation` object (`id`, `from_type`, `from_slug`, `relation`, `to_type`, `to_slug`, `weight`, `note`, `created_at`).
+
+#### `DELETE /api/v1/relations/{id}`
+Deletes a graph edge by `uid` or `relates_to:<id>` (`200 OK`: `{"deleted": true, "id": "..."}`, or `404 Not Found`).
+
+---
+
+### Semantic Discovery & Blank-Agent Bootstrap
+
+#### `POST /api/v1/discover`
+Performs cross-entity semantic vector + lexical discovery across validated MCPs, validated skills (`pass`/`warn` only — `fail`/`pending` never leak), roles, and non-expired memories.
+
+**Request Body**:
+```json
+{
+  "query": "security audit git review",
+  "types": ["mcp", "skill", "role", "memory"],
+  "limit": 8
+}
+```
+- `query` *(required)*: Natural-language search query.
+- `types` *(optional)*: Subset of `"mcp"`, `"skill"`, `"role"`, `"memory"` (defaults to all four).
+- `limit` *(optional, default `8`)*: Max hits per entity type.
+
+**Response (`200 OK`)**: `models.DiscoveryResult` (`query`, `provider`, `model`, `mcps`, `skills`, `roles`, `memories`).
+
+#### `POST /api/v1/bootstrap`
+Assembles a curated `models.BootstrapContext` for onboarding a brand-new blank agent onto a project or task: detects project harnesses, ranks eligible memories (`global`, matching `project_path`, matching `role_slug`), ranks roles, collects connected `relates_to` graph edges, and includes validated skills (`pass`/`warn` only) and secret-redacted validated MCPs.
+
+**Optional Request Body**:
+```json
+{
+  "project_path": "/path/to/repo",
+  "task": "Review codebase conventions and run security validation",
+  "role_slug": "security-auditor",
+  "limit": 10
+}
+```
+*(Falls back to server `ProjectDir` or `"."` when `project_path` is omitted; `limit` defaults to `10`.)*
+
+**Response (`200 OK`)**: `models.BootstrapContext` (`project_path`, `task`, `role_slug`, `detected_harnesses`, `memories`, `relations`, `recommended_roles`, `validated_skills`, `validated_mcps`, `generated_at`).
 
 ---
 
@@ -257,7 +510,7 @@ Returns metadata, config paths, skills directories, project markers, and global/
 ```
 
 #### `POST /api/v1/harnesses/scan`
-Scans target harnesses for existing MCP servers and skills, runs static validation on every discovered item, and optionally imports them into the catalogue (`"import": true`).
+Scans target harnesses for existing MCP servers and skills, runs static validation on every discovered item, and when `"import": true` computes embeddings and stores items in SurrealDB.
 
 **Request Body**:
 ```json
@@ -327,10 +580,10 @@ Registers a new sync peer (`http://` or `https://`). Returns `201 Created` with 
 Removes a peer by `id` or `name` (`200 OK`: `{"deleted": true, "id": "..."}`, or `404 Not Found`).
 
 #### `POST /api/v1/peers/{id}/sync`
-Pulls and zero-trust validates the catalogue bundle from the saved peer identified by `id` or `name`, updates `last_sync_at` and `last_status`, and returns `200 OK` with `models.SyncResult` (or `502 Bad Gateway` with `{"error": "...", "result": ...}` if unreachable).
+Pulls and zero-trust validates the catalogue bundle (MCPs, Skills, Roles, Memories) from the saved peer identified by `id` or `name`, recomputes local embeddings (`PullFromSavedPeerWithEmbedder`), updates `last_sync_at` and `last_status`, and returns `200 OK` with `models.SyncResult` (or `502 Bad Gateway` with `{"error": "...", "result": ...}` if unreachable).
 
 #### `POST /api/v1/network/pull`
-One-off zero-trust pull from an arbitrary peer URL without saving the peer.
+One-off zero-trust pull from an arbitrary peer URL without saving the peer (`PullFromPeerWithEmbedder`).
 
 **Request Body**:
 ```json
@@ -348,6 +601,10 @@ One-off zero-trust pull from an arbitrary peer URL without saving the peer.
   "mcps_updated": 0,
   "skills_added": 1,
   "skills_updated": 0,
+  "roles_added": 1,
+  "roles_updated": 0,
+  "memories_added": 3,
+  "memories_updated": 0,
   "skills_rejected": [
     {
       "slug": "disguised-evil",
@@ -356,7 +613,7 @@ One-off zero-trust pull from an arbitrary peer URL without saving the peer.
       "status": "fail"
     }
   ],
-  "synced_at": "2026-12-09T11:02:00Z"
+  "synced_at": "2026-12-10T11:02:00Z"
 }
 ```
 
@@ -388,11 +645,12 @@ When `ShareToken` (`--token`) is configured on the server, all `/share/v1/*` rou
 Every `/share/v1/*` endpoint builds from `network.BuildShareBundle`, guaranteeing:
 - Only `shareable == true && validated == true` MCP servers are included, and **all** secrets are redacted via `RedactMCPForSharing`.
 - Only `shareable == true && (validation_status == "pass" || validation_status == "warn")` skills are included (`fail` and `pending` skills are never exposed), with `sha256` populated.
+- Only `shareable == true` roles and `shareable == true` non-expired memories are included.
 
 | Method & Path | Description | Response Shape |
 |---|---|---|
-| `GET /share/v1/manifest` | Node summary and shareable counts | `{"version", "node_name", "generated_at", "mcp_count", "skill_count", "token_required"}` |
-| `GET /share/v1/catalogue` | Full portable peer sync bundle (`CatalogueBundle`) | `{"version", "node_name", "generated_at", "mcp_servers": [...], "skills": [...]}` |
+| `GET /share/v1/manifest` | Node summary and shareable counts | `{"version", "node_name", "generated_at", "mcp_count", "skill_count", "role_count", "memory_count", "token_required"}` |
+| `GET /share/v1/catalogue` | Full portable peer sync bundle (`CatalogueBundle`) | `{"version", "node_name", "generated_at", "mcp_servers": [...], "skills": [...], "roles": [...], "memories": [...]}` |
 | `GET /share/v1/mcps` | Shareable, validated, secret-redacted MCPs only | `{"mcps": [...]}` |
 | `GET /share/v1/skills` | Shareable, non-fail/non-pending skills only | `{"skills": [...]}` |
 
@@ -413,20 +671,23 @@ Served over:
 | `initialize` | `{"protocolVersion": "2025-03-26"}` | Negotiates `"2025-03-26"` or `"2024-11-05"` (default `"2024-11-05"`). Returns `protocolVersion`, `capabilities: {"tools": {}, "resources": {}}`, `serverInfo: {"name": "mcp-pita", "version": "..."}`. |
 | `notifications/initialized` (or any `notifications/*` without `id`) | Optional | Returns `202 Accepted` with empty body over HTTP; emits no output over stdio. |
 | `ping` | `{}` | Returns `{}`. |
-| `tools/list` | `{}` | Returns `{"tools": [...]}` (7 tools by default, 8 when `--allow-install` is enabled). |
+| `tools/list` | `{}` | Returns `{"tools": [...]}` (**15** tools by default, **16** when `--allow-install` is enabled). |
 | `tools/call` | `{"name": "...", "arguments": {...}}` | Invokes tool and returns `{"content": [{"type": "text", "text": "..."}], "isError": bool}`. |
-| `resources/list` | `{}` | Returns `{"resources": [...]}` (3 `pita://` JSON resources). |
+| `resources/list` | `{}` | Returns `{"resources": [...]}` (**6** `pita://` JSON resources). |
 | `resources/read` | `{"uri": "pita://..."}` | Returns `{"contents": [{"uri": "...", "mimeType": "application/json", "text": "..."}]}`. |
 
-### MCP Resources (`resources/list` & `resources/read`)
+### MCP Resources (`resources/list` & `resources/read` — 6 Resources)
 
 | URI | Name | MIME Type | Description |
 |---|---|---|---|
-| `pita://catalogue/mcps` | Validated MCP Servers | `application/json` | Validated MCP server definitions with all secrets redacted via `RedactMCPForSharing`. |
+| `pita://catalogue/mcps` | Validated MCP Servers | `application/json` | Validated and secret-redacted MCP server definitions (`RedactMCPForSharing`). |
 | `pita://catalogue/skills` | Validated Agent Skills | `application/json` | Validated agent skills (`pass` or `warn` status only; `fail` and `pending` excluded). |
+| `pita://catalogue/roles` | Agent Role Personas | `application/json` | Configured agent role personas and recommended skills/MCPs. |
+| `pita://memory/global` | Global Agent Memories | `application/json` | Non-expired global-scope memories shared across projects. |
+| `pita://bootstrap` | Default Project Bootstrap Context | `application/json` | Curated `BootstrapContext` (memories, relations, roles, validated skills, and redacted MCPs) for the server's default project directory. |
 | `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 12 `models.HarnessInfo` entries with paths and detection states. |
 
-### MCP Tools (`tools/list` & `tools/call`)
+### MCP Tools (`tools/list` & `tools/call` — 16 Tools)
 
 #### 1. `search_validated_mcps`
 Search validated MCP servers with secret values automatically redacted (`${KEY_NAME}`).
@@ -483,7 +744,7 @@ Retrieve a validated skill's full `SKILL.md` content, auxiliary `files`, `sha256
   ```
 
 #### 5. `validate_skill_content`
-Run the 30-rule static security & data-harvesting scanner on candidate `SKILL.md` content and auxiliary files.
+Run the 30-rule static security & data-harvesting scanner on candidate `SKILL.md` content and auxiliary files (with optional Ghostty PTY agent review).
 - **Input Schema**:
   ```json
   {
@@ -496,6 +757,10 @@ Run the 30-rule static security & data-harvesting scanner on candidate `SKILL.md
         "type": "object",
         "additionalProperties": { "type": "string" },
         "description": "Optional map of relative auxiliary file paths to contents."
+      },
+      "agent_scan": {
+        "type": "boolean",
+        "description": "Optional: when true and an agent scanner is configured, also run isolated PTY agent scanning."
       }
     }
   }
@@ -525,7 +790,142 @@ Detect which AI coding harnesses are configured in a project directory (falling 
   }
   ```
 
-#### 8. `install_catalogue_item` *(Only advertised & enabled when `--allow-install` is set)*
+#### 8. `discover_capabilities`
+Semantic discovery across validated MCP servers, validated skills (`pass`/`warn` only), roles, and non-expired memories.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["query"],
+    "properties": {
+      "query": { "type": "string", "description": "Natural-language search query." },
+      "types": {
+        "type": "array",
+        "items": { "type": "string", "enum": ["mcp", "skill", "role", "memory"] },
+        "description": "Optional item types to search (defaults to all types)."
+      },
+      "limit": { "type": "integer", "description": "Maximum results per type (default 8)." }
+    }
+  }
+  ```
+
+#### 9. `search_roles`
+Search agent role personas by query (lexical and semantic when embedded) and/or tag.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "description": "Search text for role name, capabilities, prompt, or semantic similarity." },
+      "tag": { "type": "string", "description": "Filter by tag." }
+    }
+  }
+  ```
+
+#### 10. `get_role`
+Retrieve an agent role persona by slug along with its linked knowledge graph relations (`{"role": ..., "relations": [...]}`).
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["slug"],
+    "properties": {
+      "slug": { "type": "string", "description": "Role slug." }
+    }
+  }
+  ```
+
+#### 11. `memory_store`
+Persist or update an agent memory record with automatic semantic embedding and `memory_store` audit logging.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["title", "content"],
+    "properties": {
+      "slug": { "type": "string", "description": "Optional slug (normalized from title if omitted)." },
+      "title": { "type": "string", "description": "Short memory title." },
+      "content": { "type": "string", "description": "Detailed memory content." },
+      "summary": { "type": "string", "description": "Optional concise summary." },
+      "kind": { "type": "string", "enum": ["fact", "decision", "preference", "architecture", "convention", "gotcha", "context", "session"], "description": "Memory classification." },
+      "scope": { "type": "string", "enum": ["global", "project", "role", "session"], "description": "Visibility scope." },
+      "project_path": { "type": "string", "description": "Project path for project/session-scoped memories." },
+      "role_slug": { "type": "string", "description": "Associated role slug." },
+      "agent_id": { "type": "string", "description": "Originating agent identifier." },
+      "tags": { "type": "array", "items": { "type": "string" }, "description": "Categorization tags." },
+      "importance": { "type": "number", "description": "Importance weight in [0, 1]." },
+      "confidence": { "type": "number", "description": "Confidence score in [0, 1]." },
+      "shareable": { "type": "boolean", "description": "Whether this memory can be shared with peers." }
+    }
+  }
+  ```
+
+#### 12. `memory_search`
+Search or list agent memories (semantic vector search when `query` is provided) and increment `access_count` on matched records.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "description": "Semantic search query (if empty, lists filtered memories)." },
+      "kind": { "type": "string", "enum": ["fact", "decision", "preference", "architecture", "convention", "gotcha", "context", "session"], "description": "Filter by memory kind." },
+      "scope": { "type": "string", "enum": ["global", "project", "role", "session"], "description": "Filter by memory scope." },
+      "project_path": { "type": "string", "description": "Filter by project path." },
+      "role_slug": { "type": "string", "description": "Filter by role slug." },
+      "tag": { "type": "string", "description": "Filter by tag." },
+      "limit": { "type": "integer", "description": "Maximum memories to return (default 10)." }
+    }
+  }
+  ```
+
+#### 13. `memory_link`
+Create or update a directed weighted knowledge graph relation (`RELATE $from -> relates_to -> $to`) between two catalogue or memory items.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["from_type", "from_slug", "relation", "to_type", "to_slug"],
+    "properties": {
+      "from_type": { "type": "string", "enum": ["memory", "role", "skill", "mcp"], "description": "Source entity type." },
+      "from_slug": { "type": "string", "description": "Source entity slug." },
+      "relation": { "type": "string", "description": "Relationship verb (e.g. applies_to, depends_on, recommends)." },
+      "to_type": { "type": "string", "enum": ["memory", "role", "skill", "mcp"], "description": "Target entity type." },
+      "to_slug": { "type": "string", "description": "Target entity slug." },
+      "weight": { "type": "number", "description": "Edge weight (default 1.0)." },
+      "note": { "type": "string", "description": "Optional relationship note." }
+    }
+  }
+  ```
+
+#### 14. `memory_delete`
+Delete a stored memory record by slug and record a `memory_delete` audit entry.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["slug"],
+    "properties": {
+      "slug": { "type": "string", "description": "Memory slug." }
+    }
+  }
+  ```
+
+#### 15. `bootstrap_agent_context`
+Assemble relevant memories, graph relations, recommended roles, validated skills (`pass`/`warn` only), secret-redacted MCPs, and detected harnesses for an agent session.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "project_path": { "type": "string", "description": "Target project path (defaults to server default project dir or '.')." },
+      "task": { "type": "string", "description": "Task description used for semantic relevance ranking." },
+      "role_slug": { "type": "string", "description": "Optional role persona slug." },
+      "limit": { "type": "integer", "description": "Maximum items per section (default 10)." }
+    }
+  }
+  ```
+
+#### 16. `install_catalogue_item` *(Only advertised & enabled when `--allow-install` is set)*
 Deploy a validated MCP server or validated skill (`pass` or `warn`) to one or more target coding harnesses, recording installations and an `mcp_install` audit entry.
 - **Input Schema**:
   ```json

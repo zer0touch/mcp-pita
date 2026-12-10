@@ -48,26 +48,52 @@ const (
 	SeverityLow      Severity = "low"
 )
 
+// MemoryKind classifies the nature of a stored agent memory entry.
+type MemoryKind string
+
+const (
+	MemoryFact         MemoryKind = "fact"
+	MemoryDecision     MemoryKind = "decision"
+	MemoryPreference   MemoryKind = "preference"
+	MemoryArchitecture MemoryKind = "architecture"
+	MemoryConvention   MemoryKind = "convention"
+	MemoryGotcha       MemoryKind = "gotcha"
+	MemoryContext      MemoryKind = "context"
+	MemorySession      MemoryKind = "session"
+)
+
+// MemoryScope identifies the visibility boundary of a stored memory entry.
+type MemoryScope string
+
+const (
+	MemoryScopeGlobal  MemoryScope = "global"
+	MemoryScopeProject MemoryScope = "project"
+	MemoryScopeRole    MemoryScope = "role"
+	MemoryScopeSession MemoryScope = "session"
+)
+
 // MCPServer represents a managed Model Context Protocol server definition.
 type MCPServer struct {
-	ID          string            `json:"id"`
-	Slug        string            `json:"slug"`
-	Name        string            `json:"name"`
-	Description string            `json:"description,omitempty"`
-	Transport   TransportType     `json:"transport"`
-	Command     string            `json:"command,omitempty"`
-	Args        []string          `json:"args,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	Env         map[string]string `json:"env,omitempty"`
-	Cwd         string            `json:"cwd,omitempty"`
-	Tags        []string          `json:"tags,omitempty"`
-	Source      string            `json:"source,omitempty"`
-	Validated   bool              `json:"validated"`
-	Validation  *ValidationReport `json:"validation,omitempty"`
-	Shareable   bool              `json:"shareable"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	ID             string            `json:"id"`
+	Slug           string            `json:"slug"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
+	Transport      TransportType     `json:"transport"`
+	Command        string            `json:"command,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	Cwd            string            `json:"cwd,omitempty"`
+	Tags           []string          `json:"tags,omitempty"`
+	Source         string            `json:"source,omitempty"`
+	Validated      bool              `json:"validated"`
+	Validation     *ValidationReport `json:"validation,omitempty"`
+	Shareable      bool              `json:"shareable"`
+	Embedding      []float32         `json:"-"`
+	EmbeddingModel string            `json:"embedding_model,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
 // Skill represents a reusable agent skill package with optional auxiliary files.
@@ -87,6 +113,8 @@ type Skill struct {
 	RiskScore        int               `json:"risk_score"`
 	Validation       *ValidationReport `json:"validation,omitempty"`
 	Shareable        bool              `json:"shareable"`
+	Embedding        []float32         `json:"-"`
+	EmbeddingModel   string            `json:"embedding_model,omitempty"`
 	CreatedAt        time.Time         `json:"created_at"`
 	UpdatedAt        time.Time         `json:"updated_at"`
 }
@@ -104,6 +132,20 @@ type ValidationFinding struct {
 	Remediation string   `json:"remediation,omitempty"`
 }
 
+// AgentScanResult captures the outcome and terminal capture from an interactive agent-harness scan.
+type AgentScanResult struct {
+	Status        string              `json:"status"`
+	HarnessID     string              `json:"harness_id,omitempty"`
+	Command       string              `json:"command,omitempty"`
+	Summary       string              `json:"summary,omitempty"`
+	RiskScore     int                 `json:"risk_score"`
+	Findings      []ValidationFinding `json:"findings,omitempty"`
+	TerminalPlain string              `json:"terminal_plain,omitempty"`
+	TerminalHTML  string              `json:"terminal_html,omitempty"`
+	DurationMs    int64               `json:"duration_ms,omitempty"`
+	ScannedAt     time.Time           `json:"scanned_at,omitempty"`
+}
+
 // ValidationReport summarizes all security and policy findings for a scanned item.
 type ValidationReport struct {
 	Status       ValidationStatus    `json:"status"`
@@ -111,7 +153,105 @@ type ValidationReport struct {
 	Summary      string              `json:"summary"`
 	Findings     []ValidationFinding `json:"findings"`
 	CheckedRules int                 `json:"checked_rules"`
+	AgentScan    *AgentScanResult    `json:"agent_scan,omitempty"`
 	ScannedAt    time.Time           `json:"scanned_at"`
+}
+
+// Role represents a reusable agent role persona with recommended skills and MCP servers.
+type Role struct {
+	ID                string    `json:"id"`
+	Slug              string    `json:"slug"`
+	Name              string    `json:"name"`
+	Description       string    `json:"description,omitempty"`
+	SystemPrompt      string    `json:"system_prompt,omitempty"`
+	Capabilities      []string  `json:"capabilities,omitempty"`
+	RecommendedSkills []string  `json:"recommended_skills,omitempty"`
+	RecommendedMCPs   []string  `json:"recommended_mcps,omitempty"`
+	DefaultHarness    string    `json:"default_harness,omitempty"`
+	Tags              []string  `json:"tags,omitempty"`
+	Source            string    `json:"source,omitempty"`
+	Shareable         bool      `json:"shareable"`
+	Embedding         []float32 `json:"-"`
+	EmbeddingModel    string    `json:"embedding_model,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// Memory represents a persisted knowledge, decision, preference, or session memory record.
+type Memory struct {
+	ID             string            `json:"id"`
+	Slug           string            `json:"slug"`
+	Title          string            `json:"title"`
+	Content        string            `json:"content"`
+	Summary        string            `json:"summary,omitempty"`
+	Kind           MemoryKind        `json:"kind"`
+	Scope          MemoryScope       `json:"scope"`
+	ProjectPath    string            `json:"project_path,omitempty"`
+	RoleSlug       string            `json:"role_slug,omitempty"`
+	AgentID        string            `json:"agent_id,omitempty"`
+	Tags           []string          `json:"tags,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	Importance     float64           `json:"importance"`
+	Confidence     float64           `json:"confidence"`
+	Source         string            `json:"source,omitempty"`
+	Shareable      bool              `json:"shareable"`
+	Embedding      []float32         `json:"-"`
+	EmbeddingModel string            `json:"embedding_model,omitempty"`
+	AccessCount    int               `json:"access_count"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
+}
+
+// MemoryRelation represents a directed weighted relationship between two catalogue or knowledge items.
+type MemoryRelation struct {
+	ID        string    `json:"id"`
+	FromType  string    `json:"from_type"`
+	FromSlug  string    `json:"from_slug"`
+	Relation  string    `json:"relation"`
+	ToType    string    `json:"to_type"`
+	ToSlug    string    `json:"to_slug"`
+	Weight    float64   `json:"weight"`
+	Note      string    `json:"note,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SemanticHit represents a ranked semantic search match across catalogue and memory items.
+type SemanticHit struct {
+	ItemType    string         `json:"item_type"`
+	Slug        string         `json:"slug"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Score       float64        `json:"score"`
+	Tags        []string       `json:"tags,omitempty"`
+	Scope       string         `json:"scope,omitempty"`
+	Kind        string         `json:"kind,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+}
+
+// DiscoveryResult groups semantically matched MCP servers, skills, roles, and memories for a query.
+type DiscoveryResult struct {
+	Query    string        `json:"query"`
+	Provider string        `json:"provider"`
+	Model    string        `json:"model"`
+	MCPs     []SemanticHit `json:"mcps,omitempty"`
+	Skills   []SemanticHit `json:"skills,omitempty"`
+	Roles    []SemanticHit `json:"roles,omitempty"`
+	Memories []SemanticHit `json:"memories,omitempty"`
+}
+
+// BootstrapContext contains curated project context, roles, memories, and validated tools for an agent session.
+type BootstrapContext struct {
+	ProjectPath       string           `json:"project_path,omitempty"`
+	Task              string           `json:"task,omitempty"`
+	RoleSlug          string           `json:"role_slug,omitempty"`
+	DetectedHarnesses []string         `json:"detected_harnesses,omitempty"`
+	Memories          []Memory         `json:"memories,omitempty"`
+	Relations         []MemoryRelation `json:"relations,omitempty"`
+	RecommendedRoles  []Role           `json:"recommended_roles,omitempty"`
+	ValidatedSkills   []Skill          `json:"validated_skills,omitempty"`
+	ValidatedMCPs     []MCPServer      `json:"validated_mcps,omitempty"`
+	GeneratedAt       time.Time        `json:"generated_at"`
 }
 
 // Installation tracks an MCP server or skill deployed to a specific coding harness.
@@ -185,6 +325,8 @@ type CatalogueBundle struct {
 	GeneratedAt time.Time   `json:"generated_at"`
 	MCPServers  []MCPServer `json:"mcp_servers"`
 	Skills      []Skill     `json:"skills"`
+	Roles       []Role      `json:"roles,omitempty"`
+	Memories    []Memory    `json:"memories,omitempty"`
 }
 
 // RejectedSkill describes a skill refused during peer synchronization.
@@ -197,14 +339,18 @@ type RejectedSkill struct {
 
 // SyncResult summarizes changes and rejections from syncing with a single peer.
 type SyncResult struct {
-	PeerURL        string          `json:"peer_url"`
-	MCPsAdded      int             `json:"mcps_added"`
-	MCPsUpdated    int             `json:"mcps_updated"`
-	SkillsAdded    int             `json:"skills_added"`
-	SkillsUpdated  int             `json:"skills_updated"`
-	SkillsRejected []RejectedSkill `json:"skills_rejected,omitempty"`
-	Errors         []string        `json:"errors,omitempty"`
-	SyncedAt       time.Time       `json:"synced_at"`
+	PeerURL         string          `json:"peer_url"`
+	MCPsAdded       int             `json:"mcps_added"`
+	MCPsUpdated     int             `json:"mcps_updated"`
+	SkillsAdded     int             `json:"skills_added"`
+	SkillsUpdated   int             `json:"skills_updated"`
+	RolesAdded      int             `json:"roles_added"`
+	RolesUpdated    int             `json:"roles_updated"`
+	MemoriesAdded   int             `json:"memories_added"`
+	MemoriesUpdated int             `json:"memories_updated"`
+	SkillsRejected  []RejectedSkill `json:"skills_rejected,omitempty"`
+	Errors          []string        `json:"errors,omitempty"`
+	SyncedAt        time.Time       `json:"synced_at"`
 }
 
 // CatalogueStats holds aggregate counts displayed in dashboards and CLI summaries.
@@ -219,6 +365,10 @@ type CatalogueStats struct {
 	ShareableSkills    int `json:"shareable_skills"`
 	TotalInstallations int `json:"total_installations"`
 	TotalPeers         int `json:"total_peers"`
+	TotalRoles         int `json:"total_roles"`
+	TotalMemories      int `json:"total_memories"`
+	TotalRelations     int `json:"total_relations"`
+	IndexedEmbeddings  int `json:"indexed_embeddings"`
 }
 
 // MCPFilter filters MCPServer queries in the store.
@@ -246,6 +396,25 @@ type InstallFilter struct {
 	HarnessID   string `json:"harness_id,omitempty"`
 	Scope       Scope  `json:"scope,omitempty"`
 	ProjectPath string `json:"project_path,omitempty"`
+}
+
+// RoleFilter filters Role queries in the store.
+type RoleFilter struct {
+	Query         string `json:"query,omitempty"`
+	Tag           string `json:"tag,omitempty"`
+	ShareableOnly bool   `json:"shareable_only,omitempty"`
+}
+
+// MemoryFilter filters Memory queries in the store.
+type MemoryFilter struct {
+	Query         string      `json:"query,omitempty"`
+	Kind          MemoryKind  `json:"kind,omitempty"`
+	Scope         MemoryScope `json:"scope,omitempty"`
+	ProjectPath   string      `json:"project_path,omitempty"`
+	RoleSlug      string      `json:"role_slug,omitempty"`
+	Tag           string      `json:"tag,omitempty"`
+	ShareableOnly bool        `json:"shareable_only,omitempty"`
+	Limit         int         `json:"limit,omitempty"`
 }
 
 // NormalizeSlug converts an arbitrary identifier into a lowercase hyphenated slug.

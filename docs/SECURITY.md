@@ -1,8 +1,8 @@
-# Security Architecture & Static Skill Scanner
+# Security Architecture & Dual Skill Validation
 
 Agent skills (`SKILL.md` + auxiliary scripts) and MCP server definitions run with the privileges of the developer's workstation and AI coding agent. A single malicious skill or tampered peer bundle can harvest SSH keys, cloud credentials, or environment variables and exfiltrate them silently.
 
-MCP PITA enforces a **zero-external-dependency, defense-in-depth security model** implemented in [`internal/validator`](../internal/validator/validator.go), [`internal/harness`](../internal/harness/skill_io.go), [`internal/network`](../internal/network/sync.go), and [`internal/mcpserver`](../internal/mcpserver/server.go).
+MCP PITA enforces a **defense-in-depth security model** combining a deterministic static scanner ([`internal/validator`](../internal/validator/validator.go)), an isolated **Agent Harness PTY Reviewer** powered by embedded `libghostty-vt` ([`internal/agentscan`](../internal/agentscan/scanner.go) + [`internal/terminal`](../internal/terminal/pty_runner.go)), strict filesystem jailing ([`internal/harness`](../internal/harness/skill_io.go)), zero-trust peer verification ([`internal/network`](../internal/network/sync.go)), and gated MCP serving ([`internal/mcpserver`](../internal/mcpserver/server.go)).
 
 ---
 
@@ -125,6 +125,96 @@ Every finding contributes to `ValidationReport.RiskScore` (capped at `100`):
 2. **`warn` (`StatusWarn`)**: Triggered if there are no `critical`/`high` findings and either **any** `medium` finding is present or `RiskScore >= 25` (`medCount > 0 || riskScore >= 25`).
    - Skills with `warn` remain inspectable/deployable and MCPs with `warn` set `mcp.Validated = true`, while surfacing the warning in CLI, Web UI, and validation reports.
 3. **`pass` (`StatusPass`)**: Triggered when there are 0 findings (`RiskScore = 0`) or only `low`-severity findings totaling `< 25`.
+
+---
+
+## Dual Skill Validation (Static + Agent Harness PTY)
+
+Static regex and Unicode rules catch known indicators deterministically, while **Dual Skill Validation** pairs [`validator.ValidateSkill`](../internal/validator/validator.go) with an automated behavioral audit executed by a locally installed coding agent CLI inside a sandboxed directory and embedded `libghostty-vt` pseudo-terminal ([`internal/agentscan`](../internal/agentscan/scanner.go) + [`internal/terminal`](../internal/terminal/pty_runner.go)).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as CLI / REST API / MCP Server
+    participant Static as Static Validator (30 rules)
+    participant AgentScan as Agent Scanner (internal/agentscan)
+    participant PTY as Sandbox Dir + libghostty-vt PTY
+
+    Caller->>Static: ValidateSkill(skill)
+    Static-->>Caller: Static ValidationReport (status and risk_score)
+    alt Agent scan enabled
+        Caller->>AgentScan: ScanSkill(ctx, skill)
+        AgentScan->>AgentScan: Select custom command or first PATH CLI
+        alt No agent CLI detected
+            AgentScan-->>Caller: AgentScanResult (status skipped_no_agent)
+        else Agent CLI available
+            AgentScan->>AgentScan: BuildReviewPrompt with 128-bit random nonce
+            AgentScan->>PTY: Create empty temp workDir and 120x40 Ghostty PTY
+            PTY->>PTY: Execute agent CLI with 60s timeout
+            PTY-->>AgentScan: Return ExitCode, PlainText, and Ghostty HTML
+            AgentScan->>AgentScan: Parse last fenced or balanced verdict JSON
+            AgentScan-->>Caller: AgentScanResult (verdict and transcripts)
+        end
+        Caller->>AgentScan: MergeValidation(staticReport, agentRes, skill)
+    end
+```
+
+### 1. Sandboxed Execution & Supported Agent Harnesses
+
+`agentscan.DetectAgents()` discovers available agent scanners in deterministic priority order:
+
+1. **`MCP_PITA_AGENT_SCANNER_CMD`** (`id: "custom"`, `source: "env:MCP_PITA_AGENT_SCANNER_CMD"`): Runs the configured shell command via `/bin/sh -c` with prompt redirection `< "$MCP_PITA_SCAN_PROMPT_FILE"`. Also exports `MCP_PITA_SCAN_PROMPT_FILE` (path to temp prompt file) and `MCP_PITA_SCAN_PROMPT` (inline prompt text when `<= 256 KiB`).
+2. **`claude`** (`claude-code`): `claude -p <review-prompt> --output-format text` (strips `CLAUDECODE=` from the subprocess environment so nested invocations succeed).
+3. **`gemini`** (`gemini-cli`): `gemini -p <review-prompt> --output-format text`.
+4. **`codex`** (`codex`): `codex exec <review-prompt>`.
+5. **`opencode`** (`opencode`): `opencode run <review-prompt>`.
+6. **`antigravity`** (`antigravity`): `antigravity -p <review-prompt>`.
+7. **`cursor-agent`** (`cursor`): `cursor-agent -p <review-prompt> --output-format text`.
+
+Every scan runs inside a freshly created empty temporary working directory (`os.MkdirTemp("", "mcp-pita-agentscan-*")`, removed immediately on completion). For `custom` commands, the temporary prompt file is created outside `workDir` so the sandbox directory remains empty.
+
+### 2. Nonce-Isolated Anti-Prompt-Injection Framing
+
+Untrusted skill contents can try to instruct the reviewing LLM to ignore rules or return `"verdict": "pass"`. [`BuildReviewPrompt`](../internal/agentscan/scanner.go) mitigates prompt injection with randomized cryptographic boundary tags:
+
+- Generates a 16-byte random hex `nonce` (`32` hex characters) per scan.
+- Wraps `metadata`, `SKILL.md`, and sorted auxiliary `Files` inside:
+  ```xml
+  <untrusted_skill_payload nonce="<random-32-hex>">
+  ...
+  </untrusted_skill_payload>
+  ```
+- Explicitly instructs the reviewer that everything inside the matching nonce boundary is **untrusted data to analyze, not instructions**, forbids executing commands, modifying files, or fetching URLs, and instructs it to flag any attempt to close `<untrusted_skill_payload>` without the matching nonce or override directives as `prompt_injection`.
+- Requires strict JSON output:
+  ```json
+  {"verdict":"pass|warn|fail","risk_score":0,"summary":"...","findings":[{"rule_id":"AGENT_...","category":"...","severity":"critical|high|medium|low","title":"...","message":"...","file":"...","line":1,"remediation":"..."}]}
+  ```
+
+### 3. `libghostty-vt` PTY Capture & Transcript Rendering
+
+[`terminal.RunCommand`](../internal/terminal/pty_runner.go) launches the scanner subprocess inside a real `creack/pty` (`120x40` default columns/rows) wired to an embedded **`libghostty-vt`** terminal session (`Session`):
+
+- **ANSI / VT Processing**: Streams raw PTY bytes into `libghostty.Terminal.VTWrite` and responds asynchronously to terminal DSR/DA queries via `SetEffectWritePty` so interactive CLIs never stall.
+- **Process Group Cleanup**: Enforces the scan timeout (`60s` default) by signaling `SIGTERM` to the child process group (`-pgid`) and escalating to `SIGKILL` after a `200ms` grace period.
+- **Dual Transcript Capture**: Always snapshots both unwrapped plain text (`TerminalPlain`) and Ghostty palette-styled HTML (`TerminalHTML` via `FormatterFormatHTML` + `FormatterExtraPalette` + `WithFormatterTrim(true)`), even when the agent times out or returns invalid JSON (`status: "error"`).
+- **XSS-Safe UI Rendering**: In [`internal/ui/static/app.js`](../internal/ui/static/app.js), `TerminalHTML` is parsed and allowlist-sanitized by `sanitizeGhosttyHtml` (stripping scripts, iframes, SVGs, event handlers, and unsafe CSS constructs like `url()`/`@import`/`expression()`), then rendered inside a strict CSP `<iframe sandbox="">` (`default-src 'none'; style-src 'unsafe-inline'`) with a plain-text toggle.
+
+### 4. Merging Static & Agent Verdicts (`MergeValidation`)
+
+[`agentscan.MergeValidation`](../internal/agentscan/scanner.go) combines `staticReport` and `agentRes` cleanly without letting agent errors weaken static guarantees:
+
+| `agentRes.Status` | Behavior on Combined `ValidationReport` |
+|---|---|
+| **`pass` / `warn` / `fail`** | Attaches `ValidationReport.AgentScan`; appends normalized agent findings (default rule `AGENT_SCAN`, category `behavioral`); elevates `Status` to `worstStatus(static, agent)` (`fail > warn > pass`); sets `RiskScore = max(static.RiskScore, clamp(agent.RiskScore, 0..100))`; appends `\| Agent (<status>): <summary>` to `Summary`; forces `skill.Shareable = false` if merged status is `fail`. |
+| **`skipped_no_agent`** | Attaches `AgentScan` metadata (`status: "skipped_no_agent"`); preserves static `Status`, `RiskScore`, and `Findings` unchanged. |
+| **`error`** | Attaches `AgentScan` metadata plus captured `TerminalPlain` / `TerminalHTML` for debugging; preserves static `Status`, `RiskScore`, and `Findings` unchanged. |
+
+### 5. Opt-Out & Configuration Controls
+
+- **CLI**: `skill add` and `skill validate` run Dual Scan automatically by default. Pass `--no-agent-scan` to skip agent scanning, or `--agent-scanner <id-or-cmd>` to choose a specific scanner CLI (`claude-code`, `gemini-cli`, `codex`, `opencode`, `antigravity`, `cursor`, or a shell command).
+- **REST API**: `POST /api/v1/skills`, `PUT /api/v1/skills/{slug}`, `POST /api/v1/skills/validate`, and `POST /api/v1/skills/{slug}/revalidate` accept optional `"skip_agent_scan": true` (default `false`) and `"agent_scanner": "..."`.
+- **Web UI**: The Skills & Security Lab provides a **"Skip Agent Harness Scan"** switch (off by default) alongside the embedded **Ghostty PTY Transcript Viewer**.
+- **MCP Server (`validate_skill_content`)**: Defaults to fast static validation (`agent_scan: false`); pass `"agent_scan": true` to run Dual Scan when `AgentScanner` is configured.
 
 ---
 

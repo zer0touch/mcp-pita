@@ -1,6 +1,6 @@
 # MCP PITA Architecture
 
-MCP PITA is a pure-Go (`CGO_ENABLED=0`), single-binary control plane for managing **Model Context Protocol (MCP)** servers and **Agent Skills** across **12 AI coding harnesses**, backed by SQLite or TursoDB (`libsql`), a static security & data-harvesting scanner, peer-to-peer LAN synchronization, a built-in MCP JSON-RPC 2.0 server, and an embedded Glassmorphic Material Design 3 web UI.
+MCP PITA v2 is a Go 1.26+ (`CGO_ENABLED=1`) single-binary control plane for managing **Model Context Protocol (MCP)** servers, **Agent Skills**, **Role Personas**, and **Agent Memories / Knowledge Graphs** across **12 AI coding harnesses**. It embeds **SurrealDB v3** (`libsurrealdb_c.a`) for multi-model document, graph (`RELATE`), and 384-dim `HNSW` vector persistence, embeds **`libghostty-vt`** for sandboxed PTY agent-assisted skill scanning, runs peer-to-peer LAN synchronization with local re-embedding, serves a built-in **16-tool / 6-resource MCP JSON-RPC 2.0 server**, and embeds an **8-view Glassmorphic Material Design 3 web UI**.
 
 ---
 
@@ -10,33 +10,39 @@ MCP PITA is a pure-Go (`CGO_ENABLED=0`), single-binary control plane for managin
 flowchart LR
     subgraph Clients["Clients & Entrypoints"]
         CLI["CLI (mcp-pita)"]
-        WEB["Embedded Web UI (SPA)"]
-        AGENT["AI Coding Agents (HTTP / SSE / Stdio)"]
-        PEER["Remote Peer Nodes (/share/v1)"]
+        WEB["Embedded Web UI<br/>(8-View M3 Glass SPA)"]
+        AGENT["AI Coding Agents<br/>(HTTP, SSE, Stdio)"]
+        PEER["Remote Peer Nodes<br/>(Peer Sync API)"]
     end
 
     subgraph HTTP["HTTP & Protocol Layer"]
-        SRV["REST & Share Server (internal/server)"]
-        MCPSRV["MCP JSON-RPC 2.0 Server (internal/mcpserver)"]
-        UI["Static Asset Handler (internal/ui)"]
+        SRV["REST & Share Server<br/>(internal/server)"]
+        MCPSRV["MCP JSON-RPC 2.0 Server<br/>(internal/mcpserver)"]
+        UI["Static Asset Handler<br/>(internal/ui)"]
     end
 
     subgraph Core["Core Domain Services"]
-        STORE["Store Layer (internal/store)"]
-        VAL["Static Security Scanner (internal/validator)"]
-        HAR["Harness Registry & Atomic I/O (internal/harness)"]
-        NET["Peer Bundle & Zero-Trust Sync (internal/network)"]
-        MOD["Domain Models & Hashing (internal/models)"]
+        STORE["SurrealDB Store & Graph<br/>(internal/store)"]
+        EMB["Vector Embeddings<br/>(internal/embeddings)"]
+        VAL["Static Security Scanner<br/>(internal/validator)"]
+        ASCAN["Agent Harness Scanner<br/>(internal/agentscan)"]
+        TERM["Ghostty VT PTY Runner<br/>(internal/terminal)"]
+        HAR["Harness Registry & Atomic I/O<br/>(internal/harness)"]
+        NET["Peer Bundle & Zero-Trust Sync<br/>(internal/network)"]
+        MOD["Domain Models & Hashing<br/>(internal/models)"]
     end
 
-    subgraph Storage["Persistence & Targets"]
-        SQL["Local SQLite (~/.mcp-pita/pita.db, WAL)"]
-        TURSO["Remote TursoDB (libSQL / HTTPS)"]
+    subgraph Storage["Persistence, Native Libs & Targets"]
+        DB[("Embedded SurrealDB v3<br/>(SurrealKV, In-Memory, or Remote)")]
+        GHOSTTY["libghostty-vt Static Lib<br/>(120x40 PTY + HTML Snapshot)"]
         AGENTS["12 Harness Configs & Skills Dirs"]
+        CLIS["Local Agent CLIs<br/>(claude, gemini, codex, opencode, antigravity, cursor-agent)"]
     end
 
     CLI --> STORE
+    CLI --> EMB
     CLI --> VAL
+    CLI --> ASCAN
     CLI --> HAR
     CLI --> NET
     CLI --> MCPSRV
@@ -49,21 +55,33 @@ flowchart LR
     SRV --> UI
     SRV --> MCPSRV
     SRV --> STORE
+    SRV --> EMB
     SRV --> VAL
+    SRV --> ASCAN
     SRV --> HAR
     SRV --> NET
 
     MCPSRV --> STORE
+    MCPSRV --> EMB
     MCPSRV --> VAL
+    MCPSRV --> ASCAN
     MCPSRV --> HAR
+
+    ASCAN --> TERM
+    ASCAN --> CLIS
+    TERM --> GHOSTTY
+
     NET --> VAL
+    NET --> EMB
+    STORE --> EMB
+    STORE --> DB
+    HAR --> AGENTS
 
     VAL --> MOD
+    ASCAN --> MOD
     HAR --> MOD
     NET --> MOD
-    STORE --> SQL
-    STORE --> TURSO
-    HAR --> AGENTS
+    EMB --> MOD
 ```
 
 ---
@@ -73,114 +91,170 @@ flowchart LR
 | Package | Location | Responsibility |
 |---|---|---|
 | **`main`** | `cmd/mcp-pita/main.go` | Process entrypoint; traps `SIGINT`/`SIGTERM` and invokes `cli.Run` with stdio streams. |
-| **`cli`** | `internal/cli/` | Subcommand parsing, flag/env resolution (`--db`, `--turso-token`, `--project`, `--json`), ASCII/JSON formatting, `serve`, `ui`, and `mcp-stdio` lifecycle. |
-| **`server`** | `internal/server/` | Go 1.22 `http.ServeMux` router mounting `/api/v1/*`, Bearer-protected `/share/v1/*`, `/mcp` + `/mcp/sse`, and the embedded UI SPA at `/`, wrapped with CORS, panic recovery, and request logging. |
-| **`models`** | `internal/models/models.go` | Core domain structs (`MCPServer`, `Skill`, `ValidationReport`, `Installation`, `SyncPeer`, `AuditEntry`, `HarnessInfo`, `CatalogueBundle`, `SyncResult`, `CatalogueStats`), filter structs, `NormalizeSlug`, and length-prefixed `ComputeSkillSHA256`. |
-| **`store`** | `internal/store/store.go` | Dual-driver persistence (`modernc.org/sqlite` & `libsql-client-go`), idempotent schema migration, CRUD, filtering, installation tracking, peer management, and append-only audit log. |
+| **`cli`** | `internal/cli/` | Subcommand parsing (`mcp`, `skill`, `role`, `memory`, `discover`, `bootstrap`, `scanner`, `harness`, `sync`, `serve`, `ui`, `mcp-stdio`), flag/env resolution, ASCII/JSON formatting, and dual scan + embedding orchestration. |
+| **`server`** | `internal/server/` | `http.ServeMux` router mounting `/api/v1/*` (catalogue, roles, memories, relations, discover, bootstrap, scanner), Bearer-protected `/share/v1/*`, `/mcp` + `/mcp/sse`, and the embedded UI SPA at `/`, wrapped with CORS, panic recovery, and request logging. |
+| **`models`** | `internal/models/models.go` | Domain structs (`MCPServer`, `Skill`, `ValidationReport`, `AgentScanResult`, `Role`, `Memory`, `MemoryRelation`, `SemanticHit`, `DiscoveryResult`, `BootstrapContext`, `Installation`, `SyncPeer`, `AuditEntry`, `HarnessInfo`, `CatalogueBundle`, `SyncResult`, `CatalogueStats`), enums, filters, `NormalizeSlug`, and length-prefixed `ComputeSkillSHA256`. |
+| **`store`** | `internal/store/` | Embedded & Remote SurrealDB v3 persistence (`schema.go`, `store.go`, `knowledge.go`), idempotent SurrealQL DDL, `HNSW` 384-dim cosine vector indexes, `RELATE` knowledge graph edges, semantic discovery, context bootstrapping, and transactional monotonic audit logging. |
+| **`embeddings`** | `internal/embeddings/` | Pure-Go `Embedder` interface (`384`-dim default), deterministic `LocalEmbedder` (`mcp-pita-hash-384-v1`), HTTP adapters for `OllamaEmbedder`, `OpenAIEmbedder`, and `GeminiEmbedder`, `Normalize`, `CosineSimilarity`, and `TextFor*` builders. |
 | **`validator`** | `internal/validator/` | Zero-external-dependency static security scanner (`30` skill rules, `32` MCP rules), risk scoring, YAML frontmatter syntax validation, hidden Unicode smuggling detection, and `RedactMCPForSharing`. |
+| **`terminal`** | `internal/terminal/` | CGO bindings over `libghostty-vt` (`go.mitchellh.com/libghostty`) and `creack/pty`, managing `120x40` PTY execution, async DSR/DA terminal replies, `SIGTERM`->`SIGKILL` teardown, and plain/HTML/VT screen snapshots. |
+| **`agentscan`** | `internal/agentscan/` | Automatic local coding-agent CLI detection (`claude`, `gemini`, `codex`, `opencode`, `antigravity`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`), sandboxed temp-dir execution, nonce-isolated anti-prompt-injection framing, JSON verdict extraction, and `MergeValidation`. |
 | **`harness`** | `internal/harness/` | Registry of 12 coding harness adapters, `Env` injection, global/project marker detection, JSON/JSONC/TOML non-destructive config editing, atomic skill folder swaps, and reverse scanning. |
-| **`mcpserver`** | `internal/mcpserver/server.go` | Model Context Protocol JSON-RPC 2.0 server (`2025-03-26` & `2024-11-05`) over Streamable HTTP, SSE, and line-delimited stdio, exposing 7 (+1 gated) tools and 3 URI resources. |
-| **`network`** | `internal/network/sync.go` | Share bundle construction (`BuildShareBundle`), zero-trust peer pulling (`PullFromPeer`, `PullFromSavedPeer`), and active non-loopback IPv4 share URL discovery (`LocalShareURLs`). |
-| **`ui`** | `internal/ui/` | Embeds `static/*` (`index.html`, `app.js`, `styles.css`, `icon.png`, `favicon.svg`) via `go:embed` and serves the Glassmorphic Material Design 3 SPA with clean route fallback. |
+| **`mcpserver`** | `internal/mcpserver/server.go` | Model Context Protocol JSON-RPC 2.0 server (`2025-03-26` & `2024-11-05`) over Streamable HTTP, SSE, and line-delimited stdio, exposing 15 (+1 gated) tools and 6 `pita://` resources. |
+| **`network`** | `internal/network/sync.go` | Share bundle construction (`BuildShareBundle` for MCPs, Skills, Roles, Memories), zero-trust peer pulling with local re-embedding (`PullFromPeer`, `PullFromPeerWithEmbedder`, `PullFromSavedPeerWithEmbedder`), and active non-loopback IPv4 URL discovery (`LocalShareURLs`). |
+| **`ui`** | `internal/ui/` | Embeds `static/*` (`index.html`, `app.js`, `styles.css`, `icon.png`, `favicon.svg`) via `go:embed` and serves the 8-view Glassmorphic Material Design 3 SPA with clean route fallback. |
 
 ---
 
-## Database Schema & Driver Routing (`internal/store`)
+## Native Build & CGO Architecture (`Makefile`)
 
-### Driver Routing (`ResolveLibSQLDSN`)
+MCP PITA v2 compiles with `CGO_ENABLED=1` and links two statically built native libraries produced inside `build/` via `make native-libs`:
 
-`store.Open(dsn, authToken)` selects the SQL driver automatically from the DSN:
+| Native Library | Source & Toolchain | Build Artifact & Link Flags |
+|---|---|---|
+| **`libghostty-vt`** | `https://github.com/ghostty-org/ghostty.git` pinned at `45b9942a498931ac9cb2bc638f1e0608fce4d6a6`, built with **Zig 0.17.1** (`zig build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast`) | `build/ghostty/zig-out/lib/libghostty-vt.a` & `build/ghostty/zig-out/lib/pkgconfig/libghostty-vt-static.pc` (resolved via `PKG_CONFIG_PATH`) |
+| **`libsurrealdb_c.a`** | `https://github.com/surrealdb/surrealdb.c.git`, built with **Rust / Cargo** (`cargo build --release`) | `build/surrealdb.c/target/release/libsurrealdb_c.a` & `include/surrealdb.h` (linked via `CGO_LDFLAGS`; adds `-framework Security` on macOS) |
 
-- **Default Local Path**: When `dsn == ""`, defaults to `~/.mcp-pita/pita.db` and creates `~/.mcp-pita` with mode `0755`.
-- **Remote TursoDB / libSQL**: When `dsn` starts with `libsql://`, `https://`, `http://`, or `wss://`, `ResolveLibSQLDSN` routes to the pure-Go `"libsql"` driver (`github.com/tursodatabase/libsql-client-go/libsql`, reported as `"turso/libsql"`). If `authToken` is non-empty and the URL does not already include `authToken`, `auth_token`, or `jwt`, it appends `?authToken=...` via `net/url`, then verifies connectivity with `db.PingContext`.
-- **Local SQLite (`modernc.org/sqlite`)**: All other DSNs (file paths, `:memory:`, or `file:...?mode=memory`) use the pure-Go `"sqlite"` driver (`CGO_ENABLED=0`) configured with:
-  - `db.SetMaxOpenConns(1)` and `db.SetMaxIdleConns(1)` (serializes writes cleanly without `SQLITE_BUSY` and prevents `:memory:` connection isolation).
-  - `PRAGMA foreign_keys = ON;`
-  - `PRAGMA busy_timeout = 5000;`
-  - `PRAGMA journal_mode = WAL;` (enabled for file-backed databases).
+---
 
-### SQL Schema & Indexes
+## Embedded SurrealDB v3 & Graph Schema (`internal/store`)
 
-Migrations execute idempotently during `store.Open`. All timestamps are stored as UTC `RFC3339Nano` strings for seamless SQLite and TursoDB compatibility.
+### Driver Routing (`ResolveSurrealDSN`)
+
+`store.Open(dsn, authToken)` selects the embedded or remote SurrealDB v3 endpoint automatically from the DSN and activates namespace `mcp_pita` and database `catalogue`:
+
+- **Default Local SurrealKV**: When `dsn == ""`, resolves to `surrealkv://~/.mcp-pita/surreal.db` (creating `~/.mcp-pita` with mode `0755`), reported as `"surrealdb/surrealkv"`.
+- **In-Memory Engine**: `":memory:"`, `"mem://"`, or DSNs containing `mode=memory` resolve to `"mem://"`, reported as `"surrealdb/mem"`.
+- **Explicit Local Paths & Schemes**: `surrealkv://...`, `rocksdb://...`, `file://...`, or bare filesystem paths (converted to `surrealkv://<absPath>`) run embedded locally and report `"surrealdb/surrealkv"`.
+- **Remote SurrealDB**: `http://`, `https://`, `ws://`, or `wss://` endpoints connect remotely (`"surrealdb/remote"`). When `authToken` is non-empty, `openAndInitSurreal` executes `AUTHENTICATE $token`.
+- **Handle Pooling & Concurrency**: `dbHandle` guards reads (`RLock`) and writes/migrations (`Lock`). For `surrealkv://` paths, an in-process `kvRegistry` keyed by canonical symlink-resolved directory reuses the open handle cleanly across repeated `Open`/`Close`/`Open` cycles within a single process while `surrealdb.c` holds the underlying KV `LOCK` file descriptor.
+
+### SurrealQL v3 Schema, `HNSW` Vector Indexes & `RELATE` Edges
+
+Migrations execute idempotently during `store.OpenContext` (`migrateDriver` in [`internal/store/schema.go`](../internal/store/schema.go)). Catalogue entities use deterministic record IDs (`<table>:<slug>`) to preserve `uid` (`models.*.ID`) and `created_at` across upserts, while `embedding` stores `384`-dim `F32` vectors (`embedding_alt` stores vectors when an external provider supplies non-384 dimensions):
 
 ```sql
-CREATE TABLE IF NOT EXISTS mcp_servers (
-    id TEXT PRIMARY KEY,
-    slug TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    transport TEXT NOT NULL,
-    command TEXT NOT NULL DEFAULT '',
-    args_json TEXT NOT NULL DEFAULT '[]',
-    url TEXT NOT NULL DEFAULT '',
-    headers_json TEXT NOT NULL DEFAULT '{}',
-    env_json TEXT NOT NULL DEFAULT '{}',
-    cwd TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    source TEXT NOT NULL DEFAULT '',
-    validated INTEGER NOT NULL DEFAULT 0,
-    validation_json TEXT NOT NULL DEFAULT '',
-    shareable INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+DEFINE TABLE IF NOT EXISTS mcp_server SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS uid ON mcp_server TYPE string;
+DEFINE FIELD IF NOT EXISTS slug ON mcp_server TYPE string;
+DEFINE FIELD IF NOT EXISTS embedding ON mcp_server TYPE option<array<float>>;
+DEFINE INDEX IF NOT EXISTS idx_mcp_slug ON mcp_server FIELDS slug UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_mcp_embedding ON mcp_server FIELDS embedding HNSW DIMENSION 384 DIST COSINE TYPE F32;
 
-CREATE TABLE IF NOT EXISTS skills (
-    id TEXT PRIMARY KEY,
-    slug TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    version TEXT NOT NULL DEFAULT '',
-    author TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL DEFAULT '',
-    files_json TEXT NOT NULL DEFAULT '{}',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    source TEXT NOT NULL DEFAULT '',
-    sha256 TEXT NOT NULL DEFAULT '',
-    validation_status TEXT NOT NULL DEFAULT 'pending',
-    risk_score INTEGER NOT NULL DEFAULT 0,
-    validation_json TEXT NOT NULL DEFAULT '',
-    shareable INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+DEFINE TABLE IF NOT EXISTS skill SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS uid ON skill TYPE string;
+DEFINE FIELD IF NOT EXISTS slug ON skill TYPE string;
+DEFINE FIELD IF NOT EXISTS validation_status ON skill TYPE string;
+DEFINE FIELD IF NOT EXISTS embedding ON skill TYPE option<array<float>>;
+DEFINE INDEX IF NOT EXISTS idx_skill_slug ON skill FIELDS slug UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_skill_status ON skill FIELDS validation_status;
+DEFINE INDEX IF NOT EXISTS idx_skill_embedding ON skill FIELDS embedding HNSW DIMENSION 384 DIST COSINE TYPE F32;
 
-CREATE TABLE IF NOT EXISTS installations (
-    id TEXT PRIMARY KEY,
-    item_type TEXT NOT NULL,
-    item_slug TEXT NOT NULL,
-    harness_id TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    project_path TEXT NOT NULL DEFAULT '',
-    target_path TEXT NOT NULL DEFAULT '',
-    installed_hash TEXT NOT NULL DEFAULT '',
-    installed_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    UNIQUE(item_type, item_slug, harness_id, scope, project_path)
-);
+DEFINE TABLE IF NOT EXISTS role SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS uid ON role TYPE string;
+DEFINE FIELD IF NOT EXISTS slug ON role TYPE string;
+DEFINE FIELD IF NOT EXISTS embedding ON role TYPE option<array<float>>;
+DEFINE INDEX IF NOT EXISTS idx_role_slug ON role FIELDS slug UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_role_embedding ON role FIELDS embedding HNSW DIMENSION 384 DIST COSINE TYPE F32;
 
-CREATE TABLE IF NOT EXISTS peers (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    url TEXT NOT NULL UNIQUE,
-    api_token TEXT NOT NULL DEFAULT '',
-    auto_sync INTEGER NOT NULL DEFAULT 0,
-    last_sync_at TEXT NOT NULL DEFAULT '',
-    last_status TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
+DEFINE TABLE IF NOT EXISTS memory SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS uid ON memory TYPE string;
+DEFINE FIELD IF NOT EXISTS slug ON memory TYPE string;
+DEFINE FIELD IF NOT EXISTS kind ON memory TYPE string;
+DEFINE FIELD IF NOT EXISTS scope ON memory TYPE string;
+DEFINE FIELD IF NOT EXISTS project_path ON memory TYPE string;
+DEFINE FIELD IF NOT EXISTS role_slug ON memory TYPE string;
+DEFINE FIELD IF NOT EXISTS embedding ON memory TYPE option<array<float>>;
+DEFINE INDEX IF NOT EXISTS idx_memory_slug ON memory FIELDS slug UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_memory_scope_proj ON memory FIELDS scope, project_path;
+DEFINE INDEX IF NOT EXISTS idx_memory_role ON memory FIELDS role_slug;
+DEFINE INDEX IF NOT EXISTS idx_memory_embedding ON memory FIELDS embedding HNSW DIMENSION 384 DIST COSINE TYPE F32;
 
-CREATE TABLE IF NOT EXISTS audit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    action TEXT NOT NULL,
-    target TEXT NOT NULL,
-    details TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
+DEFINE TABLE IF NOT EXISTS relates_to TYPE RELATION;
+DEFINE FIELD IF NOT EXISTS uid ON relates_to TYPE string;
+DEFINE FIELD IF NOT EXISTS from_type ON relates_to TYPE string;
+DEFINE FIELD IF NOT EXISTS from_slug ON relates_to TYPE string;
+DEFINE FIELD IF NOT EXISTS relation ON relates_to TYPE string;
+DEFINE FIELD IF NOT EXISTS to_type ON relates_to TYPE string;
+DEFINE FIELD IF NOT EXISTS to_slug ON relates_to TYPE string;
+DEFINE FIELD IF NOT EXISTS weight ON relates_to TYPE float;
+DEFINE INDEX IF NOT EXISTS idx_relates_uid ON relates_to FIELDS uid UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_relates_from ON relates_to FIELDS from_type, from_slug;
+DEFINE INDEX IF NOT EXISTS idx_relates_to ON relates_to FIELDS to_type, to_slug;
 
-CREATE INDEX IF NOT EXISTS idx_skills_validation_status ON skills(validation_status);
-CREATE INDEX IF NOT EXISTS idx_installations_item ON installations(item_type, item_slug);
-CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at DESC, id DESC);
+DEFINE TABLE IF NOT EXISTS installation SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS uid ON installation TYPE string;
+DEFINE FIELD IF NOT EXISTS item_type ON installation TYPE string;
+DEFINE FIELD IF NOT EXISTS item_slug ON installation TYPE string;
+DEFINE FIELD IF NOT EXISTS harness_id ON installation TYPE string;
+DEFINE FIELD IF NOT EXISTS scope ON installation TYPE string;
+DEFINE FIELD IF NOT EXISTS project_path ON installation TYPE string;
+DEFINE INDEX IF NOT EXISTS idx_install_uid ON installation FIELDS uid UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_install_tuple ON installation FIELDS item_type, item_slug, harness_id, scope, project_path UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_install_item ON installation FIELDS item_type, item_slug;
+
+DEFINE TABLE IF NOT EXISTS peer SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS uid ON peer TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON peer TYPE string;
+DEFINE FIELD IF NOT EXISTS url ON peer TYPE string;
+DEFINE INDEX IF NOT EXISTS idx_peer_uid ON peer FIELDS uid UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_peer_name ON peer FIELDS name UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_peer_url ON peer FIELDS url UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS audit_meta SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS audit_log SCHEMALESS;
+DEFINE FIELD IF NOT EXISTS audit_seq ON audit_log TYPE int;
+DEFINE INDEX IF NOT EXISTS idx_audit_seq ON audit_log FIELDS audit_seq UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_audit_created_at ON audit_log FIELDS created_at;
+```
+
+### Vector Embeddings, Semantic Discovery & Context Bootstrapping (`internal/embeddings`, `internal/store/knowledge.go`)
+
+1. **Embedding Backends (`embeddings.New`)**:
+   - `local` (default, `""`, `"auto"`): Zero-dependency deterministic `LocalEmbedder` (`mcp-pita-hash-384-v1`, `384` dims) combining `camelCase`/`snake_case`/`kebab-case`/path tokenization, light English stemming with protected technical terms, developer/AI domain synonym clusters (`auth`, `db`, `sec`, `container`, `git`, `mem`, `role`, `search`, `web`, `ui`, `test`, `fs`, `mcp`, `obs`), dual FNV-1a signed feature hashing over stems, inflected unigrams, synonyms, bigrams, and character 3-4-grams, followed by L2 normalization.
+   - `ollama`: Calls `/api/embed` (with `/api/embeddings` 404 fallback; default `http://127.0.0.1:11434`, `nomic-embed-text`).
+   - `openai`: Calls `/embeddings` (`OPENAI_API_KEY` fallback; default `https://api.openai.com/v1`, `text-embedding-3-small`).
+   - `gemini`: Calls `:batchEmbedContents` / `:embedContent` (`GEMINI_API_KEY` fallback; default `https://generativelanguage.googleapis.com/v1beta`, `text-embedding-004`).
+   - External vectors returning a mismatched width are deterministically projected via signed sparse random projection (`projectVector`) and L2-normalized when a target dimension is configured.
+2. **Hybrid Semantic Search (`Store.SemanticSearch`)**:
+   - Evaluates SurrealQL `vector::similarity::cosine(embedding, $vec)` for `384`-dim embeddings (falling back to `embeddings.CosineSimilarity` for `embedding_alt`), blends capped lexical match boosts (`computeLexicalBoost`), strictly excludes `fail`/`pending` skills and expired memories, and returns ranked `DiscoveryResult` hits across `mcp`, `skill`, `role`, and `memory`.
+3. **Blank-Agent Context Bootstrap (`Store.BootstrapContext`)**:
+   - Filters non-expired eligible memories (`global`, path-related `project`/`session`, and `role`-matched), scores them by cosine similarity + lexical overlap + project/role/scope/importance boosts, ranks roles (collecting `recommended_skills` and `recommended_mcps`), traverses connected `relates_to` graph edges, and packages validated `pass`/`warn` skills and secret-redacted validated MCPs into `models.BootstrapContext`.
+
+---
+
+## `libghostty-vt` PTY Execution & Dual Skill Scanning (`internal/terminal`, `internal/agentscan`)
+
+When validating or adding a skill, MCP PITA runs both the 30-rule static analyzer and—unless disabled via `--no-agent-scan` / `skip_agent_scan: true`—an isolated agent-harness security review inside a `120x40` pseudo-terminal backed by `libghostty-vt`:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as CLI / REST API / MCP Server
+    participant Val as Static Validator (30 rules)
+    participant Scan as Agent Scanner (internal/agentscan)
+    participant PTY as Sandbox TempDir + creack/pty
+    participant VT as Embedded libghostty-vt Session
+    participant Agent as Local Agent CLI (or Custom Cmd)
+
+    Caller->>Val: ValidateSkill(skill)
+    Val-->>Caller: Static ValidationReport
+    Caller->>Scan: ScanSkill(ctx, skill)
+    Scan->>Scan: DetectAgents (custom cmd or PATH priority)
+    Scan->>Scan: BuildReviewPrompt with 128-bit nonce boundary
+    Scan->>PTY: Create empty TempDir and allocate 120x40 PTY
+    Scan->>VT: NewSession(120, 40) and attach WritePty callback
+    PTY->>Agent: Exec inside TempDir with 60s timeout
+    loop Streaming PTY Output
+        Agent-->>PTY: Raw ANSI / VT escape stream
+        PTY->>VT: VTWrite(bytes)
+        VT-->>PTY: Async DSR/DA terminal responses via WritePty
+    end
+    Agent-->>PTY: Process exit (or SIGTERM then SIGKILL on timeout)
+    PTY->>VT: Snapshot PlainText (unwrapped), HTML (palette), and VT
+    VT-->>Scan: Return RunResult transcripts and duration
+    Scan->>Scan: Parse last fenced or balanced JSON verdict
+    Caller->>Scan: MergeValidation(staticReport, agentRes, skill)
 ```
 
 ---
@@ -191,7 +265,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at DESC
 sequenceDiagram
     autonumber
     participant Caller as CLI / REST / MCP Server
-    participant Store as Store (SQLite/Turso)
+    participant Store as Store (SurrealDB v3)
     participant Val as Validator
     participant Reg as Harness Registry
     participant FS as Target Filesystem
@@ -228,11 +302,14 @@ sequenceDiagram
 
 The web interface is embedded directly into the binary via `//go:embed static/*`:
 - **Zero Build Step**: Pure HTML5, CSS3, and modular Vanilla JavaScript (`app.js`, `styles.css`, `index.html`).
-- **Design System**: Glassmorphic translucent surfaces (`backdrop-filter`) paired with Material Design 3 tokens (Navigation Rail on desktop, Bottom Navigation Bar on mobile, FAB, filter chips, assist chips, tonal/outlined/filled buttons, dialogs, and snackbar toasts), supporting dark (default) and light themes persisted in `localStorage`.
-- **Six Integrated Views**:
-  1. **Overview (`dashboard`)**: Skill security posture meter, catalogue/harness/peer/installation KPI cards, recent audit feed, and detected harnesses.
+- **Design System**: Glassmorphic translucent surfaces (`backdrop-filter`) paired with Material Design 3 tokens (Navigation Rail on desktop, Bottom Navigation Bar on mobile, Quick-Create FAB, filter chips, assist chips, tonal/outlined/filled buttons, dialogs, and snackbar toasts), supporting dark (default) and light themes persisted in `localStorage`.
+- **Top-Bar Live Badges**: Displays active database engine (`SurrealDB` via `/api/v1/health`), interactive **`libghostty` / Agent CLI Scanner** badge (`GET /api/v1/scanner/agents`), and active workspace path selector.
+- **Eight Integrated Views**:
+  1. **Overview (`dashboard`)**: Skill security posture meter, v1 + v2 KPI cards (MCPs, Skills, Harnesses, Peers, Installations, Roles, Agent Memories, Graph Relations, Indexed Embeddings), quick actions for **Discover Capabilities** and **Bootstrap Blank Agent**, recent audit feed, and detected harnesses.
   2. **MCPs (`mcps`)**: Search, transport filtering (`stdio`/`http`/`sse`), create/edit modal, native harness config snippet previewer, and one-click multi-harness deployment.
-  3. **Skills Lab (`skills`)**: Search, status filtering (`pass`/`warn`/`fail`), `SKILL.md` + auxiliary script editor, live **Security Pre-Scan** (`POST /api/v1/skills/validate`), detailed finding inspector with remediation guidance, and quarantine enforcement.
-  4. **Harnesses (`harnesses`)**: Live status cards for all 12 coding agents, global/project path display, **Scan & Import** modal, and tracked installation table with one-click uninstall.
-  5. **Network (`network`)**: Local node share URLs, CLI pull snippet, quick one-off pull, peer management table, and zero-trust sync report modal showing rejected skills.
-  6. **Playground (`playground`)**: Interactive JSON-RPC 2.0 tester against `POST /mcp` with presets plus copy-pasteable HTTP and `mcp-stdio` config snippets for Antigravity, Claude Code, Codex, and Cursor.
+  3. **Skills Lab (`skills`)**: Search, status filtering (`pass`/`warn`/`fail`), `SKILL.md` + auxiliary script editor, live **Dual Scan** (`Static Scanner` + `Agent Harness Scanner (Ghostty PTY)` with optional `skip_agent_scan` switch), XSS-safe **Ghostty PTY Terminal Transcript Viewer** (`sanitizeGhosttyHtml` + CSP + `<iframe sandbox="">` with Styled HTML / Plain Text / Copy controls), finding inspector, and quarantine enforcement.
+  4. **Roles (`roles`)**: Reusable agent persona cards (`default_harness`, `capabilities`, `recommended_skills`, `recommended_mcps`, `system_prompt`, `shareable`), Add/Edit modal with skill/MCP quick-pick chips, local & semantic filtering (`POST /api/v1/discover`), and one-click role bootstrapping.
+  5. **Memory Hub (`memories`)**: Dual-tab workspace combining **Semantic Discovery** (`POST /api/v1/discover` with similarity score pills) & **Memory Recall** (`POST /api/v1/memories/search` + `Kind`/`Scope` filter chips + Add/Edit modal) with **Blank-Agent Context Bootstrapper** (`POST /api/v1/bootstrap`, copyable Markdown/JSON) and **SurrealDB Graph Relations** (`GET/POST/DELETE /api/v1/relations`).
+  6. **Harnesses (`harnesses`)**: Live status cards for all 12 coding agents, global/project path display, **Scan & Import** modal, and tracked installation table with one-click uninstall.
+  7. **Network (`network`)**: Local node share URLs, CLI pull snippet, quick one-off pull, peer management table, and zero-trust sync report modal (including synced roles/memories and rejected skills).
+  8. **Playground (`playground`)**: Interactive JSON-RPC 2.0 tester against `POST /mcp` with presets for all v1 & v2 methods (`discover_capabilities`, `bootstrap_agent_context`, `search_roles`, `memory_store`, `memory_search`, `memory_link`, etc.) plus copy-pasteable HTTP and `mcp-stdio` config snippets.

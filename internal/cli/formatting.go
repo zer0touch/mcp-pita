@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zer0touch/mcp-pita/internal/agentscan"
 	"github.com/zer0touch/mcp-pita/internal/models"
 )
 
@@ -262,6 +263,28 @@ func (f *formatter) printValidationReportTo(w io.Writer, report models.Validatio
 	if report.Summary != "" {
 		_, _ = fmt.Fprintf(w, "Summary:    %s\n", report.Summary)
 	}
+
+	staticStatus := deriveStaticStatus(report)
+	staticCount := countStaticFindings(report.Findings)
+	_, _ = fmt.Fprintf(w, "Static Scanner: %s  Rules: %d  Findings: %d\n",
+		f.statusBadge(staticStatus), report.CheckedRules, staticCount)
+
+	if report.AgentScan != nil {
+		as := report.AgentScan
+		harnessLabel := as.HarnessID
+		if harnessLabel == "" {
+			harnessLabel = "none"
+		}
+		_, _ = fmt.Fprintf(w, "Agent Harness Scanner (Ghostty PTY): %s  Harness: %s  Duration: %dms  Risk: %d/100\n",
+			f.agentScanStatusBadge(as.Status), harnessLabel, as.DurationMs, as.RiskScore)
+		if as.Summary != "" {
+			_, _ = fmt.Fprintf(w, "  Agent Summary: %s\n", as.Summary)
+		}
+		if as.Command != "" {
+			_, _ = fmt.Fprintf(w, "  Agent Command: %s\n", as.Command)
+		}
+	}
+
 	if len(report.Findings) == 0 {
 		_, _ = fmt.Fprintln(w, "Findings:   none")
 		return
@@ -275,8 +298,12 @@ func (f *formatter) printValidationReportTo(w io.Writer, report models.Validatio
 		if loc == "" {
 			loc = "general"
 		}
-		_, _ = fmt.Fprintf(w, "  - %s %s (%s) @ %s: %s\n",
-			f.severityBadge(finding.Severity), finding.RuleID, finding.Category, loc, finding.Title)
+		sourceTag := ""
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(finding.RuleID)), "AGENT_") {
+			sourceTag = "[AGENT] "
+		}
+		_, _ = fmt.Fprintf(w, "  - %s %s%s (%s) @ %s: %s\n",
+			f.severityBadge(finding.Severity), sourceTag, finding.RuleID, finding.Category, loc, finding.Title)
 		if finding.Message != "" {
 			_, _ = fmt.Fprintf(w, "    %s\n", finding.Message)
 		}
@@ -287,6 +314,58 @@ func (f *formatter) printValidationReportTo(w io.Writer, report models.Validatio
 			_, _ = fmt.Fprintf(w, "    Fix:   %s\n", finding.Remediation)
 		}
 	}
+}
+
+func (f *formatter) agentScanStatusBadge(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "pass":
+		return f.badge("PASS", "32;1")
+	case "warn":
+		return f.badge("WARN", "33;1")
+	case "fail":
+		return f.badge("FAIL", "31;1")
+	case "skipped_no_agent":
+		return f.badge("SKIPPED (NO AGENT)", "90")
+	case "error":
+		return f.badge("ERROR", "33;1")
+	default:
+		if status == "" {
+			return f.badge("SKIPPED", "90")
+		}
+		return f.badge(strings.ToUpper(status), "90")
+	}
+}
+
+func deriveStaticStatus(report models.ValidationReport) models.ValidationStatus {
+	hasMed := false
+	for _, finding := range report.Findings {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(finding.RuleID)), "AGENT_") {
+			continue
+		}
+		switch finding.Severity {
+		case models.SeverityCritical, models.SeverityHigh:
+			return models.StatusFail
+		case models.SeverityMedium:
+			hasMed = true
+		}
+	}
+	if hasMed {
+		return models.StatusWarn
+	}
+	if report.AgentScan == nil && report.Status != "" {
+		return report.Status
+	}
+	return models.StatusPass
+}
+
+func countStaticFindings(findings []models.ValidationFinding) int {
+	n := 0
+	for _, finding := range findings {
+		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(finding.RuleID)), "AGENT_") {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *formatter) printApplyResults(results []models.ApplyResult) {
@@ -375,14 +454,266 @@ func (f *formatter) printPeerList(peers []models.SyncPeer) {
 
 func (f *formatter) printSyncResult(res models.SyncResult) {
 	_, _ = fmt.Fprintf(f.out, "Peer: %s\n", res.PeerURL)
-	_, _ = fmt.Fprintf(f.out, "  MCPs:   +%d added, ~%d updated\n", res.MCPsAdded, res.MCPsUpdated)
-	_, _ = fmt.Fprintf(f.out, "  Skills: +%d added, ~%d updated, %d rejected\n", res.SkillsAdded, res.SkillsUpdated, len(res.SkillsRejected))
+	_, _ = fmt.Fprintf(f.out, "  MCPs:     +%d added, ~%d updated\n", res.MCPsAdded, res.MCPsUpdated)
+	_, _ = fmt.Fprintf(f.out, "  Skills:   +%d added, ~%d updated, %d rejected\n", res.SkillsAdded, res.SkillsUpdated, len(res.SkillsRejected))
+	_, _ = fmt.Fprintf(f.out, "  Roles:    +%d added, ~%d updated\n", res.RolesAdded, res.RolesUpdated)
+	_, _ = fmt.Fprintf(f.out, "  Memories: +%d added, ~%d updated\n", res.MemoriesAdded, res.MemoriesUpdated)
 	for _, rej := range res.SkillsRejected {
 		_, _ = fmt.Fprintf(f.out, "  Rejected skill %q (%s, risk=%d): %s\n", rej.Slug, rej.Status, rej.RiskScore, rej.Reason)
 	}
 	for _, e := range res.Errors {
 		_, _ = fmt.Fprintf(f.err, "  Error: %s\n", e)
 	}
+}
+
+func (f *formatter) printRoleList(roles []models.Role) {
+	if len(roles) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No roles found.")
+		return
+	}
+	rows := make([][]string, 0, len(roles))
+	for _, r := range roles {
+		shareable := "no"
+		if r.Shareable {
+			shareable = "yes"
+		}
+		harnessID := r.DefaultHarness
+		if harnessID == "" {
+			harnessID = "-"
+		}
+		rows = append(rows, []string{
+			r.Slug,
+			truncateCol(r.Name, 28),
+			harnessID,
+			shareable,
+			strings.Join(r.Tags, ","),
+			truncateCol(r.Description, 40),
+		})
+	}
+	writeTable(f.out, []string{"SLUG", "NAME", "HARNESS", "SHAREABLE", "TAGS", "DESCRIPTION"}, rows)
+}
+
+func (f *formatter) printRoleDetail(r *models.Role, rels []models.MemoryRelation) {
+	_, _ = fmt.Fprintf(f.out, "Slug:        %s\n", r.Slug)
+	_, _ = fmt.Fprintf(f.out, "Name:        %s\n", r.Name)
+	if r.Description != "" {
+		_, _ = fmt.Fprintf(f.out, "Description: %s\n", r.Description)
+	}
+	if r.DefaultHarness != "" {
+		_, _ = fmt.Fprintf(f.out, "Harness:     %s\n", r.DefaultHarness)
+	}
+	if len(r.Capabilities) > 0 {
+		_, _ = fmt.Fprintf(f.out, "Capabilities:%s\n", " "+strings.Join(r.Capabilities, ", "))
+	}
+	if len(r.RecommendedSkills) > 0 {
+		_, _ = fmt.Fprintf(f.out, "Rec Skills:  %s\n", strings.Join(r.RecommendedSkills, ", "))
+	}
+	if len(r.RecommendedMCPs) > 0 {
+		_, _ = fmt.Fprintf(f.out, "Rec MCPs:    %s\n", strings.Join(r.RecommendedMCPs, ", "))
+	}
+	if len(r.Tags) > 0 {
+		_, _ = fmt.Fprintf(f.out, "Tags:        %s\n", strings.Join(r.Tags, ", "))
+	}
+	_, _ = fmt.Fprintf(f.out, "Shareable:   %t\n", r.Shareable)
+	if r.EmbeddingModel != "" {
+		_, _ = fmt.Fprintf(f.out, "Embedding:   %s\n", r.EmbeddingModel)
+	}
+	if r.Source != "" {
+		_, _ = fmt.Fprintf(f.out, "Source:      %s\n", r.Source)
+	}
+	if !r.UpdatedAt.IsZero() {
+		_, _ = fmt.Fprintf(f.out, "Updated:     %s\n", r.UpdatedAt.Format(time.RFC3339))
+	}
+	if r.SystemPrompt != "" {
+		_, _ = fmt.Fprintf(f.out, "\nSystem Prompt:\n%s\n", r.SystemPrompt)
+	}
+	if len(rels) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nRelations (%d):\n", len(rels))
+		for _, rel := range rels {
+			_, _ = fmt.Fprintf(f.out, "  - %s:%s --[%s, w=%.2f]--> %s:%s\n", rel.FromType, rel.FromSlug, rel.Relation, rel.Weight, rel.ToType, rel.ToSlug)
+		}
+	}
+}
+
+func (f *formatter) printMemoryList(memories []models.Memory) {
+	if len(memories) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No memories found.")
+		return
+	}
+	rows := make([][]string, 0, len(memories))
+	for _, m := range memories {
+		rows = append(rows, []string{
+			m.Slug,
+			string(m.Kind),
+			string(m.Scope),
+			fmt.Sprintf("%.2f", m.Importance),
+			fmt.Sprintf("%d", m.AccessCount),
+			strings.Join(m.Tags, ","),
+			truncateCol(m.Title, 40),
+		})
+	}
+	writeTable(f.out, []string{"SLUG", "KIND", "SCOPE", "IMP", "HITS", "TAGS", "TITLE"}, rows)
+}
+
+func (f *formatter) printMemorySearchResults(memories []models.Memory, hits []models.SemanticHit) {
+	if len(memories) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No matching memories found.")
+		return
+	}
+	rows := make([][]string, 0, len(memories))
+	for i, m := range memories {
+		scoreStr := "-"
+		if i < len(hits) {
+			scoreStr = fmt.Sprintf("%.4f", hits[i].Score)
+		}
+		preview := strings.TrimSpace(m.Summary)
+		if preview == "" {
+			preview = strings.TrimSpace(m.Title)
+		}
+		rows = append(rows, []string{
+			m.Slug,
+			scoreStr,
+			string(m.Kind),
+			string(m.Scope),
+			fmt.Sprintf("%d", m.AccessCount),
+			truncateCol(preview, 44),
+		})
+	}
+	writeTable(f.out, []string{"SLUG", "SCORE", "KIND", "SCOPE", "HITS", "TITLE / SUMMARY"}, rows)
+}
+
+func (f *formatter) printMemoryDetail(m *models.Memory, rels []models.MemoryRelation) {
+	_, _ = fmt.Fprintf(f.out, "Slug:        %s\n", m.Slug)
+	_, _ = fmt.Fprintf(f.out, "Title:       %s\n", m.Title)
+	_, _ = fmt.Fprintf(f.out, "Kind:        %s\n", m.Kind)
+	_, _ = fmt.Fprintf(f.out, "Scope:       %s\n", m.Scope)
+	if m.Summary != "" {
+		_, _ = fmt.Fprintf(f.out, "Summary:     %s\n", m.Summary)
+	}
+	if m.ProjectPath != "" {
+		_, _ = fmt.Fprintf(f.out, "Project:     %s\n", m.ProjectPath)
+	}
+	if m.RoleSlug != "" {
+		_, _ = fmt.Fprintf(f.out, "Role:        %s\n", m.RoleSlug)
+	}
+	if m.AgentID != "" {
+		_, _ = fmt.Fprintf(f.out, "Agent:       %s\n", m.AgentID)
+	}
+	_, _ = fmt.Fprintf(f.out, "Importance:  %.2f  Confidence: %.2f  Hits: %d\n", m.Importance, m.Confidence, m.AccessCount)
+	_, _ = fmt.Fprintf(f.out, "Shareable:   %t\n", m.Shareable)
+	if len(m.Tags) > 0 {
+		_, _ = fmt.Fprintf(f.out, "Tags:        %s\n", strings.Join(m.Tags, ", "))
+	}
+	if m.EmbeddingModel != "" {
+		_, _ = fmt.Fprintf(f.out, "Embedding:   %s\n", m.EmbeddingModel)
+	}
+	if m.ExpiresAt != nil {
+		_, _ = fmt.Fprintf(f.out, "Expires:     %s\n", m.ExpiresAt.Format(time.RFC3339))
+	}
+	if !m.UpdatedAt.IsZero() {
+		_, _ = fmt.Fprintf(f.out, "Updated:     %s\n", m.UpdatedAt.Format(time.RFC3339))
+	}
+	_, _ = fmt.Fprintf(f.out, "\nContent:\n%s\n", m.Content)
+	if len(rels) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nRelations (%d):\n", len(rels))
+		for _, rel := range rels {
+			note := ""
+			if rel.Note != "" {
+				note = " (" + rel.Note + ")"
+			}
+			_, _ = fmt.Fprintf(f.out, "  - %s:%s --[%s, w=%.2f]--> %s:%s%s\n",
+				rel.FromType, rel.FromSlug, rel.Relation, rel.Weight, rel.ToType, rel.ToSlug, note)
+		}
+	}
+}
+
+func (f *formatter) printDiscoveryResult(res models.DiscoveryResult) {
+	_, _ = fmt.Fprintf(f.out, "Discovery: %q (provider=%s, model=%s)\n", res.Query, res.Provider, res.Model)
+	printSection := func(title string, hits []models.SemanticHit) {
+		if len(hits) == 0 {
+			return
+		}
+		_, _ = fmt.Fprintf(f.out, "\n%s (%d):\n", title, len(hits))
+		rows := make([][]string, 0, len(hits))
+		for _, h := range hits {
+			rows = append(rows, []string{
+				h.Slug,
+				fmt.Sprintf("%.4f", h.Score),
+				truncateCol(h.Name, 28),
+				strings.Join(h.Tags, ","),
+				truncateCol(h.Description, 42),
+			})
+		}
+		writeTable(f.out, []string{"SLUG", "SCORE", "NAME", "TAGS", "DESCRIPTION"}, rows)
+	}
+
+	printSection("MCP Servers", res.MCPs)
+	printSection("Validated Skills", res.Skills)
+	printSection("Roles", res.Roles)
+	printSection("Memories", res.Memories)
+
+	if len(res.MCPs) == 0 && len(res.Skills) == 0 && len(res.Roles) == 0 && len(res.Memories) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No matching items found.")
+	}
+}
+
+func (f *formatter) printBootstrapContext(boot models.BootstrapContext) {
+	_, _ = fmt.Fprintln(f.out, "Bootstrap Context")
+	if boot.ProjectPath != "" {
+		_, _ = fmt.Fprintf(f.out, "  Project:   %s\n", boot.ProjectPath)
+	}
+	if boot.Task != "" {
+		_, _ = fmt.Fprintf(f.out, "  Task:      %s\n", boot.Task)
+	}
+	if boot.RoleSlug != "" {
+		_, _ = fmt.Fprintf(f.out, "  Role:      %s\n", boot.RoleSlug)
+	}
+	if len(boot.DetectedHarnesses) > 0 {
+		_, _ = fmt.Fprintf(f.out, "  Harnesses: %s\n", strings.Join(boot.DetectedHarnesses, ", "))
+	}
+
+	if len(boot.RecommendedRoles) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nRecommended Roles (%d):\n", len(boot.RecommendedRoles))
+		f.printRoleList(boot.RecommendedRoles)
+	}
+	if len(boot.Memories) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nRelevant Memories (%d):\n", len(boot.Memories))
+		f.printMemoryList(boot.Memories)
+	}
+	if len(boot.Relations) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nGraph Relations (%d):\n", len(boot.Relations))
+		for _, rel := range boot.Relations {
+			_, _ = fmt.Fprintf(f.out, "  - %s:%s --[%s, w=%.2f]--> %s:%s\n",
+				rel.FromType, rel.FromSlug, rel.Relation, rel.Weight, rel.ToType, rel.ToSlug)
+		}
+	}
+	if len(boot.ValidatedSkills) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nValidated Skills (%d):\n", len(boot.ValidatedSkills))
+		f.printSkillList(boot.ValidatedSkills)
+	}
+	if len(boot.ValidatedMCPs) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nValidated MCP Servers (%d):\n", len(boot.ValidatedMCPs))
+		f.printMCPList(boot.ValidatedMCPs)
+	}
+}
+
+func (f *formatter) printScannerStatus(ghosttyVer string, agents []agentscan.DetectedAgent) {
+	_, _ = fmt.Fprintf(f.out, "Ghostty PTY Engine: %s\n", ghosttyVer)
+	if len(agents) == 0 {
+		_, _ = fmt.Fprintln(f.out, "Detected Agent CLIs: none (static skill scanner remains active; set MCP_PITA_AGENT_SCANNER_CMD or install claude/gemini/codex/opencode/antigravity/cursor-agent)")
+		return
+	}
+	_, _ = fmt.Fprintf(f.out, "Detected Agent CLIs (%d):\n", len(agents))
+	rows := make([][]string, 0, len(agents))
+	for _, a := range agents {
+		rows = append(rows, []string{
+			a.ID,
+			a.Name,
+			a.Source,
+			truncateCol(a.BinaryPath, 56),
+		})
+	}
+	writeTable(f.out, []string{"ID", "NAME", "SOURCE", "BINARY / COMMAND"}, rows)
 }
 
 func sortedMapKeys(m map[string]string) []string {

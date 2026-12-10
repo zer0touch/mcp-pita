@@ -1,263 +1,379 @@
-// Package store provides SQLite and TursoDB (libsql) persistence for mcp-pita.
+// Package store provides Embedded SurrealDB v3 persistence, graph relations,
+// and semantic vector search for mcp-pita.
 package store
 
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
+	surrealdb "github.com/surrealdb/surrealdb.c.go"
 	"github.com/zer0touch/mcp-pita/internal/models"
-	_ "modernc.org/sqlite"
 )
 
 // ErrNotFound is returned when a requested record does not exist in the store.
 var ErrNotFound = errors.New("record not found")
 
+var errStoreClosed = errors.New("store is closed")
+
 const (
-	driverSQLite      = "sqlite"
-	driverLibSQL      = "libsql"
-	displayLibSQLName = "turso/libsql"
-
-	mcpColumns = "id, slug, name, description, transport, command, args_json, url, headers_json, env_json, cwd, tags_json, source, validated, validation_json, shareable, created_at, updated_at"
-
-	skillColumns = "id, slug, name, description, version, author, content, files_json, tags_json, source, sha256, validation_status, risk_score, validation_json, shareable, created_at, updated_at"
-
-	installationColumns = "id, item_type, item_slug, harness_id, scope, project_path, target_path, installed_hash, installed_at, updated_at"
-
-	peerColumns = "id, name, url, api_token, auto_sync, last_sync_at, last_status, created_at"
+	driverSurrealMem    = "surrealdb/mem"
+	driverSurrealKV     = "surrealdb/surrealkv"
+	driverSurrealRemote = "surrealdb/remote"
 )
 
-// Store wraps the underlying SQL database handle for catalogue, installation, peer, and audit data.
+type dbHandle struct {
+	db     surrealdb.Driver
+	mu     sync.RWMutex
+	pooled bool
+	kvDir  string
+}
+
+var (
+	kvRegistryMu sync.Mutex
+	kvRegistry   = make(map[string]*dbHandle)
+)
+
+// Store wraps an Embedded or Remote SurrealDB v3 handle for catalogue,
+// installation, peer, audit, role, memory, and graph relation persistence.
 type Store struct {
-	db         *sql.DB
+	handle     *dbHandle
 	driverName string
 	dsn        string
 	isRemote   bool
+	closed     bool
 }
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
+// ResolveSurrealDSN inspects dsn and resolves it into a canonical SurrealDB v3 endpoint
+// and driver display name ("surrealdb/mem", "surrealdb/surrealkv", or "surrealdb/remote").
+func ResolveSurrealDSN(dsn, authToken string) (driverName string, finalDSN string, isRemote bool, err error) {
+	_ = authToken
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil {
+			return "", "", false, fmt.Errorf("resolve user home directory: %w", homeErr)
+		}
+		defaultPath := filepath.Join(home, ".mcp-pita", "surreal.db")
+		return driverSurrealKV, "surrealkv://" + defaultPath, false, nil
+	}
 
-// ResolveLibSQLDSN inspects dsn and determines whether to use the remote libsql driver
-// or the local modernc.org/sqlite driver. For remote URLs (libsql://, https://, http://, wss://),
-// authToken is appended as the authToken query parameter when non-empty and not already present.
-func ResolveLibSQLDSN(dsn, authToken string) (driverName string, finalDSN string, isRemote bool, err error) {
-	lower := strings.ToLower(dsn)
-	if strings.HasPrefix(lower, "libsql://") ||
+	lower := strings.ToLower(trimmed)
+	if trimmed == ":memory:" || lower == "mem://" || strings.Contains(lower, ":memory:") || strings.Contains(lower, "mode=memory") {
+		return driverSurrealMem, "mem://", false, nil
+	}
+
+	if strings.HasPrefix(lower, "http://") ||
 		strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "ws://") ||
 		strings.HasPrefix(lower, "wss://") {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			return "", "", false, fmt.Errorf("parse libsql dsn: %w", err)
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil {
+			return "", "", false, fmt.Errorf("parse surrealdb remote dsn: %w", parseErr)
 		}
 		if u.Host == "" {
-			return "", "", false, fmt.Errorf("invalid libsql dsn %q: missing host", dsn)
+			return "", "", false, fmt.Errorf("invalid surrealdb remote dsn %q: missing host", dsn)
 		}
-		q := u.Query()
-		if authToken != "" && q.Get("authToken") == "" && q.Get("auth_token") == "" && q.Get("jwt") == "" {
-			q.Set("authToken", authToken)
-			u.RawQuery = q.Encode()
-		}
-		return driverLibSQL, u.String(), true, nil
+		return driverSurrealRemote, trimmed, true, nil
 	}
 
-	return driverSQLite, dsn, false, nil
+	if strings.HasPrefix(lower, "surrealkv://") {
+		rawPath := extractSchemePath(trimmed[len("surrealkv://"):])
+		if rawPath == "" {
+			return "", "", false, fmt.Errorf("invalid surrealkv dsn %q: missing path", dsn)
+		}
+		return driverSurrealKV, trimmed, false, nil
+	}
+
+	if strings.HasPrefix(lower, "rocksdb://") {
+		rawPath := extractSchemePath(trimmed[len("rocksdb://"):])
+		if rawPath == "" {
+			return "", "", false, fmt.Errorf("invalid rocksdb dsn %q: missing path", dsn)
+		}
+		return driverSurrealKV, trimmed, false, nil
+	}
+
+	if strings.HasPrefix(lower, "file://") {
+		rawPath := extractSchemePath(trimmed[len("file://"):])
+		if rawPath == "" {
+			return "", "", false, fmt.Errorf("invalid file dsn %q: missing path", dsn)
+		}
+		return driverSurrealKV, trimmed, false, nil
+	}
+
+	if idx := strings.Index(trimmed, "://"); idx >= 0 {
+		return "", "", false, fmt.Errorf("unsupported surrealdb dsn scheme %q", trimmed[:idx])
+	}
+
+	absPath, absErr := filepath.Abs(trimmed)
+	if absErr != nil {
+		return "", "", false, fmt.Errorf("resolve database path %q: %w", dsn, absErr)
+	}
+	return driverSurrealKV, "surrealkv://" + absPath, false, nil
 }
 
-// Open opens a local SQLite or remote TursoDB (libsql) store and runs idempotent schema migrations.
-// When dsn is empty, it defaults to ~/.mcp-pita/pita.db and creates the parent directory with 0755.
+func extractSchemePath(rest string) string {
+	if idx := strings.IndexByte(rest, '?'); idx >= 0 {
+		rest = rest[:idx]
+	}
+	return strings.TrimSpace(rest)
+}
+
+func canonicalKVKey(finalDSN string) (poolKey string, kvDir string, err error) {
+	lower := strings.ToLower(finalDSN)
+	if !strings.HasPrefix(lower, "surrealkv://") {
+		return "", "", nil
+	}
+	rest := finalDSN[len("surrealkv://"):]
+	queryPart := ""
+	if idx := strings.IndexByte(rest, '?'); idx >= 0 {
+		queryPart = rest[idx:]
+		rest = rest[:idx]
+	}
+	absPath, err := filepath.Abs(rest)
+	if err != nil {
+		return "", "", err
+	}
+	parent := filepath.Dir(absPath)
+	if resolvedParent, symErr := filepath.EvalSymlinks(parent); symErr == nil {
+		absPath = filepath.Join(resolvedParent, filepath.Base(absPath))
+	}
+	return "surrealkv://" + absPath + queryPart, absPath, nil
+}
+
+// Open opens an embedded or remote SurrealDB v3 store and runs idempotent schema migrations.
+// When dsn is empty, it defaults to surrealkv://~/.mcp-pita/surreal.db and creates parent directories.
 func Open(dsn string, authToken string) (*Store, error) {
-	if dsn == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("resolve user home directory: %w", err)
-		}
-		dsn = filepath.Join(home, ".mcp-pita", "pita.db")
+	return OpenContext(context.Background(), dsn, authToken)
+}
+
+// OpenContext opens an embedded or remote SurrealDB v3 store with context control.
+func OpenContext(ctx context.Context, dsn string, authToken string) (*Store, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	sqlDriver, finalDSN, isRemote, err := ResolveLibSQLDSN(dsn, authToken)
+	driverName, finalDSN, isRemote, err := ResolveSurrealDSN(dsn, authToken)
 	if err != nil {
 		return nil, err
 	}
 
-	if !isRemote && !isMemoryDSN(finalDSN) && !strings.HasPrefix(finalDSN, "file:") {
-		if err := os.MkdirAll(filepath.Dir(finalDSN), 0o755); err != nil {
+	lower := strings.ToLower(finalDSN)
+	switch {
+	case strings.HasPrefix(lower, "surrealkv://"):
+		kvPath := extractSchemePath(finalDSN[len("surrealkv://"):])
+		if err := os.MkdirAll(filepath.Dir(kvPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+	case strings.HasPrefix(lower, "rocksdb://"):
+		rkPath := extractSchemePath(finalDSN[len("rocksdb://"):])
+		if err := os.MkdirAll(filepath.Dir(rkPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+	case strings.HasPrefix(lower, "file://"):
+		fPath := extractSchemePath(finalDSN[len("file://"):])
+		if err := os.MkdirAll(filepath.Dir(fPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create database directory: %w", err)
 		}
 	}
 
-	db, err := sql.Open(sqlDriver, finalDSN)
+	if strings.HasPrefix(lower, "surrealkv://") {
+		poolKey, kvDir, keyErr := canonicalKVKey(finalDSN)
+		if keyErr == nil && poolKey != "" {
+			kvRegistryMu.Lock()
+			if existing, ok := kvRegistry[poolKey]; ok {
+				if _, statErr := os.Stat(filepath.Join(existing.kvDir, "LOCK")); statErr == nil {
+					kvRegistryMu.Unlock()
+					s := &Store{
+						handle:     existing,
+						driverName: driverName,
+						dsn:        finalDSN,
+						isRemote:   false,
+					}
+					existing.mu.Lock()
+					migErr := migrateDriver(ctx, existing.db)
+					existing.mu.Unlock()
+					if migErr != nil {
+						return nil, migErr
+					}
+					return s, nil
+				}
+				delete(kvRegistry, poolKey)
+			}
+			db, openErr := openAndInitSurreal(ctx, finalDSN, authToken, isRemote)
+			if openErr != nil {
+				kvRegistryMu.Unlock()
+				return nil, openErr
+			}
+			h := &dbHandle{
+				db:     db,
+				pooled: true,
+				kvDir:  kvDir,
+			}
+			kvRegistry[poolKey] = h
+			kvRegistryMu.Unlock()
+
+			return &Store{
+				handle:     h,
+				driverName: driverName,
+				dsn:        finalDSN,
+				isRemote:   false,
+			}, nil
+		}
+	}
+
+	db, err := openAndInitSurreal(ctx, finalDSN, authToken, isRemote)
 	if err != nil {
-		return nil, fmt.Errorf("open %s database: %w", sqlDriver, err)
+		return nil, err
+	}
+
+	return &Store{
+		handle:     &dbHandle{db: db},
+		driverName: driverName,
+		dsn:        finalDSN,
+		isRemote:   isRemote,
+	}, nil
+}
+
+func openAndInitSurreal(ctx context.Context, finalDSN, authToken string, isRemote bool) (surrealdb.Driver, error) {
+	db, err := surrealdb.Open(ctx, finalDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open surrealdb (%s): %w", finalDSN, err)
 	}
 
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = db.Close()
+			db.Close()
 		}
 	}()
 
-	ctx := context.Background()
-	if !isRemote {
-		// Keep a single persistent SQLite connection so :memory: databases do not
-		// isolate across connections and concurrent writes serialize without SQLITE_BUSY.
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
-		db.SetConnMaxLifetime(0)
-
-		if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = ON;"); err != nil {
-			return nil, fmt.Errorf("enable foreign_keys pragma: %w", err)
+	if isRemote && strings.TrimSpace(authToken) != "" {
+		res, authErr := db.Query(ctx, "AUTHENTICATE $token", map[string]any{"token": strings.TrimSpace(authToken)})
+		if authErr != nil {
+			return nil, fmt.Errorf("authenticate remote surrealdb: %w", authErr)
 		}
-		if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000;"); err != nil {
-			return nil, fmt.Errorf("enable busy_timeout pragma: %w", err)
-		}
-		if !isMemoryDSN(finalDSN) {
-			if _, err := db.ExecContext(ctx, "PRAGMA journal_mode = WAL;"); err != nil {
-				return nil, fmt.Errorf("enable WAL pragma: %w", err)
+		for _, r := range res {
+			if r.Err != nil {
+				return nil, fmt.Errorf("authenticate remote surrealdb: %w", r.Err)
 			}
 		}
-	} else {
-		if err := db.PingContext(ctx); err != nil {
-			return nil, fmt.Errorf("ping remote libsql database: %w", err)
-		}
 	}
 
-	displayDriver := driverSQLite
-	if isRemote {
-		displayDriver = displayLibSQLName
+	if err := db.Use(ctx, surrealNamespace, surrealDatabase); err != nil {
+		return nil, fmt.Errorf("select surrealdb namespace/database: %w", err)
 	}
 
-	s := &Store{
-		db:         db,
-		driverName: displayDriver,
-		dsn:        dsn,
-		isRemote:   isRemote,
-	}
-
-	if err := s.migrate(ctx); err != nil {
+	if err := migrateDriver(ctx, db); err != nil {
 		return nil, err
 	}
 
 	cleanup = false
-	return s, nil
+	return db, nil
 }
 
-// Close closes the underlying database connection pool.
+// Close closes the store handle. Calling Close more than once is safe.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil || s.handle == nil {
 		return nil
 	}
-	return s.db.Close()
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if !s.handle.pooled && s.handle.db != nil {
+		s.handle.db.Close()
+	}
+	return nil
 }
 
-// DriverName returns "sqlite" for local SQLite stores or "turso/libsql" for remote Turso/libSQL stores.
+// DriverName returns "surrealdb/mem", "surrealdb/surrealkv", or "surrealdb/remote".
 func (s *Store) DriverName() string {
 	return s.driverName
 }
 
-// DSN returns the configured database path or remote connection URL (without appended auth tokens).
+// DSN returns the resolved database endpoint without appended credentials.
 func (s *Store) DSN() string {
 	return s.dsn
 }
 
-func isMemoryDSN(dsn string) bool {
-	return dsn == ":memory:" || strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory")
-}
-
-func (s *Store) migrate(ctx context.Context) error {
-	statements := []string{
-		`CREATE TABLE IF NOT EXISTS mcp_servers (
-			id TEXT PRIMARY KEY,
-			slug TEXT NOT NULL UNIQUE,
-			name TEXT NOT NULL,
-			description TEXT NOT NULL DEFAULT '',
-			transport TEXT NOT NULL,
-			command TEXT NOT NULL DEFAULT '',
-			args_json TEXT NOT NULL DEFAULT '[]',
-			url TEXT NOT NULL DEFAULT '',
-			headers_json TEXT NOT NULL DEFAULT '{}',
-			env_json TEXT NOT NULL DEFAULT '{}',
-			cwd TEXT NOT NULL DEFAULT '',
-			tags_json TEXT NOT NULL DEFAULT '[]',
-			source TEXT NOT NULL DEFAULT '',
-			validated INTEGER NOT NULL DEFAULT 0,
-			validation_json TEXT NOT NULL DEFAULT '',
-			shareable INTEGER NOT NULL DEFAULT 0,
-			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL
-		);`,
-		`CREATE TABLE IF NOT EXISTS skills (
-			id TEXT PRIMARY KEY,
-			slug TEXT NOT NULL UNIQUE,
-			name TEXT NOT NULL,
-			description TEXT NOT NULL DEFAULT '',
-			version TEXT NOT NULL DEFAULT '',
-			author TEXT NOT NULL DEFAULT '',
-			content TEXT NOT NULL DEFAULT '',
-			files_json TEXT NOT NULL DEFAULT '{}',
-			tags_json TEXT NOT NULL DEFAULT '[]',
-			source TEXT NOT NULL DEFAULT '',
-			sha256 TEXT NOT NULL DEFAULT '',
-			validation_status TEXT NOT NULL DEFAULT 'pending',
-			risk_score INTEGER NOT NULL DEFAULT 0,
-			validation_json TEXT NOT NULL DEFAULT '',
-			shareable INTEGER NOT NULL DEFAULT 0,
-			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL
-		);`,
-		`CREATE TABLE IF NOT EXISTS installations (
-			id TEXT PRIMARY KEY,
-			item_type TEXT NOT NULL,
-			item_slug TEXT NOT NULL,
-			harness_id TEXT NOT NULL,
-			scope TEXT NOT NULL,
-			project_path TEXT NOT NULL DEFAULT '',
-			target_path TEXT NOT NULL DEFAULT '',
-			installed_hash TEXT NOT NULL DEFAULT '',
-			installed_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL,
-			UNIQUE(item_type, item_slug, harness_id, scope, project_path)
-		);`,
-		`CREATE TABLE IF NOT EXISTS peers (
-			id TEXT PRIMARY KEY,
-			name TEXT NOT NULL UNIQUE,
-			url TEXT NOT NULL UNIQUE,
-			api_token TEXT NOT NULL DEFAULT '',
-			auto_sync INTEGER NOT NULL DEFAULT 0,
-			last_sync_at TEXT NOT NULL DEFAULT '',
-			last_status TEXT NOT NULL DEFAULT '',
-			created_at TEXT NOT NULL
-		);`,
-		`CREATE TABLE IF NOT EXISTS audit_log (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			action TEXT NOT NULL,
-			target TEXT NOT NULL,
-			details TEXT NOT NULL DEFAULT '',
-			created_at TEXT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_skills_validation_status ON skills(validation_status);`,
-		`CREATE INDEX IF NOT EXISTS idx_installations_item ON installations(item_type, item_slug);`,
-		`CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at DESC, id DESC);`,
-	}
-
-	for _, stmt := range statements {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("run schema migration: %w", err)
-		}
+func (s *Store) ensureOpen() error {
+	if s == nil || s.handle == nil || s.closed || s.handle.db == nil {
+		return errStoreClosed
 	}
 	return nil
+}
+
+func firstRootStmtErr(results []surrealdb.QueryResult) error {
+	var fallback error
+	for _, r := range results {
+		if r.Err == nil {
+			continue
+		}
+		if !strings.Contains(r.Err.Error(), "not executed due to a failed transaction") {
+			return r.Err
+		}
+		if fallback == nil {
+			fallback = r.Err
+		}
+	}
+	return fallback
+}
+
+func queryTyped[T any](ctx context.Context, db surrealdb.Driver, sql string, vars any) ([]T, error) {
+	results, err := surrealdb.Query[T](ctx, db, sql, vars)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
+		return nil, nil
+	}
+	var fallback error
+	for i := range results {
+		if stmtErr := results[i].Err(); stmtErr != nil {
+			if !strings.Contains(stmtErr.Error(), "not executed due to a failed transaction") {
+				return nil, stmtErr
+			}
+			if fallback == nil {
+				fallback = stmtErr
+			}
+		}
+	}
+	if fallback != nil {
+		return nil, fallback
+	}
+	return results[len(results)-1].Values(), nil
+}
+
+func execStatements(ctx context.Context, db surrealdb.Driver, sql string, vars any) ([]surrealdb.QueryResult, error) {
+	results, err := db.Query(ctx, sql, vars)
+	if err != nil {
+		return nil, err
+	}
+	if stmtErr := firstRootStmtErr(results); stmtErr != nil {
+		return nil, stmtErr
+	}
+	return results, nil
+}
+
+func deletedRowsCount(results []surrealdb.QueryResult) int {
+	if len(results) == 0 {
+		return 0
+	}
+	last := results[len(results)-1]
+	if rows, ok := last.Value.([]any); ok {
+		return len(rows)
+	}
+	return 0
 }
 
 // UpsertMCP inserts a new MCP server or updates an existing server matching the normalized slug.
@@ -277,62 +393,25 @@ func (s *Store) UpsertMCP(ctx context.Context, m *models.MCPServer) error {
 	}
 	m.Slug = slug
 
-	argsJSON, err := marshalStringSlice(m.Args)
-	if err != nil {
-		return fmt.Errorf("marshal mcp args: %w", err)
-	}
-	headersJSON, err := marshalStringMap(m.Headers)
-	if err != nil {
-		return fmt.Errorf("marshal mcp headers: %w", err)
-	}
-	envJSON, err := marshalStringMap(m.Env)
-	if err != nil {
-		return fmt.Errorf("marshal mcp env: %w", err)
-	}
-	tagsJSON, err := marshalStringSlice(m.Tags)
-	if err != nil {
-		return fmt.Errorf("marshal mcp tags: %w", err)
-	}
-	validationJSON, err := marshalValidation(m.Validation)
-	if err != nil {
-		return fmt.Errorf("marshal mcp validation: %w", err)
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	rid := surrealdb.NewRecordID(tableMCPServer, slug)
+	now := time.Now().UTC().Round(0)
+
+	existing, err := queryTyped[existingMeta](ctx, s.handle.db, "SELECT uid, created_at FROM $rid", map[string]any{"rid": rid})
 	if err != nil {
-		return fmt.Errorf("begin upsert mcp transaction: %w", err)
+		return fmt.Errorf("lookup mcp server %q: %w", m.Slug, err)
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	now := time.Now().UTC()
-
-	var existingID, existingCreatedRaw string
-	err = tx.QueryRowContext(ctx, "SELECT id, created_at FROM mcp_servers WHERE slug = ?", slug).Scan(&existingID, &existingCreatedRaw)
-	switch {
-	case err == nil:
-		createdAt, parseErr := parseTime(existingCreatedRaw)
-		if parseErr != nil {
-			return fmt.Errorf("parse existing mcp created_at: %w", parseErr)
-		}
-		m.ID = existingID
-		m.CreatedAt = createdAt
+	if len(existing) > 0 {
+		m.ID = existing[0].UID
+		m.CreatedAt = existing[0].CreatedAt.UTC().Round(0)
 		m.UpdatedAt = now
-
-		_, err = tx.ExecContext(ctx, `
-			UPDATE mcp_servers
-			SET name = ?, description = ?, transport = ?, command = ?, args_json = ?, url = ?,
-			    headers_json = ?, env_json = ?, cwd = ?, tags_json = ?, source = ?, validated = ?,
-			    validation_json = ?, shareable = ?, updated_at = ?
-			WHERE slug = ?`,
-			m.Name, m.Description, string(m.Transport), m.Command, argsJSON, m.URL,
-			headersJSON, envJSON, m.Cwd, tagsJSON, m.Source, boolToInt(m.Validated),
-			validationJSON, boolToInt(m.Shareable), formatTime(m.UpdatedAt), m.Slug,
-		)
-		if err != nil {
-			return fmt.Errorf("update mcp server %q: %w", m.Slug, err)
-		}
-
-	case errors.Is(err, sql.ErrNoRows):
+	} else {
 		if m.ID == "" {
 			id, idErr := newUUID()
 			if idErr != nil {
@@ -343,31 +422,25 @@ func (s *Store) UpsertMCP(ctx context.Context, m *models.MCPServer) error {
 		if m.CreatedAt.IsZero() {
 			m.CreatedAt = now
 		} else {
-			m.CreatedAt = m.CreatedAt.UTC()
+			m.CreatedAt = m.CreatedAt.UTC().Round(0)
 		}
 		if m.UpdatedAt.IsZero() {
 			m.UpdatedAt = m.CreatedAt
 		} else {
-			m.UpdatedAt = m.UpdatedAt.UTC()
+			m.UpdatedAt = m.UpdatedAt.UTC().Round(0)
 		}
-
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO mcp_servers (`+mcpColumns+`)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, m.Slug, m.Name, m.Description, string(m.Transport), m.Command, argsJSON, m.URL,
-			headersJSON, envJSON, m.Cwd, tagsJSON, m.Source, boolToInt(m.Validated),
-			validationJSON, boolToInt(m.Shareable), formatTime(m.CreatedAt), formatTime(m.UpdatedAt),
-		)
-		if err != nil {
-			return fmt.Errorf("insert mcp server %q: %w", m.Slug, err)
-		}
-
-	default:
-		return fmt.Errorf("lookup mcp server %q: %w", m.Slug, err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit upsert mcp transaction: %w", err)
+	rec, err := mcpToRecord(m)
+	if err != nil {
+		return err
+	}
+
+	if _, err := execStatements(ctx, s.handle.db, "UPSERT $rid CONTENT $data", map[string]any{
+		"rid":  rid,
+		"data": rec,
+	}); err != nil {
+		return fmt.Errorf("upsert mcp server %q: %w", m.Slug, err)
 	}
 	return nil
 }
@@ -380,53 +453,67 @@ func (s *Store) GetMCPBySlug(ctx context.Context, slug string) (*models.MCPServe
 		return nil, ErrNotFound
 	}
 
-	row := s.db.QueryRowContext(ctx, "SELECT "+mcpColumns+" FROM mcp_servers WHERE slug = ?", norm)
-	m, err := scanMCP(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
 	}
+
+	rid := surrealdb.NewRecordID(tableMCPServer, norm)
+	rows, err := queryTyped[mcpRecord](ctx, s.handle.db, "SELECT * FROM $rid", map[string]any{"rid": rid})
 	if err != nil {
 		return nil, fmt.Errorf("get mcp server %q: %w", norm, err)
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	m, err := recordToMCP(rows[0])
+	if err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
 
 // ListMCPs returns all MCP servers matching f, ordered deterministically by slug.
 func (s *Store) ListMCPs(ctx context.Context, f models.MCPFilter) ([]models.MCPServer, error) {
-	var clauses []string
-	var args []any
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
 
+	var clauses []string
+	vars := make(map[string]any)
 	if f.Transport != "" {
-		clauses = append(clauses, "transport = ?")
-		args = append(args, string(f.Transport))
+		clauses = append(clauses, "transport = $transport")
+		vars["transport"] = string(f.Transport)
 	}
 	if f.ValidatedOnly {
-		clauses = append(clauses, "validated = 1")
+		clauses = append(clauses, "validated = true")
 	}
 	if f.ShareableOnly {
-		clauses = append(clauses, "shareable = 1")
+		clauses = append(clauses, "shareable = true")
 	}
 
-	query := "SELECT " + mcpColumns + " FROM mcp_servers"
+	sql := "SELECT * FROM mcp_server"
 	if len(clauses) > 0 {
-		query += " WHERE " + strings.Join(clauses, " AND ")
+		sql += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	query += " ORDER BY slug ASC"
+	sql += " ORDER BY slug ASC"
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := queryTyped[mcpRecord](ctx, s.handle.db, sql, vars)
 	if err != nil {
 		return nil, fmt.Errorf("list mcp servers: %w", err)
 	}
-	defer rows.Close()
 
 	needle := strings.ToLower(strings.TrimSpace(f.Query))
 	tagFilter := strings.TrimSpace(f.Tag)
 
-	out := make([]models.MCPServer, 0)
-	for rows.Next() {
-		m, err := scanMCP(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan mcp server: %w", err)
+	out := make([]models.MCPServer, 0, len(rows))
+	for _, rec := range rows {
+		m, convErr := recordToMCP(rec)
+		if convErr != nil {
+			return nil, convErr
 		}
 		if needle != "" && !matchesQuery(needle, m.Slug, m.Name, m.Description) {
 			continue
@@ -435,9 +522,6 @@ func (s *Store) ListMCPs(ctx context.Context, f models.MCPFilter) ([]models.MCPS
 			continue
 		}
 		out = append(out, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate mcp servers: %w", err)
 	}
 	return out, nil
 }
@@ -449,15 +533,18 @@ func (s *Store) DeleteMCP(ctx context.Context, slug string) error {
 		return ErrNotFound
 	}
 
-	res, err := s.db.ExecContext(ctx, "DELETE FROM mcp_servers WHERE slug = ?", norm)
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	rid := surrealdb.NewRecordID(tableMCPServer, norm)
+	res, err := execStatements(ctx, s.handle.db, "DELETE $rid RETURN BEFORE", map[string]any{"rid": rid})
 	if err != nil {
 		return fmt.Errorf("delete mcp server %q: %w", norm, err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check deleted mcp rows: %w", err)
-	}
-	if n == 0 {
+	if deletedRowsCount(res) == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -487,54 +574,25 @@ func (s *Store) UpsertSkill(ctx context.Context, sk *models.Skill) error {
 		sk.ValidationStatus = models.StatusPending
 	}
 
-	filesJSON, err := marshalStringMap(sk.Files)
-	if err != nil {
-		return fmt.Errorf("marshal skill files: %w", err)
-	}
-	tagsJSON, err := marshalStringSlice(sk.Tags)
-	if err != nil {
-		return fmt.Errorf("marshal skill tags: %w", err)
-	}
-	validationJSON, err := marshalValidation(sk.Validation)
-	if err != nil {
-		return fmt.Errorf("marshal skill validation: %w", err)
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	rid := surrealdb.NewRecordID(tableSkill, slug)
+	now := time.Now().UTC().Round(0)
+
+	existing, err := queryTyped[existingMeta](ctx, s.handle.db, "SELECT uid, created_at FROM $rid", map[string]any{"rid": rid})
 	if err != nil {
-		return fmt.Errorf("begin upsert skill transaction: %w", err)
+		return fmt.Errorf("lookup skill %q: %w", sk.Slug, err)
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	now := time.Now().UTC()
-
-	var existingID, existingCreatedRaw string
-	err = tx.QueryRowContext(ctx, "SELECT id, created_at FROM skills WHERE slug = ?", slug).Scan(&existingID, &existingCreatedRaw)
-	switch {
-	case err == nil:
-		createdAt, parseErr := parseTime(existingCreatedRaw)
-		if parseErr != nil {
-			return fmt.Errorf("parse existing skill created_at: %w", parseErr)
-		}
-		sk.ID = existingID
-		sk.CreatedAt = createdAt
+	if len(existing) > 0 {
+		sk.ID = existing[0].UID
+		sk.CreatedAt = existing[0].CreatedAt.UTC().Round(0)
 		sk.UpdatedAt = now
-
-		_, err = tx.ExecContext(ctx, `
-			UPDATE skills
-			SET name = ?, description = ?, version = ?, author = ?, content = ?, files_json = ?,
-			    tags_json = ?, source = ?, sha256 = ?, validation_status = ?, risk_score = ?,
-			    validation_json = ?, shareable = ?, updated_at = ?
-			WHERE slug = ?`,
-			sk.Name, sk.Description, sk.Version, sk.Author, sk.Content, filesJSON,
-			tagsJSON, sk.Source, sk.SHA256, string(sk.ValidationStatus), sk.RiskScore,
-			validationJSON, boolToInt(sk.Shareable), formatTime(sk.UpdatedAt), sk.Slug,
-		)
-		if err != nil {
-			return fmt.Errorf("update skill %q: %w", sk.Slug, err)
-		}
-
-	case errors.Is(err, sql.ErrNoRows):
+	} else {
 		if sk.ID == "" {
 			id, idErr := newUUID()
 			if idErr != nil {
@@ -545,31 +603,25 @@ func (s *Store) UpsertSkill(ctx context.Context, sk *models.Skill) error {
 		if sk.CreatedAt.IsZero() {
 			sk.CreatedAt = now
 		} else {
-			sk.CreatedAt = sk.CreatedAt.UTC()
+			sk.CreatedAt = sk.CreatedAt.UTC().Round(0)
 		}
 		if sk.UpdatedAt.IsZero() {
 			sk.UpdatedAt = sk.CreatedAt
 		} else {
-			sk.UpdatedAt = sk.UpdatedAt.UTC()
+			sk.UpdatedAt = sk.UpdatedAt.UTC().Round(0)
 		}
-
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO skills (`+skillColumns+`)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			sk.ID, sk.Slug, sk.Name, sk.Description, sk.Version, sk.Author, sk.Content, filesJSON,
-			tagsJSON, sk.Source, sk.SHA256, string(sk.ValidationStatus), sk.RiskScore,
-			validationJSON, boolToInt(sk.Shareable), formatTime(sk.CreatedAt), formatTime(sk.UpdatedAt),
-		)
-		if err != nil {
-			return fmt.Errorf("insert skill %q: %w", sk.Slug, err)
-		}
-
-	default:
-		return fmt.Errorf("lookup skill %q: %w", sk.Slug, err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit upsert skill transaction: %w", err)
+	rec, err := skillToRecord(sk)
+	if err != nil {
+		return err
+	}
+
+	if _, err := execStatements(ctx, s.handle.db, "UPSERT $rid CONTENT $data", map[string]any{
+		"rid":  rid,
+		"data": rec,
+	}); err != nil {
+		return fmt.Errorf("upsert skill %q: %w", sk.Slug, err)
 	}
 	return nil
 }
@@ -581,13 +633,23 @@ func (s *Store) GetSkillBySlug(ctx context.Context, slug string) (*models.Skill,
 		return nil, ErrNotFound
 	}
 
-	row := s.db.QueryRowContext(ctx, "SELECT "+skillColumns+" FROM skills WHERE slug = ?", norm)
-	sk, err := scanSkill(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
 	}
+
+	rid := surrealdb.NewRecordID(tableSkill, norm)
+	rows, err := queryTyped[skillRecord](ctx, s.handle.db, "SELECT * FROM $rid", map[string]any{"rid": rid})
 	if err != nil {
 		return nil, fmt.Errorf("get skill %q: %w", norm, err)
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	sk, err := recordToSkill(rows[0])
+	if err != nil {
+		return nil, err
 	}
 	return &sk, nil
 }
@@ -595,41 +657,47 @@ func (s *Store) GetSkillBySlug(ctx context.Context, slug string) (*models.Skill,
 // ListSkills returns all skills matching f, ordered deterministically by slug.
 // When f.ValidatedOnly is true, only skills with status "pass" or "warn" are returned.
 func (s *Store) ListSkills(ctx context.Context, f models.SkillFilter) ([]models.Skill, error) {
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
+
 	var clauses []string
-	var args []any
+	vars := make(map[string]any)
 
 	if f.Status != "" {
-		clauses = append(clauses, "validation_status = ?")
-		args = append(args, string(f.Status))
+		clauses = append(clauses, "validation_status = $status")
+		vars["status"] = string(f.Status)
 	}
 	if f.ShareableOnly {
-		clauses = append(clauses, "shareable = 1")
+		clauses = append(clauses, "shareable = true")
 	}
 	if f.ValidatedOnly {
-		clauses = append(clauses, "validation_status IN (?, ?)")
-		args = append(args, string(models.StatusPass), string(models.StatusWarn))
+		clauses = append(clauses, "validation_status IN [$pass_status, $warn_status]")
+		vars["pass_status"] = string(models.StatusPass)
+		vars["warn_status"] = string(models.StatusWarn)
 	}
 
-	query := "SELECT " + skillColumns + " FROM skills"
+	sql := "SELECT * FROM skill"
 	if len(clauses) > 0 {
-		query += " WHERE " + strings.Join(clauses, " AND ")
+		sql += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	query += " ORDER BY slug ASC"
+	sql += " ORDER BY slug ASC"
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := queryTyped[skillRecord](ctx, s.handle.db, sql, vars)
 	if err != nil {
 		return nil, fmt.Errorf("list skills: %w", err)
 	}
-	defer rows.Close()
 
 	needle := strings.ToLower(strings.TrimSpace(f.Query))
 	tagFilter := strings.TrimSpace(f.Tag)
 
-	out := make([]models.Skill, 0)
-	for rows.Next() {
-		sk, err := scanSkill(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan skill: %w", err)
+	out := make([]models.Skill, 0, len(rows))
+	for _, rec := range rows {
+		sk, convErr := recordToSkill(rec)
+		if convErr != nil {
+			return nil, convErr
 		}
 		if needle != "" && !matchesQuery(needle, sk.Slug, sk.Name, sk.Description) {
 			continue
@@ -638,9 +706,6 @@ func (s *Store) ListSkills(ctx context.Context, f models.SkillFilter) ([]models.
 			continue
 		}
 		out = append(out, sk)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate skills: %w", err)
 	}
 	return out, nil
 }
@@ -652,15 +717,18 @@ func (s *Store) DeleteSkill(ctx context.Context, slug string) error {
 		return ErrNotFound
 	}
 
-	res, err := s.db.ExecContext(ctx, "DELETE FROM skills WHERE slug = ?", norm)
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	rid := surrealdb.NewRecordID(tableSkill, norm)
+	res, err := execStatements(ctx, s.handle.db, "DELETE $rid RETURN BEFORE", map[string]any{"rid": rid})
 	if err != nil {
 		return fmt.Errorf("delete skill %q: %w", norm, err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check deleted skill rows: %w", err)
-	}
-	if n == 0 {
+	if deletedRowsCount(res) == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -687,43 +755,34 @@ func (s *Store) RecordInstallation(ctx context.Context, inst *models.Installatio
 	}
 	inst.ItemSlug = normSlug
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin record installation transaction: %w", err)
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	now := time.Now().UTC()
+	now := time.Now().UTC().Round(0)
+	existing, err := queryTyped[existingMeta](ctx, s.handle.db, `
+		SELECT uid, installed_at FROM installation
+		WHERE item_type = $item_type AND item_slug = $item_slug AND harness_id = $harness_id AND scope = $scope AND project_path = $project_path
+		LIMIT 1`,
+		map[string]any{
+			"item_type":    inst.ItemType,
+			"item_slug":    inst.ItemSlug,
+			"harness_id":   inst.HarnessID,
+			"scope":        string(inst.Scope),
+			"project_path": inst.ProjectPath,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("lookup installation: %w", err)
+	}
 
-	var existingID, existingInstalledRaw string
-	err = tx.QueryRowContext(ctx, `
-		SELECT id, installed_at
-		FROM installations
-		WHERE item_type = ? AND item_slug = ? AND harness_id = ? AND scope = ? AND project_path = ?`,
-		inst.ItemType, inst.ItemSlug, inst.HarnessID, string(inst.Scope), inst.ProjectPath,
-	).Scan(&existingID, &existingInstalledRaw)
-
-	switch {
-	case err == nil:
-		installedAt, parseErr := parseTime(existingInstalledRaw)
-		if parseErr != nil {
-			return fmt.Errorf("parse existing installation installed_at: %w", parseErr)
-		}
-		inst.ID = existingID
-		inst.InstalledAt = installedAt
+	if len(existing) > 0 {
+		inst.ID = existing[0].UID
+		inst.InstalledAt = existing[0].InstalledAt.UTC().Round(0)
 		inst.UpdatedAt = now
-
-		_, err = tx.ExecContext(ctx, `
-			UPDATE installations
-			SET target_path = ?, installed_hash = ?, updated_at = ?
-			WHERE id = ?`,
-			inst.TargetPath, inst.InstalledHash, formatTime(inst.UpdatedAt), inst.ID,
-		)
-		if err != nil {
-			return fmt.Errorf("update installation %q: %w", inst.ID, err)
-		}
-
-	case errors.Is(err, sql.ErrNoRows):
+	} else {
 		if inst.ID == "" {
 			id, idErr := newUUID()
 			if idErr != nil {
@@ -734,83 +793,83 @@ func (s *Store) RecordInstallation(ctx context.Context, inst *models.Installatio
 		if inst.InstalledAt.IsZero() {
 			inst.InstalledAt = now
 		} else {
-			inst.InstalledAt = inst.InstalledAt.UTC()
+			inst.InstalledAt = inst.InstalledAt.UTC().Round(0)
 		}
 		if inst.UpdatedAt.IsZero() {
 			inst.UpdatedAt = inst.InstalledAt
 		} else {
-			inst.UpdatedAt = inst.UpdatedAt.UTC()
+			inst.UpdatedAt = inst.UpdatedAt.UTC().Round(0)
 		}
-
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO installations (`+installationColumns+`)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			inst.ID, inst.ItemType, inst.ItemSlug, inst.HarnessID, string(inst.Scope),
-			inst.ProjectPath, inst.TargetPath, inst.InstalledHash,
-			formatTime(inst.InstalledAt), formatTime(inst.UpdatedAt),
-		)
-		if err != nil {
-			return fmt.Errorf("insert installation: %w", err)
-		}
-
-	default:
-		return fmt.Errorf("lookup installation: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit record installation transaction: %w", err)
+	rec := installationRecord{
+		UID:           inst.ID,
+		ItemType:      inst.ItemType,
+		ItemSlug:      inst.ItemSlug,
+		HarnessID:     inst.HarnessID,
+		Scope:         string(inst.Scope),
+		ProjectPath:   inst.ProjectPath,
+		TargetPath:    inst.TargetPath,
+		InstalledHash: inst.InstalledHash,
+		InstalledAt:   inst.InstalledAt,
+		UpdatedAt:     inst.UpdatedAt,
+	}
+
+	rid := surrealdb.NewRecordID(tableInstallation, inst.ID)
+	if _, err := execStatements(ctx, s.handle.db, "UPSERT $rid CONTENT $data", map[string]any{
+		"rid":  rid,
+		"data": rec,
+	}); err != nil {
+		return fmt.Errorf("record installation: %w", err)
 	}
 	return nil
 }
 
 // ListInstallations returns installation records matching f in deterministic order.
 func (s *Store) ListInstallations(ctx context.Context, f models.InstallFilter) ([]models.Installation, error) {
-	var clauses []string
-	var args []any
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
 
+	var clauses []string
+	vars := make(map[string]any)
 	if f.ItemType != "" {
-		clauses = append(clauses, "item_type = ?")
-		args = append(args, f.ItemType)
+		clauses = append(clauses, "item_type = $item_type")
+		vars["item_type"] = f.ItemType
 	}
 	if f.ItemSlug != "" {
-		clauses = append(clauses, "item_slug = ?")
-		args = append(args, models.NormalizeSlug(f.ItemSlug))
+		clauses = append(clauses, "item_slug = $item_slug")
+		vars["item_slug"] = models.NormalizeSlug(f.ItemSlug)
 	}
 	if f.HarnessID != "" {
-		clauses = append(clauses, "harness_id = ?")
-		args = append(args, f.HarnessID)
+		clauses = append(clauses, "harness_id = $harness_id")
+		vars["harness_id"] = f.HarnessID
 	}
 	if f.Scope != "" {
-		clauses = append(clauses, "scope = ?")
-		args = append(args, string(f.Scope))
+		clauses = append(clauses, "scope = $scope")
+		vars["scope"] = string(f.Scope)
 	}
 	if f.ProjectPath != "" {
-		clauses = append(clauses, "project_path = ?")
-		args = append(args, f.ProjectPath)
+		clauses = append(clauses, "project_path = $project_path")
+		vars["project_path"] = f.ProjectPath
 	}
 
-	query := "SELECT " + installationColumns + " FROM installations"
+	sql := "SELECT * FROM installation"
 	if len(clauses) > 0 {
-		query += " WHERE " + strings.Join(clauses, " AND ")
+		sql += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	query += " ORDER BY item_type ASC, item_slug ASC, harness_id ASC, scope ASC, project_path ASC"
+	sql += " ORDER BY item_type ASC, item_slug ASC, harness_id ASC, scope ASC, project_path ASC"
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := queryTyped[installationRecord](ctx, s.handle.db, sql, vars)
 	if err != nil {
 		return nil, fmt.Errorf("list installations: %w", err)
 	}
-	defer rows.Close()
 
-	out := make([]models.Installation, 0)
-	for rows.Next() {
-		inst, err := scanInstallation(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan installation: %w", err)
-		}
-		out = append(out, inst)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate installations: %w", err)
+	out := make([]models.Installation, 0, len(rows))
+	for _, rec := range rows {
+		out = append(out, recordToInstallation(rec))
 	}
 	return out, nil
 }
@@ -823,19 +882,28 @@ func (s *Store) DeleteInstallation(ctx context.Context, itemType, itemSlug, harn
 		return ErrNotFound
 	}
 
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM installations
-		WHERE item_type = ? AND item_slug = ? AND harness_id = ? AND scope = ? AND project_path = ?`,
-		itemType, normSlug, harnessID, string(scope), projectPath,
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	res, err := execStatements(ctx, s.handle.db, `
+		DELETE FROM installation
+		WHERE item_type = $item_type AND item_slug = $item_slug AND harness_id = $harness_id AND scope = $scope AND project_path = $project_path
+		RETURN BEFORE`,
+		map[string]any{
+			"item_type":    itemType,
+			"item_slug":    normSlug,
+			"harness_id":   harnessID,
+			"scope":        string(scope),
+			"project_path": projectPath,
+		},
 	)
 	if err != nil {
 		return fmt.Errorf("delete installation: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check deleted installation rows: %w", err)
-	}
-	if n == 0 {
+	if deletedRowsCount(res) == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -863,26 +931,45 @@ func (s *Store) AddPeer(ctx context.Context, p *models.SyncPeer) error {
 		p.ID = id
 	}
 	if p.CreatedAt.IsZero() {
-		p.CreatedAt = time.Now().UTC()
+		p.CreatedAt = time.Now().UTC().Round(0)
 	} else {
-		p.CreatedAt = p.CreatedAt.UTC()
+		p.CreatedAt = p.CreatedAt.UTC().Round(0)
 	}
 	p.HasToken = p.APIToken != ""
 
 	lastSyncRaw := ""
 	if p.LastSyncAt != nil && !p.LastSyncAt.IsZero() {
-		t := p.LastSyncAt.UTC()
+		t := p.LastSyncAt.UTC().Round(0)
 		p.LastSyncAt = &t
 		lastSyncRaw = formatTime(t)
 	}
 
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO peers (`+peerColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.URL, p.APIToken, boolToInt(p.AutoSync),
-		lastSyncRaw, p.LastStatus, formatTime(p.CreatedAt),
-	)
-	if err != nil {
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	rec := peerRecord{
+		UID:        p.ID,
+		Name:       p.Name,
+		URL:        p.URL,
+		APIToken:   p.APIToken,
+		AutoSync:   p.AutoSync,
+		LastSyncAt: lastSyncRaw,
+		LastStatus: p.LastStatus,
+		CreatedAt:  p.CreatedAt,
+	}
+
+	rid := surrealdb.NewRecordID(tablePeer, p.ID)
+	if _, err := execStatements(ctx, s.handle.db, "CREATE $rid CONTENT $data", map[string]any{
+		"rid":  rid,
+		"data": rec,
+	}); err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "already contains") || strings.Contains(lower, "already exists") || strings.Contains(lower, "unique") {
+			return fmt.Errorf("add peer %q: UNIQUE constraint failed: %w", p.Name, err)
+		}
 		return fmt.Errorf("add peer %q: %w", p.Name, err)
 	}
 	return nil
@@ -895,13 +982,22 @@ func (s *Store) GetPeer(ctx context.Context, idOrName string) (*models.SyncPeer,
 		return nil, ErrNotFound
 	}
 
-	row := s.db.QueryRowContext(ctx, "SELECT "+peerColumns+" FROM peers WHERE id = ? OR name = ? LIMIT 1", key, key)
-	p, err := scanPeer(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
 	}
+
+	rows, err := queryTyped[peerRecord](ctx, s.handle.db, "SELECT * FROM peer WHERE uid = $key OR name = $key LIMIT 1", map[string]any{"key": key})
 	if err != nil {
 		return nil, fmt.Errorf("get peer %q: %w", key, err)
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	p, err := recordToPeer(rows[0])
+	if err != nil {
+		return nil, err
 	}
 	return &p, nil
 }
@@ -913,42 +1009,55 @@ func (s *Store) GetPeerByNameOrURL(ctx context.Context, target string) (*models.
 		return nil, ErrNotFound
 	}
 
-	row := s.db.QueryRowContext(ctx, "SELECT "+peerColumns+" FROM peers WHERE name = ? OR url = ? LIMIT 1", key, key)
-	p, err := scanPeer(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		trimmed := strings.TrimRight(key, "/")
-		if trimmed != "" && trimmed != key {
-			row = s.db.QueryRowContext(ctx, "SELECT "+peerColumns+" FROM peers WHERE url = ? LIMIT 1", trimmed)
-			p, err = scanPeer(row)
-		}
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
+
+	rows, err := queryTyped[peerRecord](ctx, s.handle.db, "SELECT * FROM peer WHERE name = $key OR url = $key LIMIT 1", map[string]any{"key": key})
 	if err != nil {
 		return nil, fmt.Errorf("get peer by name or url %q: %w", key, err)
+	}
+	if len(rows) == 0 {
+		trimmed := strings.TrimRight(key, "/")
+		if trimmed != "" && trimmed != key {
+			rows, err = queryTyped[peerRecord](ctx, s.handle.db, "SELECT * FROM peer WHERE url = $key LIMIT 1", map[string]any{"key": trimmed})
+			if err != nil {
+				return nil, fmt.Errorf("get peer by name or url %q: %w", key, err)
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	p, err := recordToPeer(rows[0])
+	if err != nil {
+		return nil, err
 	}
 	return &p, nil
 }
 
 // ListPeers returns all configured peers ordered by name, with HasToken populated.
 func (s *Store) ListPeers(ctx context.Context) ([]models.SyncPeer, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+peerColumns+" FROM peers ORDER BY name ASC, created_at ASC")
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
+
+	rows, err := queryTyped[peerRecord](ctx, s.handle.db, "SELECT * FROM peer ORDER BY name ASC, created_at ASC", nil)
 	if err != nil {
 		return nil, fmt.Errorf("list peers: %w", err)
 	}
-	defer rows.Close()
 
-	out := make([]models.SyncPeer, 0)
-	for rows.Next() {
-		p, err := scanPeer(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan peer: %w", err)
+	out := make([]models.SyncPeer, 0, len(rows))
+	for _, rec := range rows {
+		p, convErr := recordToPeer(rec)
+		if convErr != nil {
+			return nil, convErr
 		}
 		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate peers: %w", err)
 	}
 	return out, nil
 }
@@ -956,29 +1065,37 @@ func (s *Store) ListPeers(ctx context.Context) ([]models.SyncPeer, error) {
 // UpdatePeerSyncStatus updates last_sync_at and last_status for the peer identified by id.
 // Returns ErrNotFound if no peer matches id.
 func (s *Store) UpdatePeerSyncStatus(ctx context.Context, id string, syncedAt time.Time, status string) error {
-	if strings.TrimSpace(id) == "" {
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
 		return ErrNotFound
 	}
 	if syncedAt.IsZero() {
-		syncedAt = time.Now().UTC()
+		syncedAt = time.Now().UTC().Round(0)
 	} else {
-		syncedAt = syncedAt.UTC()
+		syncedAt = syncedAt.UTC().Round(0)
 	}
 
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE peers
-		SET last_sync_at = ?, last_status = ?
-		WHERE id = ?`,
-		formatTime(syncedAt), status, id,
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	res, err := execStatements(ctx, s.handle.db, `
+		UPDATE peer
+		SET last_sync_at = $last_sync_at, last_status = $last_status
+		WHERE uid = $uid
+		RETURN AFTER`,
+		map[string]any{
+			"last_sync_at": formatTime(syncedAt),
+			"last_status":  status,
+			"uid":          trimmedID,
+		},
 	)
 	if err != nil {
-		return fmt.Errorf("update peer %q sync status: %w", id, err)
+		return fmt.Errorf("update peer %q sync status: %w", trimmedID, err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check updated peer rows: %w", err)
-	}
-	if n == 0 {
+	if deletedRowsCount(res) == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -991,26 +1108,49 @@ func (s *Store) DeletePeer(ctx context.Context, idOrName string) error {
 		return ErrNotFound
 	}
 
-	res, err := s.db.ExecContext(ctx, "DELETE FROM peers WHERE id = ? OR name = ?", key, key)
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	res, err := execStatements(ctx, s.handle.db, "DELETE FROM peer WHERE uid = $key OR name = $key RETURN BEFORE", map[string]any{"key": key})
 	if err != nil {
 		return fmt.Errorf("delete peer %q: %w", key, err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check deleted peer rows: %w", err)
-	}
-	if n == 0 {
+	if deletedRowsCount(res) == 0 {
 		return ErrNotFound
 	}
 	return nil
 }
 
-// AppendAudit records an append-only audit log entry with the current UTC timestamp.
+// AppendAudit records an append-only audit log entry with the current UTC timestamp and monotonic ID.
 func (s *Store) AppendAudit(ctx context.Context, action, target, details string) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO audit_log (action, target, details, created_at)
-		VALUES (?, ?, ?, ?)`,
-		action, target, details, formatTime(time.Now().UTC()),
+	s.handle.mu.Lock()
+	defer s.handle.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+
+	_, err := execStatements(ctx, s.handle.db, `
+		BEGIN TRANSACTION;
+		LET $prev = (SELECT VALUE val FROM ONLY audit_meta:seq);
+		LET $next = ($prev ?? 0) + 1;
+		UPSERT audit_meta:seq CONTENT { val: $next };
+		CREATE audit_log CONTENT {
+			audit_seq: $next,
+			action: $action,
+			target: $target,
+			details: $details,
+			created_at: $created_at
+		};
+		COMMIT TRANSACTION;`,
+		map[string]any{
+			"action":     action,
+			"target":     target,
+			"details":    details,
+			"created_at": time.Now().UTC().Round(0),
+		},
 	)
 	if err != nil {
 		return fmt.Errorf("append audit entry: %w", err)
@@ -1024,216 +1164,109 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]models.AuditEntry, 
 		limit = 100
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, action, target, details, created_at
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
+
+	rows, err := queryTyped[auditRecord](ctx, s.handle.db, `
+		SELECT audit_seq, action, target, details, created_at
 		FROM audit_log
-		ORDER BY id DESC
-		LIMIT ?`,
-		limit,
+		ORDER BY audit_seq DESC
+		LIMIT $limit`,
+		map[string]any{"limit": limit},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list audit entries: %w", err)
 	}
-	defer rows.Close()
 
-	out := make([]models.AuditEntry, 0)
-	for rows.Next() {
-		var entry models.AuditEntry
-		var createdRaw string
-		if err := rows.Scan(&entry.ID, &entry.Action, &entry.Target, &entry.Details, &createdRaw); err != nil {
-			return nil, fmt.Errorf("scan audit entry: %w", err)
-		}
-		t, err := parseTime(createdRaw)
-		if err != nil {
-			return nil, fmt.Errorf("parse audit created_at: %w", err)
-		}
-		entry.CreatedAt = t
-		out = append(out, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate audit entries: %w", err)
+	out := make([]models.AuditEntry, 0, len(rows))
+	for _, rec := range rows {
+		out = append(out, recordToAudit(rec))
 	}
 	return out, nil
 }
 
-// Stats computes aggregate counts across MCP servers, skills, installations, and peers.
+func (s *Store) queryCount(ctx context.Context, sql string, vars any) (int, error) {
+	rows, err := queryTyped[countRow](ctx, s.handle.db, sql, vars)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	return rows[0].Total, nil
+}
+
+// Stats computes aggregate counts across MCP servers, skills, roles, memories,
+// graph relations, indexed embeddings, installations, and peers.
 func (s *Store) Stats(ctx context.Context) (models.CatalogueStats, error) {
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return models.CatalogueStats{}, err
+	}
+
 	var st models.CatalogueStats
-	err := s.db.QueryRowContext(ctx, `
-		SELECT
-			(SELECT COUNT(*) FROM mcp_servers),
-			(SELECT COUNT(*) FROM mcp_servers WHERE validated = 1),
-			(SELECT COUNT(*) FROM mcp_servers WHERE shareable = 1),
-			(SELECT COUNT(*) FROM skills),
-			(SELECT COUNT(*) FROM skills WHERE validation_status = ?),
-			(SELECT COUNT(*) FROM skills WHERE validation_status = ?),
-			(SELECT COUNT(*) FROM skills WHERE validation_status = ?),
-			(SELECT COUNT(*) FROM skills WHERE shareable = 1),
-			(SELECT COUNT(*) FROM installations),
-			(SELECT COUNT(*) FROM peers)`,
-		string(models.StatusPass),
-		string(models.StatusWarn),
-		string(models.StatusFail),
-	).Scan(
-		&st.TotalMCPs,
-		&st.ValidatedMCPs,
-		&st.ShareableMCPs,
-		&st.TotalSkills,
-		&st.PassedSkills,
-		&st.WarnSkills,
-		&st.FailedSkills,
-		&st.ShareableSkills,
-		&st.TotalInstallations,
-		&st.TotalPeers,
-	)
-	if err != nil {
-		return models.CatalogueStats{}, fmt.Errorf("query catalogue stats: %w", err)
+	var err error
+
+	if st.TotalMCPs, err = s.queryCount(ctx, "SELECT count() AS total FROM mcp_server GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total mcps: %w", err)
 	}
+	if st.ValidatedMCPs, err = s.queryCount(ctx, "SELECT count() AS total FROM mcp_server WHERE validated = true GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query validated mcps: %w", err)
+	}
+	if st.ShareableMCPs, err = s.queryCount(ctx, "SELECT count() AS total FROM mcp_server WHERE shareable = true GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query shareable mcps: %w", err)
+	}
+	if st.TotalSkills, err = s.queryCount(ctx, "SELECT count() AS total FROM skill GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total skills: %w", err)
+	}
+	if st.PassedSkills, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE validation_status = $s GROUP ALL", map[string]any{"s": string(models.StatusPass)}); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query passed skills: %w", err)
+	}
+	if st.WarnSkills, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE validation_status = $s GROUP ALL", map[string]any{"s": string(models.StatusWarn)}); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query warn skills: %w", err)
+	}
+	if st.FailedSkills, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE validation_status = $s GROUP ALL", map[string]any{"s": string(models.StatusFail)}); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query failed skills: %w", err)
+	}
+	if st.ShareableSkills, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE shareable = true GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query shareable skills: %w", err)
+	}
+	if st.TotalInstallations, err = s.queryCount(ctx, "SELECT count() AS total FROM installation GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total installations: %w", err)
+	}
+	if st.TotalPeers, err = s.queryCount(ctx, "SELECT count() AS total FROM peer GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total peers: %w", err)
+	}
+	if st.TotalRoles, err = s.queryCount(ctx, "SELECT count() AS total FROM role GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total roles: %w", err)
+	}
+	if st.TotalMemories, err = s.queryCount(ctx, "SELECT count() AS total FROM memory GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total memories: %w", err)
+	}
+	if st.TotalRelations, err = s.queryCount(ctx, "SELECT count() AS total FROM relates_to GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total relations: %w", err)
+	}
+
+	var mcpEmb, skillEmb, roleEmb, memEmb int
+	if mcpEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM mcp_server WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query mcp embeddings: %w", err)
+	}
+	if skillEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query skill embeddings: %w", err)
+	}
+	if roleEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM role WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query role embeddings: %w", err)
+	}
+	if memEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM memory WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query memory embeddings: %w", err)
+	}
+	st.IndexedEmbeddings = mcpEmb + skillEmb + roleEmb + memEmb
+
 	return st, nil
-}
-
-func scanMCP(scanner rowScanner) (models.MCPServer, error) {
-	var (
-		m              models.MCPServer
-		transport      string
-		argsJSON       string
-		headersJSON    string
-		envJSON        string
-		tagsJSON       string
-		validatedInt   int
-		validationJSON string
-		shareableInt   int
-		createdRaw     string
-		updatedRaw     string
-	)
-	err := scanner.Scan(
-		&m.ID, &m.Slug, &m.Name, &m.Description, &transport, &m.Command,
-		&argsJSON, &m.URL, &headersJSON, &envJSON, &m.Cwd, &tagsJSON,
-		&m.Source, &validatedInt, &validationJSON, &shareableInt,
-		&createdRaw, &updatedRaw,
-	)
-	if err != nil {
-		return models.MCPServer{}, err
-	}
-
-	m.Transport = models.TransportType(transport)
-	m.Validated = validatedInt != 0
-	m.Shareable = shareableInt != 0
-
-	if m.Args, err = unmarshalStringSlice(argsJSON); err != nil {
-		return models.MCPServer{}, fmt.Errorf("unmarshal mcp args: %w", err)
-	}
-	if m.Headers, err = unmarshalStringMap(headersJSON); err != nil {
-		return models.MCPServer{}, fmt.Errorf("unmarshal mcp headers: %w", err)
-	}
-	if m.Env, err = unmarshalStringMap(envJSON); err != nil {
-		return models.MCPServer{}, fmt.Errorf("unmarshal mcp env: %w", err)
-	}
-	if m.Tags, err = unmarshalStringSlice(tagsJSON); err != nil {
-		return models.MCPServer{}, fmt.Errorf("unmarshal mcp tags: %w", err)
-	}
-	if m.Validation, err = unmarshalValidation(validationJSON); err != nil {
-		return models.MCPServer{}, fmt.Errorf("unmarshal mcp validation: %w", err)
-	}
-	if m.CreatedAt, err = parseTime(createdRaw); err != nil {
-		return models.MCPServer{}, fmt.Errorf("parse mcp created_at: %w", err)
-	}
-	if m.UpdatedAt, err = parseTime(updatedRaw); err != nil {
-		return models.MCPServer{}, fmt.Errorf("parse mcp updated_at: %w", err)
-	}
-	return m, nil
-}
-
-func scanSkill(scanner rowScanner) (models.Skill, error) {
-	var (
-		sk             models.Skill
-		filesJSON      string
-		tagsJSON       string
-		status         string
-		validationJSON string
-		shareableInt   int
-		createdRaw     string
-		updatedRaw     string
-	)
-	err := scanner.Scan(
-		&sk.ID, &sk.Slug, &sk.Name, &sk.Description, &sk.Version, &sk.Author,
-		&sk.Content, &filesJSON, &tagsJSON, &sk.Source, &sk.SHA256, &status,
-		&sk.RiskScore, &validationJSON, &shareableInt, &createdRaw, &updatedRaw,
-	)
-	if err != nil {
-		return models.Skill{}, err
-	}
-
-	sk.ValidationStatus = models.ValidationStatus(status)
-	sk.Shareable = shareableInt != 0
-
-	if sk.Files, err = unmarshalStringMap(filesJSON); err != nil {
-		return models.Skill{}, fmt.Errorf("unmarshal skill files: %w", err)
-	}
-	if sk.Tags, err = unmarshalStringSlice(tagsJSON); err != nil {
-		return models.Skill{}, fmt.Errorf("unmarshal skill tags: %w", err)
-	}
-	if sk.Validation, err = unmarshalValidation(validationJSON); err != nil {
-		return models.Skill{}, fmt.Errorf("unmarshal skill validation: %w", err)
-	}
-	if sk.CreatedAt, err = parseTime(createdRaw); err != nil {
-		return models.Skill{}, fmt.Errorf("parse skill created_at: %w", err)
-	}
-	if sk.UpdatedAt, err = parseTime(updatedRaw); err != nil {
-		return models.Skill{}, fmt.Errorf("parse skill updated_at: %w", err)
-	}
-	return sk, nil
-}
-
-func scanInstallation(scanner rowScanner) (models.Installation, error) {
-	var (
-		inst         models.Installation
-		scope        string
-		installedRaw string
-		updatedRaw   string
-	)
-	err := scanner.Scan(
-		&inst.ID, &inst.ItemType, &inst.ItemSlug, &inst.HarnessID, &scope,
-		&inst.ProjectPath, &inst.TargetPath, &inst.InstalledHash,
-		&installedRaw, &updatedRaw,
-	)
-	if err != nil {
-		return models.Installation{}, err
-	}
-	inst.Scope = models.Scope(scope)
-	if inst.InstalledAt, err = parseTime(installedRaw); err != nil {
-		return models.Installation{}, fmt.Errorf("parse installation installed_at: %w", err)
-	}
-	if inst.UpdatedAt, err = parseTime(updatedRaw); err != nil {
-		return models.Installation{}, fmt.Errorf("parse installation updated_at: %w", err)
-	}
-	return inst, nil
-}
-
-func scanPeer(scanner rowScanner) (models.SyncPeer, error) {
-	var (
-		p           models.SyncPeer
-		autoSyncInt int
-		lastSyncRaw sql.NullString
-		createdRaw  string
-	)
-	err := scanner.Scan(
-		&p.ID, &p.Name, &p.URL, &p.APIToken, &autoSyncInt,
-		&lastSyncRaw, &p.LastStatus, &createdRaw,
-	)
-	if err != nil {
-		return models.SyncPeer{}, err
-	}
-	p.AutoSync = autoSyncInt != 0
-	p.HasToken = p.APIToken != ""
-
-	if p.LastSyncAt, err = parseOptionalTime(lastSyncRaw.String); err != nil {
-		return models.SyncPeer{}, fmt.Errorf("parse peer last_sync_at: %w", err)
-	}
-	if p.CreatedAt, err = parseTime(createdRaw); err != nil {
-		return models.SyncPeer{}, fmt.Errorf("parse peer created_at: %w", err)
-	}
-	return p, nil
 }
 
 func newUUID() (string, error) {
@@ -1245,108 +1278,6 @@ func newUUID() (string, error) {
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
-
-func formatTime(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
-}
-
-func parseTime(raw string) (time.Time, error) {
-	if raw == "" {
-		return time.Time{}, errors.New("empty timestamp")
-	}
-	t, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return t.UTC(), nil
-}
-
-func parseOptionalTime(raw string) (*time.Time, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
-	}
-	t, err := parseTime(raw)
-	if err != nil {
-		return nil, err
-	}
-	return &t, nil
-}
-
-func boolToInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
-}
-
-func marshalStringSlice(in []string) (string, error) {
-	if len(in) == 0 {
-		return "[]", nil
-	}
-	data, err := json.Marshal(in)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func unmarshalStringSlice(raw string) ([]string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
-		return nil, nil
-	}
-	var out []string
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func marshalStringMap(in map[string]string) (string, error) {
-	if len(in) == 0 {
-		return "{}", nil
-	}
-	data, err := json.Marshal(in)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func unmarshalStringMap(raw string) (map[string]string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
-		return nil, nil
-	}
-	var out map[string]string
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func marshalValidation(v *models.ValidationReport) (string, error) {
-	if v == nil {
-		return "", nil
-	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func unmarshalValidation(raw string) (*models.ValidationReport, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "null" {
-		return nil, nil
-	}
-	var out models.ValidationReport
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
 }
 
 func matchesQuery(needle string, fields ...string) bool {

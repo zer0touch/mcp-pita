@@ -22,12 +22,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/network"
 	"github.com/zer0touch/mcp-pita/internal/server"
 	"github.com/zer0touch/mcp-pita/internal/store"
+	"github.com/zer0touch/mcp-pita/internal/terminal"
 	"github.com/zer0touch/mcp-pita/internal/ui"
 	"github.com/zer0touch/mcp-pita/internal/validator"
 	"gopkg.in/yaml.v3"
@@ -35,17 +38,23 @@ import (
 
 // Build metadata variables (overridden via -ldflags at build time).
 var (
-	Version = "0.1.0"
+	Version = "2.0.0"
 	Commit  = "none"
 	Date    = "unknown"
 )
 
 type globalOptions struct {
-	DBPath     string
-	TursoToken string
-	ProjectDir string
-	JSON       bool
-	Verbose    bool
+	DBPath        string
+	TursoToken    string
+	ProjectDir    string
+	ProjectSet    bool
+	EmbedProvider string
+	EmbedModel    string
+	EmbedAPIKey   string
+	EmbedBaseURL  string
+	AgentScanner  string
+	JSON          bool
+	Verbose       bool
 }
 
 type stringSliceFlag []string
@@ -70,32 +79,58 @@ func (c *csvSliceFlag) Set(val string) error {
 
 // knownValueFlags lists flags across all commands that consume the next argv token.
 var knownValueFlags = map[string]bool{
-	"db":          true,
-	"turso-token": true,
-	"project":     true,
-	"name":        true,
-	"transport":   true,
-	"cmd":         true,
-	"args":        true,
-	"arg":         true,
-	"url":         true,
-	"header":      true,
-	"env":         true,
-	"cwd":         true,
-	"tag":         true,
-	"desc":        true,
-	"description": true,
-	"scope":       true,
-	"harness":     true,
-	"file":        true,
-	"dir":         true,
-	"version":     true,
-	"author":      true,
-	"status":      true,
-	"query":       true,
-	"token":       true,
-	"addr":        true,
-	"node-name":   true,
+	"db":             true,
+	"turso-token":    true,
+	"project":        true,
+	"embed-provider": true,
+	"embed-model":    true,
+	"embed-api-key":  true,
+	"embed-base-url": true,
+	"agent-scanner":  true,
+	"name":           true,
+	"transport":      true,
+	"cmd":            true,
+	"args":           true,
+	"arg":            true,
+	"url":            true,
+	"header":         true,
+	"env":            true,
+	"cwd":            true,
+	"tag":            true,
+	"desc":           true,
+	"description":    true,
+	"scope":          true,
+	"harness":        true,
+	"file":           true,
+	"dir":            true,
+	"version":        true,
+	"author":         true,
+	"status":         true,
+	"query":          true,
+	"token":          true,
+	"addr":           true,
+	"node-name":      true,
+	"prompt":         true,
+	"system-prompt":  true,
+	"capability":     true,
+	"skill":          true,
+	"mcp":            true,
+	"slug":           true,
+	"title":          true,
+	"content":        true,
+	"summary":        true,
+	"kind":           true,
+	"role":           true,
+	"agent":          true,
+	"importance":     true,
+	"confidence":     true,
+	"limit":          true,
+	"expires":        true,
+	"weight":         true,
+	"note":           true,
+	"type":           true,
+	"types":          true,
+	"task":           true,
 }
 
 // Run executes the mcp-pita CLI with the provided arguments and streams,
@@ -149,6 +184,16 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runMCPCmd(ctx, gopts, rest[1:], fmtr)
 	case "skill":
 		return runSkillCmd(ctx, gopts, rest[1:], fmtr)
+	case "role":
+		return runRoleCmd(ctx, gopts, rest[1:], fmtr)
+	case "memory":
+		return runMemoryCmd(ctx, gopts, rest[1:], fmtr)
+	case "discover":
+		return runDiscoverCmd(ctx, gopts, rest[1:], fmtr)
+	case "bootstrap":
+		return runBootstrapCmd(ctx, gopts, rest[1:], fmtr)
+	case "scanner":
+		return runScannerCmd(ctx, gopts, rest[1:], fmtr)
 	case "harness":
 		return runHarnessCmd(ctx, gopts, rest[1:], fmtr)
 	case "sync":
@@ -167,10 +212,19 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 }
 
 func parseGlobalOptions(args []string) (globalOptions, []string, bool, error) {
+	embedProvider := strings.TrimSpace(os.Getenv("MCP_PITA_EMBED_PROVIDER"))
+	if embedProvider == "" {
+		embedProvider = "local"
+	}
 	opts := globalOptions{
-		DBPath:     os.Getenv("MCP_PITA_DB"),
-		TursoToken: os.Getenv("MCP_PITA_TURSO_AUTH_TOKEN"),
-		ProjectDir: ".",
+		DBPath:        os.Getenv("MCP_PITA_DB"),
+		TursoToken:    os.Getenv("MCP_PITA_TURSO_AUTH_TOKEN"),
+		ProjectDir:    ".",
+		EmbedProvider: embedProvider,
+		EmbedModel:    os.Getenv("MCP_PITA_EMBED_MODEL"),
+		EmbedAPIKey:   os.Getenv("MCP_PITA_EMBED_API_KEY"),
+		EmbedBaseURL:  os.Getenv("MCP_PITA_EMBED_BASE_URL"),
+		AgentScanner:  os.Getenv("MCP_PITA_AGENT_SCANNER"),
 	}
 
 	var rest []string
@@ -247,10 +301,72 @@ func parseGlobalOptions(args []string) (globalOptions, []string, bool, error) {
 			}
 			i++
 			opts.ProjectDir = args[i]
+			opts.ProjectSet = true
 			continue
 		}
 		if strings.HasPrefix(arg, "--project=") {
 			opts.ProjectDir = strings.TrimPrefix(arg, "--project=")
+			opts.ProjectSet = true
+			continue
+		}
+		if arg == "--embed-provider" || arg == "-embed-provider" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--embed-provider requires a value")
+			}
+			i++
+			opts.EmbedProvider = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--embed-provider=") {
+			opts.EmbedProvider = strings.TrimPrefix(arg, "--embed-provider=")
+			continue
+		}
+		if arg == "--embed-model" || arg == "-embed-model" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--embed-model requires a value")
+			}
+			i++
+			opts.EmbedModel = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--embed-model=") {
+			opts.EmbedModel = strings.TrimPrefix(arg, "--embed-model=")
+			continue
+		}
+		if arg == "--embed-api-key" || arg == "-embed-api-key" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--embed-api-key requires a value")
+			}
+			i++
+			opts.EmbedAPIKey = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--embed-api-key=") {
+			opts.EmbedAPIKey = strings.TrimPrefix(arg, "--embed-api-key=")
+			continue
+		}
+		if arg == "--embed-base-url" || arg == "-embed-base-url" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--embed-base-url requires a value")
+			}
+			i++
+			opts.EmbedBaseURL = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--embed-base-url=") {
+			opts.EmbedBaseURL = strings.TrimPrefix(arg, "--embed-base-url=")
+			continue
+		}
+		if arg == "--agent-scanner" || arg == "-agent-scanner" {
+			if i+1 >= len(args) {
+				return opts, nil, false, errors.New("--agent-scanner requires a value")
+			}
+			i++
+			opts.AgentScanner = args[i]
+			continue
+		}
+		if strings.HasPrefix(arg, "--agent-scanner=") {
+			opts.AgentScanner = strings.TrimPrefix(arg, "--agent-scanner=")
 			continue
 		}
 
@@ -323,6 +439,36 @@ func newSubFlagSet(name string, stderr io.Writer) *flag.FlagSet {
 
 func openStore(opts globalOptions) (*store.Store, error) {
 	return store.Open(opts.DBPath, opts.TursoToken)
+}
+
+func buildEmbedder(opts globalOptions) (embeddings.Embedder, error) {
+	return embeddings.New(embeddings.Config{
+		Provider:   opts.EmbedProvider,
+		Model:      opts.EmbedModel,
+		APIKey:     opts.EmbedAPIKey,
+		BaseURL:    opts.EmbedBaseURL,
+		Dimensions: embeddings.DefaultDimensions,
+	})
+}
+
+func isKnownAgentID(id string) bool {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "claude", "claude-code", "gemini", "gemini-cli", "codex", "opencode", "antigravity", "cursor", "cursor-agent", "custom":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildAgentScanner(spec string) *agentscan.Scanner {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return agentscan.NewScanner("", "", 0)
+	}
+	if isKnownAgentID(trimmed) {
+		return agentscan.NewScanner(trimmed, "", 0)
+	}
+	return agentscan.NewScanner("", trimmed, 0)
 }
 
 func runVersion(opts globalOptions, stdout io.Writer) int {
@@ -497,6 +643,19 @@ func runMCPAdd(ctx context.Context, opts globalOptions, args []string, f *format
 	if !mcp.Validated {
 		mcp.Shareable = false
 	}
+
+	emb, err := buildEmbedder(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error configuring embedder: %v\n", err)
+		return 1
+	}
+	vec, err := emb.Embed(ctx, embeddings.TextForMCP(mcp))
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error embedding mcp %q: %v\n", mcp.Slug, err)
+		return 1
+	}
+	mcp.Embedding = vec
+	mcp.EmbeddingModel = emb.Model()
 
 	st, err := openStore(opts)
 	if err != nil {
@@ -824,17 +983,19 @@ func runSkillCmd(ctx context.Context, opts globalOptions, args []string, f *form
 func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
 	fs := newSubFlagSet("skill add", f.err)
 	var (
-		filePath    string
-		dirPath     string
-		name        string
-		desc        string
-		descLong    string
-		version     string
-		author      string
-		tags        csvSliceFlag
-		shareable   = true
-		noShare     bool
-		allowUnsafe bool
+		filePath     string
+		dirPath      string
+		name         string
+		desc         string
+		descLong     string
+		version      string
+		author       string
+		tags         csvSliceFlag
+		shareable    = true
+		noShare      bool
+		allowUnsafe  bool
+		noAgentScan  bool
+		agentScanner = opts.AgentScanner
 	)
 	fs.StringVar(&filePath, "file", "", "Path to SKILL.md")
 	fs.StringVar(&dirPath, "dir", "", "Path to skill directory")
@@ -847,6 +1008,8 @@ func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *form
 	fs.BoolVar(&shareable, "shareable", true, "Shareable with network peers")
 	fs.BoolVar(&noShare, "no-share", false, "Mark private")
 	fs.BoolVar(&allowUnsafe, "allow-unsafe", false, "Quarantine skill on FAIL instead of rejecting")
+	fs.BoolVar(&noAgentScan, "no-agent-scan", false, "Skip agent-harness Ghostty PTY scan")
+	fs.StringVar(&agentScanner, "agent-scanner", opts.AgentScanner, "Preferred agent scanner ID or custom command")
 
 	if err := fs.Parse(reorderFlags(args)); err != nil {
 		return 2
@@ -897,6 +1060,12 @@ func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *form
 		return 2
 	}
 
+	emb, err := buildEmbedder(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error configuring embedder: %v\n", err)
+		return 1
+	}
+
 	fmName, fmDesc, fmVer, fmAuthor := parseSkillFrontmatter(content)
 	if name == "" {
 		name = fmName
@@ -928,7 +1097,7 @@ func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *form
 		Shareable:   shareable,
 	}
 
-	report := validator.ValidateSkill(&sk)
+	report := validateSkillDual(ctx, &sk, noAgentScan, agentScanner)
 	if report.Status == models.StatusFail && !allowUnsafe {
 		if opts.JSON {
 			_ = writeJSONOut(f.out, map[string]any{
@@ -947,6 +1116,14 @@ func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *form
 		sk.Shareable = false
 		sk.ValidationStatus = models.StatusFail
 	}
+
+	vec, err := emb.Embed(ctx, embeddings.TextForSkill(sk))
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error embedding skill %q: %v\n", sk.Slug, err)
+		return 1
+	}
+	sk.Embedding = vec
+	sk.EmbeddingModel = emb.Model()
 
 	st, err := openStore(opts)
 	if err != nil {
@@ -977,6 +1154,16 @@ func runSkillAdd(ctx context.Context, opts globalOptions, args []string, f *form
 		f.printValidationReportTo(f.out, report)
 	}
 	return 0
+}
+
+func validateSkillDual(ctx context.Context, sk *models.Skill, noAgentScan bool, agentScanner string) models.ValidationReport {
+	report := validator.ValidateSkill(sk)
+	if !noAgentScan {
+		scanner := buildAgentScanner(agentScanner)
+		agentRes := scanner.ScanSkill(ctx, sk)
+		report = agentscan.MergeValidation(report, agentRes, sk)
+	}
+	return report
 }
 
 func runSkillList(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
@@ -1056,11 +1243,15 @@ func runSkillShow(ctx context.Context, opts globalOptions, args []string, f *for
 func runSkillValidate(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
 	fs := newSubFlagSet("skill validate", f.err)
 	var (
-		filePath string
-		dirPath  string
+		filePath     string
+		dirPath      string
+		noAgentScan  bool
+		agentScanner = opts.AgentScanner
 	)
 	fs.StringVar(&filePath, "file", "", "Path to SKILL.md")
 	fs.StringVar(&dirPath, "dir", "", "Path to skill directory")
+	fs.BoolVar(&noAgentScan, "no-agent-scan", false, "Skip agent-harness Ghostty PTY scan")
+	fs.StringVar(&agentScanner, "agent-scanner", opts.AgentScanner, "Preferred agent scanner ID or custom command")
 
 	if err := fs.Parse(reorderFlags(args)); err != nil {
 		return 2
@@ -1083,7 +1274,7 @@ func runSkillValidate(ctx context.Context, opts globalOptions, args []string, f 
 			Content: content,
 			Files:   files,
 		}
-		report = validator.ValidateSkill(&sk)
+		report = validateSkillDual(ctx, &sk, noAgentScan, agentScanner)
 	case filePath != "":
 		raw, err := os.ReadFile(filePath)
 		if err != nil {
@@ -1094,11 +1285,16 @@ func runSkillValidate(ctx context.Context, opts globalOptions, args []string, f 
 			Slug:    "skill-file",
 			Content: string(raw),
 		}
-		report = validator.ValidateSkill(&sk)
+		report = validateSkillDual(ctx, &sk, noAgentScan, agentScanner)
 	default:
 		if fs.NArg() < 1 {
 			_, _ = fmt.Fprintln(f.err, "error: provide <slug>, --file path, or --dir path")
 			return 2
+		}
+		emb, err := buildEmbedder(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error configuring embedder: %v\n", err)
+			return 1
 		}
 		slug := fs.Arg(0)
 		st, err := openStore(opts)
@@ -1114,7 +1310,14 @@ func runSkillValidate(ctx context.Context, opts globalOptions, args []string, f 
 			return 1
 		}
 		sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
-		report = validator.ValidateSkill(sk)
+		report = validateSkillDual(ctx, sk, noAgentScan, agentScanner)
+		vec, embErr := emb.Embed(ctx, embeddings.TextForSkill(*sk))
+		if embErr != nil {
+			_, _ = fmt.Fprintf(f.err, "error embedding skill %q: %v\n", sk.Slug, embErr)
+			return 1
+		}
+		sk.Embedding = vec
+		sk.EmbeddingModel = emb.Model()
 		if err := st.UpsertSkill(ctx, sk); err != nil {
 			_, _ = fmt.Fprintf(f.err, "error updating skill %q: %v\n", sk.Slug, err)
 			return 1
@@ -1216,7 +1419,7 @@ func runSkillApply(ctx context.Context, opts globalOptions, args []string, f *fo
 		}
 		if sk.Validation == nil || sk.ValidationStatus == models.StatusPending {
 			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
-			validator.ValidateSkill(sk)
+			validateSkillDual(ctx, sk, false, opts.AgentScanner)
 			_ = st.UpsertSkill(ctx, sk)
 		}
 		if sk.ValidationStatus == models.StatusFail || (sk.ValidationStatus != models.StatusPass && sk.ValidationStatus != models.StatusWarn) {
@@ -1423,8 +1626,14 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 	}
 
 	var st *store.Store
+	var emb embeddings.Embedder
 	if doImport {
 		var err error
+		emb, err = buildEmbedder(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error configuring embedder: %v\n", err)
+			return 1
+		}
 		st, err = openStore(opts)
 		if err != nil {
 			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
@@ -1459,6 +1668,13 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 				m.Shareable = false
 			}
 			if doImport {
+				vec, embErr := emb.Embed(ctx, embeddings.TextForMCP(m))
+				if embErr != nil {
+					scanErrors = append(scanErrors, fmt.Sprintf("embed mcp %q: %v", m.Slug, embErr))
+					continue
+				}
+				m.Embedding = vec
+				m.EmbeddingModel = emb.Model()
 				if err := st.UpsertMCP(ctx, &m); err != nil {
 					scanErrors = append(scanErrors, fmt.Sprintf("import mcp %q: %v", m.Slug, err))
 					continue
@@ -1477,6 +1693,13 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
 			validator.ValidateSkill(&sk)
 			if doImport {
+				vec, embErr := emb.Embed(ctx, embeddings.TextForSkill(sk))
+				if embErr != nil {
+					scanErrors = append(scanErrors, fmt.Sprintf("embed skill %q: %v", sk.Slug, embErr))
+					continue
+				}
+				sk.Embedding = vec
+				sk.EmbeddingModel = emb.Model()
 				if err := st.UpsertSkill(ctx, &sk); err != nil {
 					scanErrors = append(scanErrors, fmt.Sprintf("import skill %q: %v", sk.Slug, err))
 					continue
@@ -1673,6 +1896,12 @@ func runSyncPullCmd(ctx context.Context, opts globalOptions, args []string, f *f
 		return 2
 	}
 
+	emb, err := buildEmbedder(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error configuring embedder: %v\n", err)
+		return 1
+	}
+
 	st, err := openStore(opts)
 	if err != nil {
 		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
@@ -1688,17 +1917,17 @@ func runSyncPullCmd(ctx context.Context, opts globalOptions, args []string, f *f
 		switch {
 		case lookupErr == nil:
 			if strings.TrimSpace(token) != "" {
-				res, err = network.PullFromPeer(ctx, st, peer.URL, strings.TrimSpace(token))
+				res, err = network.PullFromPeerWithEmbedder(ctx, st, peer.URL, strings.TrimSpace(token), emb)
 				status := "ok"
 				if err != nil {
 					status = "error: " + err.Error()
 				}
 				_ = st.UpdatePeerSyncStatus(ctx, peer.ID, res.SyncedAt, status)
 			} else {
-				res, err = network.PullFromSavedPeer(ctx, st, peer.ID)
+				res, err = network.PullFromSavedPeerWithEmbedder(ctx, st, peer.ID, emb)
 			}
 		case errors.Is(lookupErr, store.ErrNotFound):
-			res, err = network.PullFromPeer(ctx, st, target, strings.TrimSpace(token))
+			res, err = network.PullFromPeerWithEmbedder(ctx, st, target, strings.TrimSpace(token), emb)
 		default:
 			_, _ = fmt.Fprintf(f.err, "error looking up peer %q: %v\n", target, lookupErr)
 			return 1
@@ -1731,7 +1960,7 @@ func runSyncPullCmd(ctx context.Context, opts globalOptions, args []string, f *f
 	results := make([]models.SyncResult, 0, len(peers))
 	hasErr := false
 	for _, p := range peers {
-		res, pullErr := network.PullFromSavedPeer(ctx, st, p.ID)
+		res, pullErr := network.PullFromSavedPeerWithEmbedder(ctx, st, p.ID, emb)
 		if pullErr != nil {
 			hasErr = true
 			if res.PeerURL == "" {
@@ -1797,6 +2026,13 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 		}
 	}
 
+	emb, err := buildEmbedder(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error configuring embedder: %v\n", err)
+		return 1
+	}
+	scanner := buildAgentScanner(opts.AgentScanner)
+
 	st, err := openStore(opts)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error opening store: %v\n", err)
@@ -1808,6 +2044,8 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	mcpSrv := mcpserver.New(mcpserver.Config{
 		Store:             st,
 		Registry:          reg,
+		Embedder:          emb,
+		AgentScanner:      scanner,
 		Version:           Version,
 		AllowInstall:      allowInstall,
 		DefaultProjectDir: opts.ProjectDir,
@@ -1821,15 +2059,17 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	actualAddr := ln.Addr().String()
 
 	srv := server.New(server.Config{
-		Store:      st,
-		Registry:   reg,
-		MCPServer:  mcpSrv,
-		UIHandler:  ui.Handler(),
-		Version:    Version,
-		NodeName:   nodeName,
-		BindAddr:   actualAddr,
-		ShareToken: strings.TrimSpace(token),
-		ProjectDir: opts.ProjectDir,
+		Store:        st,
+		Registry:     reg,
+		MCPServer:    mcpSrv,
+		UIHandler:    ui.Handler(),
+		Embedder:     emb,
+		AgentScanner: scanner,
+		Version:      Version,
+		NodeName:     nodeName,
+		BindAddr:     actualAddr,
+		ShareToken:   strings.TrimSpace(token),
+		ProjectDir:   opts.ProjectDir,
 	})
 
 	shareURLs := network.LocalShareURLs(actualAddr)
@@ -1841,6 +2081,8 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	_, _ = fmt.Fprintf(stdout, "mcp-pita %s listening on %s\n", Version, actualAddr)
 	_, _ = fmt.Fprintf(stdout, "  Node:        %s\n", nodeName)
 	_, _ = fmt.Fprintf(stdout, "  Store:       %s (%s)\n", st.DriverName(), st.DSN())
+	_, _ = fmt.Fprintf(stdout, "  Embedder:    %s (%s)\n", emb.Provider(), emb.Model())
+	_, _ = fmt.Fprintf(stdout, "  Ghostty PTY: %s\n", terminal.GhosttyVersion())
 	_, _ = fmt.Fprintf(stdout, "  Web UI:      %s\n", primaryURL)
 	_, _ = fmt.Fprintf(stdout, "  MCP HTTP:    %s/mcp\n", primaryURL)
 	for _, u := range shareURLs {
@@ -1900,6 +2142,13 @@ func runMCPStdioCmd(ctx context.Context, opts globalOptions, args []string, stdi
 		return 2
 	}
 
+	emb, err := buildEmbedder(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error configuring embedder: %v\n", err)
+		return 1
+	}
+	scanner := buildAgentScanner(opts.AgentScanner)
+
 	st, err := openStore(opts)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error opening store: %v\n", err)
@@ -1911,6 +2160,8 @@ func runMCPStdioCmd(ctx context.Context, opts globalOptions, args []string, stdi
 	mcpSrv := mcpserver.New(mcpserver.Config{
 		Store:             st,
 		Registry:          reg,
+		Embedder:          emb,
+		AgentScanner:      scanner,
 		Version:           Version,
 		AllowInstall:      allowInstall,
 		DefaultProjectDir: projectDir,
@@ -2093,23 +2344,33 @@ func computeMCPHash(m models.MCPServer) string {
 // =========================================================================
 
 func printHelp(w io.Writer) {
-	_, _ = fmt.Fprint(w, `mcp-pita — Manage MCP servers & validated agent skills across 12 coding harnesses
+	_, _ = fmt.Fprint(w, `mcp-pita — Manage MCP servers, validated skills, agent roles, memories & harnesses
 
 Usage:
   mcp-pita [global flags] <command> [subcommand] [flags]
 
 Global Flags:
-  --db <path|url>       SQLite file path or Turso/libSQL URL (env: MCP_PITA_DB, default: ~/.mcp-pita/pita.db)
-  --turso-token <tok>   Turso/libSQL auth token (env: MCP_PITA_TURSO_AUTH_TOKEN)
-  --project <dir>       Project directory (default: ".")
-  --json                Output machine-readable JSON
-  -v, --verbose         Verbose output
-  -h, --help            Show help
+  --db <path|url>           SurrealDB DSN: surrealkv://path, mem://, or remote URL (env: MCP_PITA_DB, default: ~/.mcp-pita/surreal.db)
+  --turso-token <tok>       Remote database auth token (env: MCP_PITA_TURSO_AUTH_TOKEN)
+  --project <dir>           Project directory (default: ".")
+  --embed-provider <name>   Embedding provider: local|ollama|openai|gemini (env: MCP_PITA_EMBED_PROVIDER, default: "local")
+  --embed-model <model>     Embedding model override (env: MCP_PITA_EMBED_MODEL)
+  --embed-api-key <key>     Embedding API key for OpenAI/Gemini (env: MCP_PITA_EMBED_API_KEY)
+  --embed-base-url <url>    Embedding provider base URL override (env: MCP_PITA_EMBED_BASE_URL)
+  --agent-scanner <id|cmd>  Preferred agent scanner harness ID or custom command (env: MCP_PITA_AGENT_SCANNER)
+  --json                    Output machine-readable JSON
+  -v, --verbose             Verbose output
+  -h, --help                Show help
 
 Commands:
   mcp add|list|show|remove|apply|unapply      Manage MCP servers
   skill add|list|show|validate|remove|apply|unapply
-                                              Manage & security-scan agent skills
+                                              Manage & dual-scan agent skills (Static + Ghostty PTY)
+  role add|list|show|remove                   Manage agent role personas
+  memory add|search|list|show|link|remove     Manage memories & SurrealDB graph relations
+  discover <query>                            Semantic discovery across MCPs, skills, roles, memories
+  bootstrap                                   Assemble blank-agent context bundle for a project/task
+  scanner status                              Inspect embedded libghostty-vt & detected agent CLIs
   harness list|detect|scan                    Inspect & reverse-import coding harnesses
   sync peer add|list|remove | sync pull       Share & pull catalogues over LAN/peers
   serve                                       Start REST API, peer share server, /mcp, and Web UI
@@ -2137,13 +2398,43 @@ Subcommands:
 		_, _ = fmt.Fprint(w, `Usage: mcp-pita skill <subcommand> [flags]
 
 Subcommands:
-  add <slug> (--file path/to/SKILL.md | --dir path/to/skill-dir) [--name ...] [--desc ...] [--version ...] [--author ...] [--tag ...] [--shareable=true] [--allow-unsafe]
+  add <slug> (--file path/to/SKILL.md | --dir path/to/skill-dir) [--name ...] [--desc ...] [--version ...] [--author ...] [--tag ...] [--shareable=true] [--no-share] [--allow-unsafe] [--no-agent-scan] [--agent-scanner <id-or-cmd>]
   list [--status ...] [--tag ...] [--query ...] [--validated]
   show <slug>
-  validate [<slug> | --file path | --dir path]
+  validate [<slug> | --file path | --dir path] [--no-agent-scan] [--agent-scanner <id-or-cmd>]
   remove <slug>
   apply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
   unapply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+`)
+	case "role":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita role <subcommand> [flags]
+
+Subcommands:
+  add <slug> [--name ...] [--desc ...] [--prompt ...] [--capability ...] [--skill ...] [--mcp ...] [--harness ...] [--tag ...] [--shareable=true] [--no-share]
+  list [--query ...] [--tag ...]
+  show <slug>
+  remove <slug>
+`)
+	case "memory":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita memory <subcommand> [flags]
+
+Subcommands:
+  add <slug-or-title> [--slug ...] [--title ...] [--content ... | --file ...] [--summary ...] [--kind fact|decision|preference|architecture|convention|gotcha|context|session] [--scope global|project|role|session] [--project ...] [--role ...] [--agent ...] [--tag ...] [--importance 0.8] [--confidence 1.0] [--shareable]
+  search <query> [--kind ...] [--scope ...] [--project ...] [--role ...] [--tag ...] [--limit 10]
+  list [--kind ...] [--scope ...] [--project ...] [--role ...] [--tag ...] [--limit 50]
+  show <slug>
+  link (<from-type>:<from-slug> <relation> <to-type>:<to-slug> | <from-type> <from-slug> <relation> <to-type> <to-slug>) [--weight 1.0] [--note ...]
+  remove <slug>
+`)
+	case "discover":
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita discover <query> [--type mcp,skill,role,memory] [--limit 8]\n")
+	case "bootstrap":
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita bootstrap [--project dir] [--task ...] [--role <slug>] [--limit 10]\n")
+	case "scanner":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita scanner <subcommand>
+
+Subcommands:
+  status    Show embedded libghostty-vt version and locally detected agent scanner CLIs
 `)
 	case "harness":
 		_, _ = fmt.Fprint(w, `Usage: mcp-pita harness <subcommand> [flags]

@@ -82,6 +82,22 @@ func TestHandlerServesEmbeddedAssets(t *testing.T) {
 			wantContain: "MCP PITA",
 		},
 		{
+			name:        "spa roles route fallback",
+			method:      http.MethodGet,
+			path:        "/roles",
+			wantCode:    http.StatusOK,
+			wantType:    "text/html",
+			wantContain: `data-nav="roles"`,
+		},
+		{
+			name:        "spa memories route fallback",
+			method:      http.MethodGet,
+			path:        "/memories",
+			wantCode:    http.StatusOK,
+			wantType:    "text/html",
+			wantContain: `data-nav="memories"`,
+		},
+		{
 			name:     "api route not masked by spa fallback",
 			method:   http.MethodGet,
 			path:     "/api/v1/unknown",
@@ -147,5 +163,72 @@ func TestHandlerServesEmbeddedAssets(t *testing.T) {
 				t.Fatalf("HEAD %s: expected empty body, got %d bytes", tc.path, len(body))
 			}
 		})
+	}
+}
+
+func TestV2AssetsContainRequiredFeatures(t *testing.T) {
+	t.Parallel()
+
+	h := ui.Handler()
+
+	fetch := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	indexHTML := fetch("/index.html")
+	for _, want := range []string{
+		`data-nav="roles"`,
+		`data-nav="memories"`,
+		`id="db-driver-badge"`,
+		`id="scanner-status-badge"`,
+		"SurrealDB",
+		"libghostty",
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+
+	stylesCSS := fetch("/styles.css")
+	for _, want := range []string{
+		".ghostty-terminal-card",
+		".ghostty-iframe",
+		".dual-scan-grid",
+		".stats-grid-4",
+	} {
+		if !strings.Contains(stylesCSS, want) {
+			t.Fatalf("styles.css missing %q", want)
+		}
+	}
+
+	appJS := fetch("/app.js")
+	for _, want := range []string{
+		"/api/v1/scanner/agents",
+		"/api/v1/roles",
+		"/api/v1/memories",
+		"/api/v1/memories/search",
+		"/api/v1/relations",
+		"/api/v1/discover",
+		"/api/v1/bootstrap",
+		"skip_agent_scan",
+		`sandbox=""`,
+		"sanitizeGhosttyHtml",
+		"discover_capabilities",
+		"bootstrap_agent_context",
+		"search_roles",
+		"memory_store",
+		"memory_search",
+		"memory_link",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
 	}
 }

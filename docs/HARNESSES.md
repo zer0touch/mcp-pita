@@ -267,3 +267,32 @@ During reverse scanning (`Registry.ScanHarness`):
 - **MCP Servers**: Parses `mcpServers`, VS Code `servers`, OpenCode `mcp` (normalizing `environment` and `command` slice), Zed `context_servers` (handling nested `command.path` and flat strings), and Codex TOML `mcp_servers` (reading `http_headers` or `headers`). Also recognizes `serverUrl` / `httpUrl` and `streamablehttp` / `streamable-http` aliases.
 - **Skills**: Walks `<skillsDir>/<slug>/`, reads `SKILL.md` (extracting YAML frontmatter `name`, `description`, `version`, `author` including `metadata.*`), loads auxiliary files while skipping hidden directories (`.git`), `.DS_Store`, and symlinks, and computes `SHA256`.
 - **Automatic Validation on `--import`**: Every imported MCP server and skill passes through `validator.ValidateMCP` / `validator.ValidateSkill` before being stored. Any skill failing static security checks is quarantined (`validation_status = "fail"`, `shareable = false`) and blocked from re-deployment or peer sharing.
+
+---
+
+## Agent-Assisted Skill Security Scanning (`internal/agentscan`)
+
+Beyond deploying MCP servers and skills *to* coding harnesses, MCP PITA v2 can also use locally installed coding agent CLIs *as* sandboxed behavioral security reviewers via [`internal/agentscan`](../internal/agentscan/drivers.go) and [`internal/terminal`](../internal/terminal/pty_runner.go).
+
+### Supported Scanner CLIs & Detection Priority
+
+`agentscan.DetectAgents()` probes the local `PATH` (plus `MCP_PITA_AGENT_SCANNER_CMD` first when set) in deterministic priority order:
+
+| Priority | CLI Binary / Env | Harness ID | Invocation Inside Sandboxed PTY |
+|---|---|---|---|
+| 1 | `$MCP_PITA_AGENT_SCANNER_CMD` | `custom` | `/bin/sh -c "$MCP_PITA_INTERNAL_CUSTOM_CMD" < "$MCP_PITA_SCAN_PROMPT_FILE"` (also sets `MCP_PITA_SCAN_PROMPT` when `<= 256 KiB`) |
+| 2 | `claude` | `claude-code` | `claude -p <review-prompt> --output-format text` (strips `CLAUDECODE=` env var) |
+| 3 | `gemini` | `gemini-cli` | `gemini -p <review-prompt> --output-format text` |
+| 4 | `codex` | `codex` | `codex exec <review-prompt>` |
+| 5 | `opencode` | `opencode` | `opencode run <review-prompt>` |
+| 6 | `antigravity` | `antigravity` | `antigravity -p <review-prompt>` |
+| 7 | `cursor-agent` | `cursor` | `cursor-agent -p <review-prompt> --output-format text` |
+
+### How Harness-Powered Skill Scanning Works
+
+1. **Non-Blocking Discovery**: If none of the 6 CLIs are installed and `MCP_PITA_AGENT_SCANNER_CMD` is unset, `Scanner.ScanSkill` returns `status: "skipped_no_agent"` immediately so static validation still succeeds without error.
+2. **Isolated Temp Directory & `libghostty-vt` PTY**: Every scan runs inside a fresh empty `os.MkdirTemp("", "mcp-pita-agentscan-*")` working directory attached to a `120x40` pseudo-terminal (`creack/pty` + embedded `libghostty-vt`), with a `60s` default timeout and `SIGTERM` -> `SIGKILL` process-group teardown.
+3. **Boundary-Isolated Audit Prompt**: `BuildReviewPrompt` wraps `SKILL.md` and auxiliary files inside `<untrusted_skill_payload nonce="...">...</untrusted_skill_payload>` tags so prompt-injection attempts inside untrusted skills cannot hijack the reviewing harness.
+4. **Live Status Surface**: `GET /api/v1/scanner/agents`, `mcp-pita scanner status`, and the Web UI top-bar badge (`libghostty · N CLIs`) expose `ghostty_version` and all detected scanner CLIs.
+
+See [`docs/SECURITY.md`](SECURITY.md) for full Dual Skill Validation rules, `MergeValidation` behavior, and Ghostty transcript capture.

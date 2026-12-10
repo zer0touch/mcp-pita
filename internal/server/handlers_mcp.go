@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -62,6 +63,15 @@ func (s *Server) handleCreateMCP(w http.ResponseWriter, r *http.Request) {
 	if !m.Validated {
 		m.Shareable = false
 	}
+
+	emb := s.embedder()
+	vec, err := emb.Embed(r.Context(), embeddings.TextForMCP(m))
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("embed mcp: %v", err))
+		return
+	}
+	m.Embedding = vec
+	m.EmbeddingModel = emb.Model()
 
 	if err := s.cfg.Store.UpsertMCP(r.Context(), &m); err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("save mcp: %v", err))
@@ -122,6 +132,15 @@ func (s *Server) handleUpdateMCP(w http.ResponseWriter, r *http.Request) {
 	if !m.Validated {
 		m.Shareable = false
 	}
+
+	emb := s.embedder()
+	vec, err := emb.Embed(r.Context(), embeddings.TextForMCP(m))
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("embed mcp: %v", err))
+		return
+	}
+	m.Embedding = vec
+	m.EmbeddingModel = emb.Model()
 
 	if err := s.cfg.Store.UpsertMCP(r.Context(), &m); err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("update mcp: %v", err))

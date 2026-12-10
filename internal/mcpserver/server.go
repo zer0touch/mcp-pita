@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
@@ -44,13 +46,15 @@ const (
 type Config struct {
 	Store             *store.Store
 	Registry          *harness.Registry
+	Embedder          embeddings.Embedder // defaults to LocalEmbedder if nil in New(cfg)
+	AgentScanner      *agentscan.Scanner  // optional; used by validate_skill_content if requested
 	Version           string
 	AllowInstall      bool
 	DefaultProjectDir string
 }
 
-// Server exposes validated MCP servers, validated skills, and harness management
-// via the Model Context Protocol (JSON-RPC 2.0) over HTTP/SSE and stdio.
+// Server exposes validated MCP servers, validated skills, roles, memories, and harness
+// management via the Model Context Protocol (JSON-RPC 2.0) over HTTP/SSE and stdio.
 type Server struct {
 	cfg               Config
 	keepaliveInterval time.Duration
@@ -61,6 +65,9 @@ func New(cfg Config) *Server {
 	if cfg.Registry == nil {
 		cfg.Registry = harness.NewDefaultRegistry()
 	}
+	if cfg.Embedder == nil {
+		cfg.Embedder = embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
+	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
 	}
@@ -68,6 +75,13 @@ func New(cfg Config) *Server {
 		cfg:               cfg,
 		keepaliveInterval: sseKeepaliveInterval,
 	}
+}
+
+func (s *Server) embedder() embeddings.Embedder {
+	if s.cfg.Embedder != nil {
+		return s.cfg.Embedder
+	}
+	return embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
 }
 
 type rpcRequest struct {
@@ -512,6 +526,24 @@ func (s *Server) resourceDefinitions() []ResourceDefinition {
 			MimeType:    "application/json",
 		},
 		{
+			URI:         "pita://catalogue/roles",
+			Name:        "Agent Role Personas",
+			Description: "Configured agent role personas and recommended skills/MCPs.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "pita://memory/global",
+			Name:        "Global Agent Memories",
+			Description: "Non-expired global-scope memories shared across projects.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "pita://bootstrap",
+			Name:        "Default Project Bootstrap Context",
+			Description: "Curated bootstrap context (memories, relations, roles, validated skills, and redacted MCPs) for the server default project directory.",
+			MimeType:    "application/json",
+		},
+		{
 			URI:         "pita://harnesses",
 			Name:        "Supported Coding Harnesses",
 			Description: "Supported AI coding harnesses and detected configuration paths.",
@@ -554,6 +586,36 @@ func (s *Server) handleResourcesRead(ctx context.Context, rawParams json.RawMess
 			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
 		}
 		payload = skills
+
+	case "pita://catalogue/roles":
+		if s.cfg.Store == nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: "store is not configured"}
+		}
+		roles, err := s.cfg.Store.ListRoles(ctx, models.RoleFilter{})
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = roles
+
+	case "pita://memory/global":
+		if s.cfg.Store == nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: "store is not configured"}
+		}
+		memories, err := s.cfg.Store.ListMemories(ctx, models.MemoryFilter{Scope: models.MemoryScopeGlobal})
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = memories
+
+	case "pita://bootstrap":
+		if s.cfg.Store == nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: "store is not configured"}
+		}
+		boot, err := s.buildBootstrapContext(ctx, s.cfg.DefaultProjectDir, "", "", 10)
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = boot
 
 	case "pita://harnesses":
 		payload = s.cfg.Registry.List(s.cfg.DefaultProjectDir)
@@ -632,10 +694,11 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"slug":    map[string]any{"type": "string", "description": "Skill slug."},
-					"name":    map[string]any{"type": "string", "description": "Skill display name."},
-					"content": map[string]any{"type": "string", "description": "SKILL.md content."},
-					"files":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of relative auxiliary file paths to contents."},
+					"slug":       map[string]any{"type": "string", "description": "Skill slug."},
+					"name":       map[string]any{"type": "string", "description": "Skill display name."},
+					"content":    map[string]any{"type": "string", "description": "SKILL.md content."},
+					"files":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of relative auxiliary file paths to contents."},
+					"agent_scan": map[string]any{"type": "boolean", "description": "Optional: when true and an agent scanner is configured, also run isolated PTY agent scanning."},
 				},
 			},
 		},
@@ -656,6 +719,125 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 				"type": "object",
 				"properties": map[string]any{
 					"project_dir": map[string]any{"type": "string", "description": "Project directory to scan (defaults to server default project dir or '.')."},
+				},
+			},
+		},
+		{
+			Name:        "discover_capabilities",
+			Description: "Semantic discovery across validated MCP servers, validated skills (pass/warn only), roles, and memories.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"query"},
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Natural-language search query."},
+					"types": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string", "enum": []string{"mcp", "skill", "role", "memory"}},
+						"description": "Optional item types to search (defaults to all types).",
+					},
+					"limit": map[string]any{"type": "integer", "description": "Maximum results per type (default 8)."},
+				},
+			},
+		},
+		{
+			Name:        "search_roles",
+			Description: "Search agent role personas by query (lexical and semantic when embedded) and/or tag.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Search text for role name, capabilities, prompt, or semantic similarity."},
+					"tag":   map[string]any{"type": "string", "description": "Filter by tag."},
+				},
+			},
+		},
+		{
+			Name:        "get_role",
+			Description: "Retrieve an agent role persona by slug along with its linked knowledge graph relations.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"slug": map[string]any{"type": "string", "description": "Role slug."},
+				},
+			},
+		},
+		{
+			Name:        "memory_store",
+			Description: "Persist or update an agent memory record with automatic semantic embedding and audit logging.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"title", "content"},
+				"properties": map[string]any{
+					"slug":         map[string]any{"type": "string", "description": "Optional slug (normalized from title if omitted)."},
+					"title":        map[string]any{"type": "string", "description": "Short memory title."},
+					"content":      map[string]any{"type": "string", "description": "Detailed memory content."},
+					"summary":      map[string]any{"type": "string", "description": "Optional concise summary."},
+					"kind":         map[string]any{"type": "string", "enum": []string{"fact", "decision", "preference", "architecture", "convention", "gotcha", "context", "session"}, "description": "Memory classification."},
+					"scope":        map[string]any{"type": "string", "enum": []string{"global", "project", "role", "session"}, "description": "Visibility scope."},
+					"project_path": map[string]any{"type": "string", "description": "Project path for project/session-scoped memories."},
+					"role_slug":    map[string]any{"type": "string", "description": "Associated role slug."},
+					"agent_id":     map[string]any{"type": "string", "description": "Originating agent identifier."},
+					"tags":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Categorization tags."},
+					"importance":   map[string]any{"type": "number", "description": "Importance weight in [0, 1]."},
+					"confidence":   map[string]any{"type": "number", "description": "Confidence score in [0, 1]."},
+					"shareable":    map[string]any{"type": "boolean", "description": "Whether this memory can be shared with peers."},
+				},
+			},
+		},
+		{
+			Name:        "memory_search",
+			Description: "Search or list agent memories (semantic vector search when query is provided) and record access counts.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":        map[string]any{"type": "string", "description": "Semantic search query (if empty, lists filtered memories)."},
+					"kind":         map[string]any{"type": "string", "enum": []string{"fact", "decision", "preference", "architecture", "convention", "gotcha", "context", "session"}, "description": "Filter by memory kind."},
+					"scope":        map[string]any{"type": "string", "enum": []string{"global", "project", "role", "session"}, "description": "Filter by memory scope."},
+					"project_path": map[string]any{"type": "string", "description": "Filter by project path."},
+					"role_slug":    map[string]any{"type": "string", "description": "Filter by role slug."},
+					"tag":          map[string]any{"type": "string", "description": "Filter by tag."},
+					"limit":        map[string]any{"type": "integer", "description": "Maximum memories to return (default 10)."},
+				},
+			},
+		},
+		{
+			Name:        "memory_link",
+			Description: "Create or update a directed weighted knowledge graph relation between two catalogue or memory items.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"from_type", "from_slug", "relation", "to_type", "to_slug"},
+				"properties": map[string]any{
+					"from_type": map[string]any{"type": "string", "enum": []string{"memory", "role", "skill", "mcp"}, "description": "Source entity type."},
+					"from_slug": map[string]any{"type": "string", "description": "Source entity slug."},
+					"relation":  map[string]any{"type": "string", "description": "Relationship verb (e.g. applies_to, depends_on, recommends)."},
+					"to_type":   map[string]any{"type": "string", "enum": []string{"memory", "role", "skill", "mcp"}, "description": "Target entity type."},
+					"to_slug":   map[string]any{"type": "string", "description": "Target entity slug."},
+					"weight":    map[string]any{"type": "number", "description": "Edge weight (default 1.0)."},
+					"note":      map[string]any{"type": "string", "description": "Optional relationship note."},
+				},
+			},
+		},
+		{
+			Name:        "memory_delete",
+			Description: "Delete a stored memory record by slug.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"slug": map[string]any{"type": "string", "description": "Memory slug."},
+				},
+			},
+		},
+		{
+			Name:        "bootstrap_agent_context",
+			Description: "Assemble relevant memories, graph relations, recommended roles, validated skills, secret-redacted MCPs, and detected harnesses for an agent session.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_path": map[string]any{"type": "string", "description": "Target project path (defaults to server default project dir or '.')."},
+					"task":         map[string]any{"type": "string", "description": "Task description used for semantic relevance ranking."},
+					"role_slug":    map[string]any{"type": "string", "description": "Optional role persona slug."},
+					"limit":        map[string]any{"type": "integer", "description": "Maximum items per section (default 10)."},
 				},
 			},
 		},
@@ -713,11 +895,27 @@ func (s *Server) handleToolsCall(ctx context.Context, rawParams json.RawMessage)
 	case "get_validated_skill":
 		return s.toolGetValidatedSkill(ctx, args), nil
 	case "validate_skill_content":
-		return s.toolValidateSkillContent(args), nil
+		return s.toolValidateSkillContent(ctx, args), nil
 	case "list_supported_harnesses":
 		return s.toolListSupportedHarnesses(args), nil
 	case "detect_project_harnesses":
 		return s.toolDetectProjectHarnesses(args), nil
+	case "discover_capabilities":
+		return s.toolDiscoverCapabilities(ctx, args), nil
+	case "search_roles":
+		return s.toolSearchRoles(ctx, args), nil
+	case "get_role":
+		return s.toolGetRole(ctx, args), nil
+	case "memory_store":
+		return s.toolMemoryStore(ctx, args), nil
+	case "memory_search":
+		return s.toolMemorySearch(ctx, args), nil
+	case "memory_link":
+		return s.toolMemoryLink(ctx, args), nil
+	case "memory_delete":
+		return s.toolMemoryDelete(ctx, args), nil
+	case "bootstrap_agent_context":
+		return s.toolBootstrapAgentContext(ctx, args), nil
 	case "install_catalogue_item":
 		if !s.cfg.AllowInstall {
 			return toolErrorResult("install_catalogue_item is disabled (AllowInstall is false)"), nil
@@ -855,12 +1053,13 @@ func (s *Server) toolGetValidatedSkill(ctx context.Context, rawArgs json.RawMess
 	return toolJSONResult(sk, false)
 }
 
-func (s *Server) toolValidateSkillContent(rawArgs json.RawMessage) CallToolResult {
+func (s *Server) toolValidateSkillContent(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
 	var args struct {
-		Slug    string            `json:"slug"`
-		Name    string            `json:"name"`
-		Content string            `json:"content"`
-		Files   map[string]string `json:"files"`
+		Slug      string            `json:"slug"`
+		Name      string            `json:"name"`
+		Content   string            `json:"content"`
+		Files     map[string]string `json:"files"`
+		AgentScan bool              `json:"agent_scan"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
@@ -873,6 +1072,10 @@ func (s *Server) toolValidateSkillContent(rawArgs json.RawMessage) CallToolResul
 		Files:   args.Files,
 	}
 	report := validator.ValidateSkill(&skill)
+	if args.AgentScan && s.cfg.AgentScanner != nil {
+		agentRes := s.cfg.AgentScanner.ScanSkill(ctx, &skill)
+		report = agentscan.MergeValidation(report, agentRes, &skill)
+	}
 	return toolJSONResult(report, false)
 }
 
@@ -1060,6 +1263,562 @@ func (s *Server) toolInstallCatalogueItem(ctx context.Context, rawArgs json.RawM
 	}
 
 	return toolJSONResult(results, hasError)
+}
+
+func (s *Server) toolDiscoverCapabilities(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Query string   `json:"query"`
+		Types []string `json:"types"`
+		Limit int      `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		return toolErrorResult("query is required")
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 8
+	}
+
+	emb := s.embedder()
+	vec, err := emb.Embed(ctx, query)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("embed query: %v", err))
+	}
+
+	res, err := s.cfg.Store.SemanticSearch(ctx, vec, query, args.Types, limit)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	res.Provider = emb.Provider()
+	res.Model = emb.Model()
+
+	if len(res.Skills) > 0 {
+		safeSkills := make([]models.SemanticHit, 0, len(res.Skills))
+		for _, hit := range res.Skills {
+			if status, ok := hit.Metadata["validation_status"].(string); ok {
+				if !isAllowedSkillStatus(models.ValidationStatus(status)) {
+					continue
+				}
+			}
+			safeSkills = append(safeSkills, hit)
+		}
+		res.Skills = safeSkills
+	}
+
+	return toolJSONResult(res, false)
+}
+
+func (s *Server) toolSearchRoles(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Query string `json:"query"`
+		Tag   string `json:"tag"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	query := strings.TrimSpace(args.Query)
+	tag := strings.TrimSpace(args.Tag)
+	if query == "" {
+		roles, err := s.cfg.Store.ListRoles(ctx, models.RoleFilter{Tag: tag})
+		if err != nil {
+			return toolErrorResult(err.Error())
+		}
+		return toolJSONResult(roles, false)
+	}
+
+	tagRoles, err := s.cfg.Store.ListRoles(ctx, models.RoleFilter{Tag: tag})
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	lexRoles, err := s.cfg.Store.ListRoles(ctx, models.RoleFilter{Query: query, Tag: tag})
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	hasEmbeddings := false
+	bySlug := make(map[string]models.Role, len(tagRoles))
+	for _, r := range tagRoles {
+		bySlug[r.Slug] = r
+		if len(r.Embedding) > 0 {
+			hasEmbeddings = true
+		}
+	}
+	if !hasEmbeddings || len(tagRoles) == 0 {
+		return toolJSONResult(lexRoles, false)
+	}
+
+	lexSet := make(map[string]bool, len(lexRoles))
+	for _, r := range lexRoles {
+		lexSet[r.Slug] = true
+	}
+
+	qVec, err := s.embedder().Embed(ctx, query)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("embed query: %v", err))
+	}
+	searchLimit := len(tagRoles)
+	if searchLimit < 20 {
+		searchLimit = 20
+	}
+	disc, err := s.cfg.Store.SemanticSearch(ctx, qVec, query, []string{"role"}, searchLimit)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	out := make([]models.Role, 0, len(tagRoles))
+	seen := make(map[string]bool, len(tagRoles))
+	for _, hit := range disc.Roles {
+		r, ok := bySlug[hit.Slug]
+		if !ok {
+			continue
+		}
+		if !lexSet[hit.Slug] && hit.Score < 0.10 {
+			continue
+		}
+		seen[hit.Slug] = true
+		out = append(out, r)
+	}
+	for _, r := range lexRoles {
+		if !seen[r.Slug] {
+			seen[r.Slug] = true
+			out = append(out, r)
+		}
+	}
+	return toolJSONResult(out, false)
+}
+
+func (s *Server) toolGetRole(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+
+	role, err := s.cfg.Store.GetRoleBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("role %q not found: %v", slug, err))
+	}
+	rels, err := s.cfg.Store.ListRelations(ctx, "role", role.Slug)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	if rels == nil {
+		rels = []models.MemoryRelation{}
+	}
+
+	resp := struct {
+		Role      models.Role             `json:"role"`
+		Relations []models.MemoryRelation `json:"relations"`
+	}{
+		Role:      *role,
+		Relations: rels,
+	}
+	return toolJSONResult(resp, false)
+}
+
+func (s *Server) toolMemoryStore(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug        string   `json:"slug"`
+		Title       string   `json:"title"`
+		Content     string   `json:"content"`
+		Summary     string   `json:"summary"`
+		Kind        string   `json:"kind"`
+		Scope       string   `json:"scope"`
+		ProjectPath string   `json:"project_path"`
+		RoleSlug    string   `json:"role_slug"`
+		AgentID     string   `json:"agent_id"`
+		Tags        []string `json:"tags"`
+		Importance  *float64 `json:"importance"`
+		Confidence  *float64 `json:"confidence"`
+		Shareable   bool     `json:"shareable"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	title := strings.TrimSpace(args.Title)
+	if title == "" {
+		return toolErrorResult("title is required")
+	}
+	content := strings.TrimSpace(args.Content)
+	if content == "" {
+		return toolErrorResult("content is required")
+	}
+
+	slugSource := strings.TrimSpace(args.Slug)
+	if slugSource == "" {
+		slugSource = title
+	}
+	slug := models.NormalizeSlug(slugSource)
+	if slug == "" {
+		return toolErrorResult("slug (or alphanumeric title) is required")
+	}
+
+	kind := models.MemoryKind(strings.ToLower(strings.TrimSpace(args.Kind)))
+	if kind != "" && !isValidMemoryKind(kind) {
+		return toolErrorResult(fmt.Sprintf("invalid memory kind %q", args.Kind))
+	}
+	if kind == "" {
+		kind = models.MemoryContext
+	}
+
+	scope := models.MemoryScope(strings.ToLower(strings.TrimSpace(args.Scope)))
+	if scope != "" && !isValidMemoryScope(scope) {
+		return toolErrorResult(fmt.Sprintf("invalid memory scope %q", args.Scope))
+	}
+
+	importance := 0.5
+	if args.Importance != nil {
+		importance = clampUnit(*args.Importance)
+	}
+	confidence := 1.0
+	if args.Confidence != nil {
+		confidence = clampUnit(*args.Confidence)
+	}
+
+	mem := models.Memory{
+		Slug:        slug,
+		Title:       title,
+		Content:     content,
+		Summary:     strings.TrimSpace(args.Summary),
+		Kind:        kind,
+		Scope:       scope,
+		ProjectPath: strings.TrimSpace(args.ProjectPath),
+		RoleSlug:    models.NormalizeSlug(args.RoleSlug),
+		AgentID:     strings.TrimSpace(args.AgentID),
+		Tags:        args.Tags,
+		Importance:  importance,
+		Confidence:  confidence,
+		Shareable:   args.Shareable,
+	}
+
+	emb := s.embedder()
+	vec, err := emb.Embed(ctx, embeddings.TextForMemory(mem))
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("embed memory: %v", err))
+	}
+	mem.Embedding = vec
+	mem.EmbeddingModel = emb.Model()
+
+	if err := s.cfg.Store.UpsertMemory(ctx, &mem); err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	details := fmt.Sprintf("kind=%s scope=%s", mem.Kind, mem.Scope)
+	if err := s.cfg.Store.AppendAudit(ctx, "memory_store", "memory:"+mem.Slug, details); err != nil {
+		return toolErrorResult(fmt.Sprintf("append audit: %v", err))
+	}
+
+	return toolJSONResult(mem, false)
+}
+
+func (s *Server) toolMemorySearch(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Query       string `json:"query"`
+		Kind        string `json:"kind"`
+		Scope       string `json:"scope"`
+		ProjectPath string `json:"project_path"`
+		RoleSlug    string `json:"role_slug"`
+		Tag         string `json:"tag"`
+		Limit       int    `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	kind := models.MemoryKind(strings.ToLower(strings.TrimSpace(args.Kind)))
+	if kind != "" && !isValidMemoryKind(kind) {
+		return toolErrorResult(fmt.Sprintf("invalid memory kind %q", args.Kind))
+	}
+	scope := models.MemoryScope(strings.ToLower(strings.TrimSpace(args.Scope)))
+	if scope != "" && !isValidMemoryScope(scope) {
+		return toolErrorResult(fmt.Sprintf("invalid memory scope %q", args.Scope))
+	}
+
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+
+	filter := models.MemoryFilter{
+		Kind:        kind,
+		Scope:       scope,
+		ProjectPath: strings.TrimSpace(args.ProjectPath),
+		RoleSlug:    models.NormalizeSlug(args.RoleSlug),
+		Tag:         strings.TrimSpace(args.Tag),
+	}
+
+	query := strings.TrimSpace(args.Query)
+	var matched []models.Memory
+	if query == "" {
+		filter.Limit = limit
+		var err error
+		matched, err = s.cfg.Store.ListMemories(ctx, filter)
+		if err != nil {
+			return toolErrorResult(err.Error())
+		}
+	} else {
+		filtered, err := s.cfg.Store.ListMemories(ctx, filter)
+		if err != nil {
+			return toolErrorResult(err.Error())
+		}
+		if len(filtered) == 0 {
+			return toolJSONResult([]models.Memory{}, false)
+		}
+
+		bySlug := make(map[string]models.Memory, len(filtered))
+		for _, mem := range filtered {
+			bySlug[mem.Slug] = mem
+		}
+
+		searchLimit := limit
+		if filter.Kind != "" || filter.Scope != "" || filter.ProjectPath != "" || filter.RoleSlug != "" || filter.Tag != "" {
+			searchLimit = limit * 10
+			if searchLimit < 200 {
+				searchLimit = 200
+			}
+			if len(filtered)*4 > searchLimit {
+				searchLimit = len(filtered) * 4
+			}
+		}
+
+		vec, err := s.embedder().Embed(ctx, query)
+		if err != nil {
+			return toolErrorResult(fmt.Sprintf("embed query: %v", err))
+		}
+		disc, err := s.cfg.Store.SemanticSearch(ctx, vec, query, []string{"memory"}, searchLimit)
+		if err != nil {
+			return toolErrorResult(err.Error())
+		}
+
+		capHint := limit
+		if len(filtered) < capHint {
+			capHint = len(filtered)
+		}
+		matched = make([]models.Memory, 0, capHint)
+		for _, hit := range disc.Memories {
+			mem, ok := bySlug[hit.Slug]
+			if !ok {
+				continue
+			}
+			matched = append(matched, mem)
+			if len(matched) >= limit {
+				break
+			}
+		}
+	}
+
+	for i := range matched {
+		if err := s.cfg.Store.TouchMemoryAccess(ctx, matched[i].Slug); err != nil {
+			return toolErrorResult(fmt.Sprintf("touch memory access %q: %v", matched[i].Slug, err))
+		}
+		matched[i].AccessCount++
+	}
+
+	return toolJSONResult(matched, false)
+}
+
+func (s *Server) toolMemoryLink(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		FromType string   `json:"from_type"`
+		FromSlug string   `json:"from_slug"`
+		Relation string   `json:"relation"`
+		ToType   string   `json:"to_type"`
+		ToSlug   string   `json:"to_slug"`
+		Weight   *float64 `json:"weight"`
+		Note     string   `json:"note"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	weight := 1.0
+	if args.Weight != nil {
+		weight = *args.Weight
+	}
+
+	rel := models.MemoryRelation{
+		FromType: args.FromType,
+		FromSlug: args.FromSlug,
+		Relation: args.Relation,
+		ToType:   args.ToType,
+		ToSlug:   args.ToSlug,
+		Weight:   weight,
+		Note:     strings.TrimSpace(args.Note),
+	}
+	if err := s.cfg.Store.AddRelation(ctx, &rel); err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	target := fmt.Sprintf("%s:%s->%s:%s", rel.FromType, rel.FromSlug, rel.ToType, rel.ToSlug)
+	details := fmt.Sprintf("relation=%s weight=%.2f", rel.Relation, rel.Weight)
+	if err := s.cfg.Store.AppendAudit(ctx, "memory_link", target, details); err != nil {
+		return toolErrorResult(fmt.Sprintf("append audit: %v", err))
+	}
+
+	return toolJSONResult(rel, false)
+}
+
+func (s *Server) toolMemoryDelete(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+	normSlug := models.NormalizeSlug(slug)
+	if err := s.cfg.Store.DeleteMemory(ctx, slug); err != nil {
+		return toolErrorResult(fmt.Sprintf("delete memory %q: %v", slug, err))
+	}
+	if err := s.cfg.Store.AppendAudit(ctx, "memory_delete", "memory:"+normSlug, ""); err != nil {
+		return toolErrorResult(fmt.Sprintf("append audit: %v", err))
+	}
+
+	return toolJSONResult(map[string]any{
+		"deleted": true,
+		"slug":    normSlug,
+	}, false)
+}
+
+func (s *Server) toolBootstrapAgentContext(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		ProjectPath string `json:"project_path"`
+		Task        string `json:"task"`
+		RoleSlug    string `json:"role_slug"`
+		Limit       int    `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	boot, err := s.buildBootstrapContext(ctx, args.ProjectPath, args.Task, args.RoleSlug, args.Limit)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(boot, false)
+}
+
+func (s *Server) buildBootstrapContext(ctx context.Context, rawProjectPath, rawTask, rawRoleSlug string, limit int) (models.BootstrapContext, error) {
+	projectPath := s.resolveProjectDir(rawProjectPath)
+	task := strings.TrimSpace(rawTask)
+	roleSlug := strings.TrimSpace(rawRoleSlug)
+	if limit <= 0 {
+		limit = 10
+	}
+
+	detectedHarnesses := s.cfg.Registry.DetectProject(projectPath)
+	embedText := task
+	if embedText == "" {
+		embedText = strings.TrimSpace(projectPath + " " + roleSlug)
+	}
+
+	var queryVec []float32
+	if embedText != "" {
+		var err error
+		queryVec, err = s.embedder().Embed(ctx, embedText)
+		if err != nil {
+			return models.BootstrapContext{}, fmt.Errorf("embed bootstrap context: %w", err)
+		}
+	}
+
+	boot, err := s.cfg.Store.BootstrapContext(ctx, projectPath, task, queryVec, roleSlug, detectedHarnesses, limit)
+	if err != nil {
+		return models.BootstrapContext{}, err
+	}
+	for i := range boot.ValidatedMCPs {
+		boot.ValidatedMCPs[i] = validator.RedactMCPForSharing(boot.ValidatedMCPs[i])
+	}
+	return boot, nil
+}
+
+func (s *Server) resolveProjectDir(raw string) string {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		dir = strings.TrimSpace(s.cfg.DefaultProjectDir)
+	}
+	if dir == "" {
+		dir = "."
+	}
+	return dir
+}
+
+func isValidMemoryKind(kind models.MemoryKind) bool {
+	switch kind {
+	case models.MemoryFact,
+		models.MemoryDecision,
+		models.MemoryPreference,
+		models.MemoryArchitecture,
+		models.MemoryConvention,
+		models.MemoryGotcha,
+		models.MemoryContext,
+		models.MemorySession:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidMemoryScope(scope models.MemoryScope) bool {
+	switch scope {
+	case models.MemoryScopeGlobal,
+		models.MemoryScopeProject,
+		models.MemoryScopeRole,
+		models.MemoryScopeSession:
+		return true
+	default:
+		return false
+	}
+}
+
+func clampUnit(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 func (s *Server) listRedactedValidatedMCPs(ctx context.Context, filter models.MCPFilter) ([]models.MCPServer, error) {

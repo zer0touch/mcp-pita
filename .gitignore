@@ -8,6 +8,9 @@ dist/
 *.db-wal
 *.db-shm
 
+# Native build artifacts and vendored build trees
+build/
+
 # Test and coverage outputs
 coverage.out
 *.test

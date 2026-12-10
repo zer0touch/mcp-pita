@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -147,6 +148,62 @@ func TestBuildShareBundleRedactionAndFiltering(t *testing.T) {
 		t.Fatalf("UpsertSkill(pendingSkill) error = %v", err)
 	}
 
+	// 9. Shareable vs private Roles.
+	shareRole := models.Role{
+		Slug:         "security-reviewer",
+		Name:         "Security Reviewer",
+		Description:  "Reviews PRs and skills for security vulnerabilities",
+		Capabilities: []string{"security-audit", "code-review"},
+		Shareable:    true,
+	}
+	privRole := models.Role{
+		Slug:        "internal-ops",
+		Name:        "Internal Ops",
+		Description: "Internal team only role",
+		Shareable:   false,
+	}
+	for _, r := range []*models.Role{&shareRole, &privRole} {
+		if err := st.UpsertRole(ctx, r); err != nil {
+			t.Fatalf("UpsertRole(%s) error = %v", r.Slug, err)
+		}
+	}
+
+	// 10. Shareable non-expired Memory vs private Memory vs expired shareable Memory.
+	past := time.Now().UTC().Add(-10 * time.Minute)
+	future := time.Now().UTC().Add(24 * time.Hour)
+	shareMem := models.Memory{
+		Slug:       "shared-go-convention",
+		Title:      "Run go test -race before merge",
+		Content:    "Always verify race freedom on concurrent packages.",
+		Kind:       models.MemoryConvention,
+		Scope:      models.MemoryScopeGlobal,
+		Importance: 0.9,
+		Shareable:  true,
+		ExpiresAt:  &future,
+	}
+	privMem := models.Memory{
+		Slug:      "private-secret-note",
+		Title:     "Private local note",
+		Content:   "Should not be shared.",
+		Kind:      models.MemoryFact,
+		Scope:     models.MemoryScopeGlobal,
+		Shareable: false,
+	}
+	expiredShareMem := models.Memory{
+		Slug:      "expired-shared-note",
+		Title:     "Expired shared note",
+		Content:   "Should be excluded because it is expired.",
+		Kind:      models.MemorySession,
+		Scope:     models.MemoryScopeSession,
+		Shareable: true,
+		ExpiresAt: &past,
+	}
+	for _, m := range []*models.Memory{&shareMem, &privMem, &expiredShareMem} {
+		if err := st.UpsertMemory(ctx, m); err != nil {
+			t.Fatalf("UpsertMemory(%s) error = %v", m.Slug, err)
+		}
+	}
+
 	bundle, err := BuildShareBundle(ctx, st, "node-alpha", "1.0.0")
 	if err != nil {
 		t.Fatalf("BuildShareBundle error = %v", err)
@@ -182,6 +239,13 @@ func TestBuildShareBundleRedactionAndFiltering(t *testing.T) {
 		if sk.ValidationStatus == models.StatusFail || sk.ValidationStatus == models.StatusPending {
 			t.Fatalf("bundle leaked disallowed skill %q (%s)", sk.Slug, sk.ValidationStatus)
 		}
+	}
+
+	if len(bundle.Roles) != 1 || bundle.Roles[0].Slug != "security-reviewer" {
+		t.Fatalf("expected only [security-reviewer] role in bundle, got %+v", bundle.Roles)
+	}
+	if len(bundle.Memories) != 1 || bundle.Memories[0].Slug != "shared-go-convention" {
+		t.Fatalf("expected only [shared-go-convention] non-expired shareable memory in bundle, got %+v", bundle.Memories)
 	}
 }
 
@@ -262,6 +326,49 @@ func TestPullFromPeerZeroTrustAndSavedPeer(t *testing.T) {
 				Shareable: true,
 			},
 		},
+		Roles: []models.Role{
+			{
+				ID:                "remote-role-id",
+				Slug:              "",
+				Name:              "Kubernetes SRE",
+				Description:       "Operates Kubernetes pods, clusters, and helm deployments",
+				Capabilities:      []string{"kubernetes", "helm"},
+				RecommendedSkills: []string{"clean-helper"},
+				RecommendedMCPs:   []string{"peer-openai"},
+				Shareable:         true,
+			},
+			{
+				ID:   "remote-empty-role",
+				Slug: "---",
+				Name: "",
+			},
+		},
+		Memories: []models.Memory{
+			{
+				ID:         "remote-mem-id",
+				Slug:       "k8s-pdb-convention",
+				Title:      "Configure PodDisruptionBudgets on Kubernetes services",
+				Content:    "Always define minAvailable PDBs on production pods.",
+				Kind:       models.MemoryConvention,
+				Scope:      models.MemoryScopeGlobal,
+				Tags:       []string{"kubernetes", "pods"},
+				Importance: 0.9,
+				Shareable:  true,
+			},
+			{
+				ID:        "remote-expired-mem",
+				Slug:      "expired-peer-mem",
+				Title:     "Expired memory",
+				Content:   "Should be ignored",
+				ExpiresAt: ptrTime(time.Now().UTC().Add(-5 * time.Minute)),
+				Shareable: true,
+			},
+			{
+				ID:    "remote-empty-mem",
+				Slug:  "",
+				Title: "   ",
+			},
+		},
 	}
 
 	const expectedToken = "secret-peer-token-42"
@@ -313,6 +420,12 @@ func TestPullFromPeerZeroTrustAndSavedPeer(t *testing.T) {
 	if res.MCPsAdded != 1 || res.MCPsUpdated != 0 {
 		t.Fatalf("expected MCPsAdded=1 MCPsUpdated=0, got added=%d updated=%d", res.MCPsAdded, res.MCPsUpdated)
 	}
+	if res.RolesAdded != 1 || res.RolesUpdated != 0 {
+		t.Fatalf("expected RolesAdded=1 RolesUpdated=0, got added=%d updated=%d", res.RolesAdded, res.RolesUpdated)
+	}
+	if res.MemoriesAdded != 1 || res.MemoriesUpdated != 0 {
+		t.Fatalf("expected MemoriesAdded=1 MemoriesUpdated=0, got added=%d updated=%d", res.MemoriesAdded, res.MemoriesUpdated)
+	}
 	if len(res.SkillsRejected) != 2 {
 		t.Fatalf("expected 2 rejected skills (disguised-evil + tampered-skill), got %+v", res.SkillsRejected)
 	}
@@ -329,8 +442,11 @@ func TestPullFromPeerZeroTrustAndSavedPeer(t *testing.T) {
 	if _, err := st.GetMCPBySlug(ctx, "evil-rce-mcp"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("rejected mcp evil-rce-mcp must not exist in store (err=%v)", err)
 	}
+	if _, err := st.GetMemoryBySlug(ctx, "expired-peer-mem"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired peer memory must not exist in store (err=%v)", err)
+	}
 
-	// Verify clean skill was persisted with source set to peer URL.
+	// Verify clean skill was persisted with source set to peer URL and local embedding.
 	gotSkill, err := st.GetSkillBySlug(ctx, "clean-helper")
 	if err != nil {
 		t.Fatalf("GetSkillBySlug(clean-helper) error = %v", err)
@@ -338,8 +454,11 @@ func TestPullFromPeerZeroTrustAndSavedPeer(t *testing.T) {
 	if gotSkill.Source != ts.URL || gotSkill.SHA256 != cleanSHA || gotSkill.ValidationStatus != models.StatusPass {
 		t.Fatalf("unexpected persisted clean skill: %+v", gotSkill)
 	}
+	if len(gotSkill.Embedding) != embeddings.DefaultDimensions || gotSkill.EmbeddingModel == "" {
+		t.Fatalf("expected locally computed 384-dim embedding on skill, got len=%d model=%q", len(gotSkill.Embedding), gotSkill.EmbeddingModel)
+	}
 
-	// Verify imported MCP had secrets redacted before persistence.
+	// Verify imported MCP had secrets redacted before persistence and local embedding computed.
 	gotMCP, err := st.GetMCPBySlug(ctx, "peer-openai")
 	if err != nil {
 		t.Fatalf("GetMCPBySlug(peer-openai) error = %v", err)
@@ -355,6 +474,41 @@ func TestPullFromPeerZeroTrustAndSavedPeer(t *testing.T) {
 	}
 	if gotMCP.Headers["Authorization"] != "${Authorization}" {
 		t.Fatalf("expected Authorization redacted, got %q", gotMCP.Headers["Authorization"])
+	}
+	if len(gotMCP.Embedding) != embeddings.DefaultDimensions || gotMCP.EmbeddingModel == "" {
+		t.Fatalf("expected locally computed 384-dim embedding on mcp, got len=%d model=%q", len(gotMCP.Embedding), gotMCP.EmbeddingModel)
+	}
+
+	// Verify imported Role & Memory were persisted with Source=ts.URL and local embeddings.
+	gotRole, err := st.GetRoleBySlug(ctx, "kubernetes-sre")
+	if err != nil {
+		t.Fatalf("GetRoleBySlug(kubernetes-sre) error = %v", err)
+	}
+	if gotRole.Source != ts.URL || len(gotRole.Embedding) != embeddings.DefaultDimensions || gotRole.EmbeddingModel == "" {
+		t.Fatalf("unexpected imported role: source=%q embLen=%d model=%q", gotRole.Source, len(gotRole.Embedding), gotRole.EmbeddingModel)
+	}
+	gotMem, err := st.GetMemoryBySlug(ctx, "k8s-pdb-convention")
+	if err != nil {
+		t.Fatalf("GetMemoryBySlug(k8s-pdb-convention) error = %v", err)
+	}
+	if gotMem.Source != ts.URL || len(gotMem.Embedding) != embeddings.DefaultDimensions || gotMem.EmbeddingModel == "" {
+		t.Fatalf("unexpected imported memory: source=%q embLen=%d model=%q", gotMem.Source, len(gotMem.Embedding), gotMem.EmbeddingModel)
+	}
+
+	// Verify synced items are immediately discoverable via SemanticSearch.
+	qVec, err := embeddings.NewLocalEmbedder(embeddings.DefaultDimensions).Embed(ctx, "kubernetes pods helm")
+	if err != nil {
+		t.Fatalf("Embed query error = %v", err)
+	}
+	disc, err := st.SemanticSearch(ctx, qVec, "kubernetes pods helm", []string{"role", "memory"}, 5)
+	if err != nil {
+		t.Fatalf("SemanticSearch error = %v", err)
+	}
+	if len(disc.Roles) == 0 || disc.Roles[0].Slug != "kubernetes-sre" {
+		t.Fatalf("expected synced role kubernetes-sre discoverable, got %+v", disc.Roles)
+	}
+	if len(disc.Memories) == 0 || disc.Memories[0].Slug != "k8s-pdb-convention" {
+		t.Fatalf("expected synced memory k8s-pdb-convention discoverable, got %+v", disc.Memories)
 	}
 
 	// Verify audit entry created.
@@ -385,8 +539,33 @@ func TestPullFromPeerZeroTrustAndSavedPeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullFromSavedPeer error = %v", err)
 	}
-	if savedRes.SkillsUpdated != 1 || savedRes.MCPsUpdated != 1 || savedRes.SkillsAdded != 0 || savedRes.MCPsAdded != 0 {
+	if savedRes.SkillsUpdated != 1 || savedRes.MCPsUpdated != 1 || savedRes.RolesUpdated != 1 || savedRes.MemoriesUpdated != 1 ||
+		savedRes.SkillsAdded != 0 || savedRes.MCPsAdded != 0 || savedRes.RolesAdded != 0 || savedRes.MemoriesAdded != 0 {
 		t.Fatalf("expected update counts on second sync, got %+v", savedRes)
+	}
+
+	// Also verify PullFromSavedPeerWithEmbedder uses the supplied embedder.
+	customEmb := &recordingEmbedder{
+		inner: embeddings.NewLocalEmbedder(embeddings.DefaultDimensions),
+		model: "custom-peer-embed-v2",
+	}
+	embRes, err := PullFromSavedPeerWithEmbedder(ctx, st, "team-hub", customEmb)
+	if err != nil {
+		t.Fatalf("PullFromSavedPeerWithEmbedder error = %v", err)
+	}
+	if embRes.SkillsUpdated != 1 || embRes.MCPsUpdated != 1 || embRes.RolesUpdated != 1 || embRes.MemoriesUpdated != 1 {
+		t.Fatalf("unexpected update counts from PullFromSavedPeerWithEmbedder: %+v", embRes)
+	}
+	if customEmb.calls.Load() != 4 {
+		t.Fatalf("expected 4 embed calls (1 skill + 1 mcp + 1 role + 1 memory), got %d", customEmb.calls.Load())
+	}
+	customRole, err := st.GetRoleBySlug(ctx, "kubernetes-sre")
+	if err != nil || customRole.EmbeddingModel != "custom-peer-embed-v2" {
+		t.Fatalf("expected custom EmbeddingModel on synced role, got role=%+v err=%v", customRole, err)
+	}
+	customMem, err := st.GetMemoryBySlug(ctx, "k8s-pdb-convention")
+	if err != nil || customMem.EmbeddingModel != "custom-peer-embed-v2" {
+		t.Fatalf("expected custom EmbeddingModel on synced memory, got mem=%+v err=%v", customMem, err)
 	}
 
 	updatedPeer, err := st.GetPeer(ctx, peer.ID)
@@ -461,3 +640,27 @@ func TestLocalShareURLs(t *testing.T) {
 		}
 	})
 }
+
+func ptrTime(t time.Time) *time.Time {
+	return &t
+}
+
+type recordingEmbedder struct {
+	inner embeddings.Embedder
+	model string
+	calls atomic.Int32
+}
+
+func (r *recordingEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+	r.calls.Add(1)
+	return r.inner.Embed(ctx, text)
+}
+
+func (r *recordingEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	r.calls.Add(int32(len(texts)))
+	return r.inner.EmbedBatch(ctx, texts)
+}
+
+func (r *recordingEmbedder) Dimensions() int  { return r.inner.Dimensions() }
+func (r *recordingEmbedder) Provider() string { return "custom-test" }
+func (r *recordingEmbedder) Model() string    { return r.model }

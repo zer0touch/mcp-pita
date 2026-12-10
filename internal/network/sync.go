@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -27,7 +28,8 @@ const (
 )
 
 // BuildShareBundle constructs a shareable CatalogueBundle containing only validated,
-// shareable MCP servers (with secrets redacted) and validated skills (pass or warn only).
+// shareable MCP servers (with secrets redacted), validated skills (pass or warn only),
+// shareable roles, and shareable non-expired memories.
 func BuildShareBundle(ctx context.Context, st *store.Store, nodeName, version string) (models.CatalogueBundle, error) {
 	if st == nil {
 		return models.CatalogueBundle{}, errors.New("store cannot be nil")
@@ -74,21 +76,60 @@ func BuildShareBundle(ctx context.Context, st *store.Store, nodeName, version st
 		skills = append(skills, sk)
 	}
 
+	rawRoles, err := st.ListRoles(ctx, models.RoleFilter{ShareableOnly: true})
+	if err != nil {
+		return models.CatalogueBundle{}, fmt.Errorf("list shareable roles: %w", err)
+	}
+	roles := make([]models.Role, 0, len(rawRoles))
+	for _, r := range rawRoles {
+		if !r.Shareable {
+			continue
+		}
+		roles = append(roles, r)
+	}
+
+	rawMemories, err := st.ListMemories(ctx, models.MemoryFilter{ShareableOnly: true})
+	if err != nil {
+		return models.CatalogueBundle{}, fmt.Errorf("list shareable memories: %w", err)
+	}
+	now := time.Now().UTC()
+	memories := make([]models.Memory, 0, len(rawMemories))
+	for _, mem := range rawMemories {
+		if !mem.Shareable {
+			continue
+		}
+		if mem.ExpiresAt != nil && !mem.ExpiresAt.IsZero() && mem.ExpiresAt.Before(now) {
+			continue
+		}
+		memories = append(memories, mem)
+	}
+
 	return models.CatalogueBundle{
 		Version:     version,
 		NodeName:    nodeName,
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: now,
 		MCPServers:  mcps,
 		Skills:      skills,
+		Roles:       roles,
+		Memories:    memories,
 	}, nil
 }
 
 // PullFromPeer fetches a remote peer's share bundle from <peerURL>/share/v1/catalogue,
 // verifies SHA256 integrity, re-validates every skill and MCP locally (zero-trust),
-// redacts MCP secrets, upserts safe items, and records an audit log entry.
+// redacts MCP secrets, recomputes local embeddings, upserts safe items, and records an audit log entry.
 func PullFromPeer(ctx context.Context, st *store.Store, peerURL, apiToken string) (models.SyncResult, error) {
+	return PullFromPeerWithEmbedder(ctx, st, peerURL, apiToken, embeddings.NewLocalEmbedder(embeddings.DefaultDimensions))
+}
+
+// PullFromPeerWithEmbedder behaves like PullFromPeer while computing local vector embeddings
+// for imported MCPs, skills, roles, and memories using emb (defaulting to LocalEmbedder if nil).
+func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, apiToken string, emb embeddings.Embedder) (models.SyncResult, error) {
 	if st == nil {
 		return models.SyncResult{}, errors.New("store cannot be nil")
+	}
+	if emb == nil {
+		emb = embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
 	}
 	trimmedURL := strings.TrimRight(strings.TrimSpace(peerURL), "/")
 	if trimmedURL == "" {
@@ -191,6 +232,13 @@ func PullFromPeer(ctx context.Context, st *store.Store, peerURL, apiToken string
 			continue
 		}
 
+		vec, embErr := emb.Embed(ctx, embeddings.TextForSkill(sk))
+		if embErr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("embed skill %q: %v", sk.Slug, embErr))
+			continue
+		}
+		sk.Embedding = vec
+		sk.EmbeddingModel = emb.Model()
 		sk.ID = ""
 		sk.Source = trimmedURL
 		if err := st.UpsertSkill(ctx, &sk); err != nil {
@@ -236,6 +284,13 @@ func PullFromPeer(ctx context.Context, st *store.Store, peerURL, apiToken string
 			continue
 		}
 
+		vec, embErr := emb.Embed(ctx, embeddings.TextForMCP(m))
+		if embErr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("embed mcp %q: %v", m.Slug, embErr))
+			continue
+		}
+		m.Embedding = vec
+		m.EmbeddingModel = emb.Model()
 		m.ID = ""
 		m.Source = trimmedURL
 		if err := st.UpsertMCP(ctx, &m); err != nil {
@@ -249,8 +304,101 @@ func PullFromPeer(ctx context.Context, st *store.Store, peerURL, apiToken string
 		}
 	}
 
-	auditDetails := fmt.Sprintf("mcps_added=%d mcps_updated=%d skills_added=%d skills_updated=%d skills_rejected=%d errors=%d",
-		result.MCPsAdded, result.MCPsUpdated, result.SkillsAdded, result.SkillsUpdated, len(result.SkillsRejected), len(result.Errors))
+	for _, r := range bundle.Roles {
+		slugSource := r.Slug
+		if strings.TrimSpace(slugSource) == "" {
+			slugSource = r.Name
+		}
+		normSlug := models.NormalizeSlug(slugSource)
+		if normSlug == "" {
+			continue
+		}
+		r.Slug = normSlug
+
+		_, getErr := st.GetRoleBySlug(ctx, r.Slug)
+		var exists bool
+		switch {
+		case getErr == nil:
+			exists = true
+		case errors.Is(getErr, store.ErrNotFound):
+			exists = false
+		default:
+			result.Errors = append(result.Errors, fmt.Sprintf("lookup role %q: %v", r.Slug, getErr))
+			continue
+		}
+
+		vec, embErr := emb.Embed(ctx, embeddings.TextForRole(r))
+		if embErr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("embed role %q: %v", r.Slug, embErr))
+			continue
+		}
+		r.Embedding = vec
+		r.EmbeddingModel = emb.Model()
+		r.ID = ""
+		r.Source = trimmedURL
+		if err := st.UpsertRole(ctx, &r); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("upsert role %q: %v", r.Slug, err))
+			continue
+		}
+		if exists {
+			result.RolesUpdated++
+		} else {
+			result.RolesAdded++
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, mem := range bundle.Memories {
+		if mem.ExpiresAt != nil && !mem.ExpiresAt.IsZero() && mem.ExpiresAt.Before(now) {
+			continue
+		}
+		slugSource := mem.Slug
+		if strings.TrimSpace(slugSource) == "" {
+			slugSource = mem.Title
+		}
+		normSlug := models.NormalizeSlug(slugSource)
+		if normSlug == "" {
+			continue
+		}
+		mem.Slug = normSlug
+
+		_, getErr := st.GetMemoryBySlug(ctx, mem.Slug)
+		var exists bool
+		switch {
+		case getErr == nil:
+			exists = true
+		case errors.Is(getErr, store.ErrNotFound):
+			exists = false
+		default:
+			result.Errors = append(result.Errors, fmt.Sprintf("lookup memory %q: %v", mem.Slug, getErr))
+			continue
+		}
+
+		vec, embErr := emb.Embed(ctx, embeddings.TextForMemory(mem))
+		if embErr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("embed memory %q: %v", mem.Slug, embErr))
+			continue
+		}
+		mem.Embedding = vec
+		mem.EmbeddingModel = emb.Model()
+		mem.ID = ""
+		mem.AccessCount = 0
+		mem.Source = trimmedURL
+		if err := st.UpsertMemory(ctx, &mem); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("upsert memory %q: %v", mem.Slug, err))
+			continue
+		}
+		if exists {
+			result.MemoriesUpdated++
+		} else {
+			result.MemoriesAdded++
+		}
+	}
+
+	auditDetails := fmt.Sprintf("mcps_added=%d mcps_updated=%d skills_added=%d skills_updated=%d roles_added=%d roles_updated=%d memories_added=%d memories_updated=%d skills_rejected=%d errors=%d",
+		result.MCPsAdded, result.MCPsUpdated, result.SkillsAdded, result.SkillsUpdated,
+		result.RolesAdded, result.RolesUpdated, result.MemoriesAdded, result.MemoriesUpdated,
+		len(result.SkillsRejected), len(result.Errors))
 	if err := st.AppendAudit(ctx, "sync_pull", trimmedURL, auditDetails); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("append audit: %v", err))
 	}
@@ -261,6 +409,12 @@ func PullFromPeer(ctx context.Context, st *store.Store, peerURL, apiToken string
 // PullFromSavedPeer looks up a configured peer by ID or Name, pulls its catalogue,
 // and updates its last sync timestamp and status in the store.
 func PullFromSavedPeer(ctx context.Context, st *store.Store, idOrName string) (models.SyncResult, error) {
+	return PullFromSavedPeerWithEmbedder(ctx, st, idOrName, embeddings.NewLocalEmbedder(embeddings.DefaultDimensions))
+}
+
+// PullFromSavedPeerWithEmbedder looks up a configured peer by ID or Name, pulls its
+// catalogue using emb for local embedding generation, and updates its sync status in st.
+func PullFromSavedPeerWithEmbedder(ctx context.Context, st *store.Store, idOrName string, emb embeddings.Embedder) (models.SyncResult, error) {
 	if st == nil {
 		return models.SyncResult{}, errors.New("store cannot be nil")
 	}
@@ -270,7 +424,7 @@ func PullFromSavedPeer(ctx context.Context, st *store.Store, idOrName string) (m
 		return models.SyncResult{}, err
 	}
 
-	res, pullErr := PullFromPeer(ctx, st, peer.URL, peer.APIToken)
+	res, pullErr := PullFromPeerWithEmbedder(ctx, st, peer.URL, peer.APIToken, emb)
 	syncedAt := res.SyncedAt
 	if syncedAt.IsZero() {
 		syncedAt = time.Now().UTC()

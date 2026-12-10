@@ -82,16 +82,122 @@
         name: "list_supported_harnesses",
         arguments: {}
       }
+    },
+    discover_capabilities: {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: {
+        name: "discover_capabilities",
+        arguments: {
+          query: "security audit git review",
+          types: ["mcp", "skill", "role", "memory"],
+          limit: 10
+        }
+      }
+    },
+    bootstrap_agent_context: {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: {
+        name: "bootstrap_agent_context",
+        arguments: {
+          project_path: ".",
+          task: "Review codebase conventions and run security validation",
+          role_slug: "",
+          limit: 10
+        }
+      }
+    },
+    search_roles: {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "search_roles",
+        arguments: {
+          query: "",
+          tag: ""
+        }
+      }
+    },
+    memory_store: {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "memory_store",
+        arguments: {
+          slug: "go-cgo-build-convention",
+          title: "Use Go 1.26+ with libghostty and SurrealDB CGO flags",
+          content: "Clear inherited GOROOT and configure PKG_CONFIG_PATH plus CGO_LDFLAGS for libghostty-vt and libsurrealdb_c.",
+          kind: "convention",
+          scope: "project",
+          project_path: ".",
+          tags: ["go", "cgo", "build"],
+          importance: 0.9,
+          confidence: 0.95
+        }
+      }
+    },
+    memory_search: {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: {
+        name: "memory_search",
+        arguments: {
+          query: "cgo build ghostty surrealdb",
+          kind: "",
+          scope: "",
+          limit: 10
+        }
+      }
+    },
+    memory_link: {
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: {
+        name: "memory_link",
+        arguments: {
+          from_type: "memory",
+          from_slug: "go-cgo-build-convention",
+          relation: "applies_to",
+          to_type: "role",
+          to_slug: "backend-engineer",
+          weight: 0.9,
+          note: "Required build configuration for native dependencies"
+        }
+      }
     }
   };
+
+  const MEMORY_KINDS = ["fact", "decision", "architecture", "convention", "gotcha", "preference", "context", "session"];
+  const MEMORY_SCOPES = ["global", "project", "role", "session"];
+  const RELATION_NODE_TYPES = ["memory", "role", "skill", "mcp"];
+  const RELATION_VERBS = ["applies_to", "depends_on", "recommends", "related_to", "supersedes", "conflicts_with"];
+
+  const ghosttyViewerStore = new Map();
+  let ghosttyViewerSeq = 0;
 
   const state = {
     route: "dashboard",
     theme: localStorage.getItem("mcp-pita-theme") || "dark",
     projectDir: localStorage.getItem("mcp-pita-project-dir") || "",
     health: null,
+    scanner: {
+      agents: [],
+      ghostty_version: "",
+      loaded: false,
+      error: ""
+    },
     mcps: [],
     skills: [],
+    roles: [],
+    memories: [],
+    relations: [],
     harnesses: [],
     installations: [],
     peers: [],
@@ -101,7 +207,40 @@
       mcpQuery: "",
       mcpTransport: "all",
       skillQuery: "",
-      skillStatus: "all"
+      skillStatus: "all",
+      roleQuery: "",
+      roleShareableOnly: false,
+      roleSemanticActive: false,
+      roleSemanticHits: null,
+      roleSemanticMeta: null,
+      memoryQuery: "",
+      memoryKind: "all",
+      memoryScope: "all",
+      memorySearchResults: null,
+      memorySearchMeta: null,
+      relationQuery: ""
+    },
+    memoriesHub: {
+      tab: "discovery",
+      discoverQuery: "",
+      discoverTypes: ["mcp", "skill", "role", "memory"],
+      discoverLimit: 10,
+      discoverResult: null,
+      bootstrapProjectPath: "",
+      bootstrapTask: "",
+      bootstrapRoleSlug: "",
+      bootstrapLimit: 10,
+      bootstrapResult: null,
+      bootstrapFormat: "markdown",
+      relationDraft: {
+        from_type: "memory",
+        from_slug: "",
+        relation: "applies_to",
+        to_type: "role",
+        to_slug: "",
+        weight: 1.0,
+        note: ""
+      }
     },
     playground: {
       preset: "initialize",
@@ -156,9 +295,11 @@
   }
 
   function formatDriverLabel(driver) {
-    const d = String(driver || "sqlite").toLowerCase();
+    const d = String(driver || "surrealdb").toLowerCase();
+    if (d.includes("surreal")) return "SurrealDB";
     if (d.includes("turso") || d.includes("libsql")) return "TursoDB";
-    return "SQLite";
+    if (d.includes("sqlite")) return "SQLite";
+    return "SurrealDB";
   }
 
   async function apiFetch(url, options) {
@@ -300,17 +441,80 @@
     if (h) {
       const verEl = document.getElementById("version-badge");
       if (verEl && h.version) verEl.textContent = "v" + String(h.version).replace(/^v/, "");
+      const driver = h.driver || h.db_driver || "surrealdb";
       const dbEl = document.getElementById("db-driver-text");
-      if (dbEl) dbEl.textContent = formatDriverLabel(h.driver || h.db_driver);
+      if (dbEl) dbEl.textContent = formatDriverLabel(driver);
+      const dbBadge = document.getElementById("db-driver-badge");
+      if (dbBadge) dbBadge.title = "Active Database Driver: " + driver;
       if (!state.projectDir && h.project_dir) {
         state.projectDir = h.project_dir;
       }
+    }
+    const scannerTextEl = document.getElementById("scanner-status-text");
+    const scannerDotEl = document.getElementById("scanner-status-dot");
+    const scannerBadgeEl = document.getElementById("scanner-status-badge");
+    if (scannerTextEl && scannerDotEl && scannerBadgeEl) {
+      const agents = Array.isArray(state.scanner.agents) ? state.scanner.agents : [];
+      const count = agents.length;
+      const gVer = state.scanner.ghostty_version;
+      scannerDotEl.className = "status-dot " + (state.scanner.loaded ? (count > 0 ? "dot-ok" : "dot-warn") : "dot-muted");
+      scannerTextEl.textContent = "libghostty · " + count + (count === 1 ? " CLI" : " CLIs");
+      scannerBadgeEl.title = gVer
+        ? (gVer + " — " + count + " local agent CLI(s) detected (click for details)")
+        : "Agent Scanner & libghostty status (click for details)";
     }
     const projEl = document.getElementById("project-dir-text");
     if (projEl) {
       projEl.textContent = state.projectDir || "(no project set)";
       projEl.title = state.projectDir || "Click to set active project directory";
     }
+  }
+
+  function openScannerAgentsModal() {
+    const agents = Array.isArray(state.scanner.agents) ? state.scanner.agents : [];
+    const gVer = state.scanner.ghostty_version || "libghostty-vt";
+    const rows = agents.length
+      ? agents.map(function (a) {
+          return (
+            '<div class="audit-row">' +
+              '<div style="min-width:0;">' +
+                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                  '<strong>' + escapeHtml(a.name || a.id) + "</strong>" +
+                  '<span class="m3-badge badge-primary mono">' + escapeHtml(a.id) + "</span>" +
+                  (a.source ? '<span class="m3-badge badge-subtle">' + escapeHtml(a.source) + "</span>" : "") +
+                "</div>" +
+                '<div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:3px;word-break:break-all;">' + escapeHtml(a.binary_path || "—") + "</div>" +
+              "</div>" +
+              '<span class="m3-badge badge-pass">Ready</span>' +
+            "</div>"
+          );
+        }).join("")
+      : '<p style="margin:0;color:var(--text-secondary);font-size:13px;">No local agent CLIs detected on PATH (e.g. <code class="mono">claude</code>, <code class="mono">gemini</code>, <code class="mono">codex</code>, <code class="mono">opencode</code>, <code class="mono">antigravity</code>, <code class="mono">cursor-agent</code>) or via <code class="mono">MCP_PITA_AGENT_SCANNER_CMD</code>. Static security scanning remains active.</p>';
+
+    const body =
+      '<div style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Embedded Terminal Engine</div>' +
+            '<div class="mono" style="font-size:12px;color:var(--text-secondary);">' + escapeHtml(gVer) + "</div>" +
+          "</div>" +
+          '<span class="m3-badge ' + (state.scanner.loaded ? "badge-pass" : "badge-warn") + '">' + (state.scanner.loaded ? "Active" : "Unavailable") + "</span>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Detected Local Agent Scanner CLIs (' + escapeHtml(agents.length) + ")</span>" +
+          '<div class="audit-list">' + rows + "</div>" +
+        "</div>" +
+      "</div>";
+
+    openModal(
+      "Agent Scanner & libghostty Status",
+      body,
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="scanner-go-skills-btn">Open Skills Lab</button>'
+    ).querySelector("#scanner-go-skills-btn").addEventListener("click", function () {
+      closeModal();
+      navigateTo("skills");
+    });
   }
 
   // =========================================================================
@@ -327,6 +531,26 @@
     }
   }
 
+  async function loadScannerAgents() {
+    try {
+      const res = await apiFetch("/api/v1/scanner/agents");
+      state.scanner = {
+        agents: unwrapList(res, ["agents", "items"]),
+        ghostty_version: (res && res.ghostty_version) || "libghostty-vt",
+        loaded: true,
+        error: ""
+      };
+    } catch (err) {
+      state.scanner = {
+        agents: [],
+        ghostty_version: "",
+        loaded: false,
+        error: err && err.message ? err.message : "unavailable"
+      };
+    }
+    updateTopBar();
+  }
+
   async function loadMCPs() {
     const res = await apiFetch("/api/v1/mcps");
     state.mcps = unwrapList(res, ["mcps", "items", "servers"]);
@@ -335,6 +559,36 @@
   async function loadSkills() {
     const res = await apiFetch("/api/v1/skills");
     state.skills = unwrapList(res, ["skills", "items"]);
+  }
+
+  async function loadRoles(silent) {
+    try {
+      const res = await apiFetch("/api/v1/roles");
+      state.roles = unwrapList(res, ["roles", "items"]);
+    } catch (err) {
+      if (!silent) throw err;
+      state.roles = [];
+    }
+  }
+
+  async function loadMemories(silent) {
+    try {
+      const res = await apiFetch("/api/v1/memories");
+      state.memories = unwrapList(res, ["memories", "items"]);
+    } catch (err) {
+      if (!silent) throw err;
+      state.memories = [];
+    }
+  }
+
+  async function loadRelations(silent) {
+    try {
+      const res = await apiFetch("/api/v1/relations");
+      state.relations = unwrapList(res, ["relations", "items"]);
+    } catch (err) {
+      if (!silent) throw err;
+      state.relations = [];
+    }
   }
 
   async function loadHarnesses(projectOverride) {
@@ -374,17 +628,33 @@
   }
 
   async function refreshCurrentView() {
-    await loadHealth();
+    await Promise.all([loadHealth(), loadScannerAgents()]);
     try {
       switch (state.route) {
         case "dashboard":
-          await Promise.all([loadHarnesses(), loadAudit(), loadMCPs(), loadSkills(), loadInstallations(), loadPeers()]);
+          await Promise.all([
+            loadHarnesses(),
+            loadAudit(),
+            loadMCPs(),
+            loadSkills(),
+            loadInstallations(),
+            loadPeers(),
+            loadRoles(true),
+            loadMemories(true),
+            loadRelations(true)
+          ]);
           break;
         case "mcps":
           await Promise.all([loadMCPs(), loadHarnesses()]);
           break;
         case "skills":
           await Promise.all([loadSkills(), loadHarnesses()]);
+          break;
+        case "roles":
+          await Promise.all([loadRoles(false), loadHarnesses(), loadSkills(), loadMCPs()]);
+          break;
+        case "memories":
+          await Promise.all([loadMemories(false), loadRelations(false), loadRoles(true), loadSkills(), loadMCPs(), loadHarnesses()]);
           break;
         case "harnesses":
           await Promise.all([loadHarnesses(), loadInstallations()]);
@@ -405,7 +675,7 @@
   // Routing
   // =========================================================================
 
-  const VALID_ROUTES = ["dashboard", "mcps", "skills", "harnesses", "network", "playground"];
+  const VALID_ROUTES = ["dashboard", "mcps", "skills", "roles", "memories", "harnesses", "network", "playground"];
 
   function resolveInitialRoute() {
     const hash = window.location.hash.replace(/^#\/?/, "");
@@ -444,6 +714,10 @@
     const activeHarnesses = harnesses.filter(function (h) { return h.detected_global || h.detected_project; });
     const totalInstalls = stats.total_installations !== undefined ? stats.total_installations : state.installations.length;
     const totalPeers = stats.total_peers !== undefined ? stats.total_peers : state.peers.length;
+    const totalRoles = stats.total_roles !== undefined ? stats.total_roles : state.roles.length;
+    const totalMemories = stats.total_memories !== undefined ? stats.total_memories : state.memories.length;
+    const totalRelations = stats.total_relations !== undefined ? stats.total_relations : state.relations.length;
+    const indexedEmbeddings = stats.indexed_embeddings !== undefined ? stats.indexed_embeddings : 0;
 
     const denom = Math.max(totalSkills, 1);
     const passPct = totalSkills ? Math.round((passedSkills / denom) * 100) : 0;
@@ -489,7 +763,9 @@
           '<div class="hero-actions">' +
             '<button type="button" class="m3-btn m3-btn-filled" id="dash-add-mcp">+ Add MCP Server</button>' +
             '<button type="button" class="m3-btn m3-btn-tonal" id="dash-add-skill">+ Scan &amp; Add Skill</button>' +
-            '<button type="button" class="m3-btn m3-btn-secondary" id="dash-go-harnesses">Inspect 12 Harnesses</button>' +
+            '<button type="button" class="m3-btn m3-btn-secondary" id="dash-discover-btn">Discover Capabilities</button>' +
+            '<button type="button" class="m3-btn m3-btn-tonal" id="dash-bootstrap-btn">Bootstrap Blank Agent</button>' +
+            '<button type="button" class="m3-btn m3-btn-outlined" id="dash-go-harnesses">Inspect 12 Harnesses</button>' +
             '<button type="button" class="m3-btn m3-btn-outlined" id="dash-go-playground">MCP Playground</button>' +
           "</div>" +
         "</div>" +
@@ -522,6 +798,13 @@
         '<div class="stat-card glass-surface"><span class="stat-label">Installations</span><span class="stat-value" style="color:var(--m3-tertiary);">' + escapeHtml(totalInstalls) + '</span><span class="stat-foot">Global &amp; project deployments</span></div>' +
       "</section>" +
 
+      '<section class="stats-grid stats-grid-4">' +
+        '<div class="stat-card glass-surface stat-card-clickable" id="kpi-roles-card" tabindex="0" role="button"><span class="stat-label">Roles</span><span class="stat-value" style="color:var(--m3-primary);">' + escapeHtml(totalRoles) + '</span><span class="stat-foot">Agent personas &amp; toolkits</span></div>' +
+        '<div class="stat-card glass-surface stat-card-clickable" id="kpi-memories-card" tabindex="0" role="button"><span class="stat-label">Agent Memories</span><span class="stat-value" style="color:var(--m3-secondary);">' + escapeHtml(totalMemories) + '</span><span class="stat-foot">Scoped recall knowledge</span></div>' +
+        '<div class="stat-card glass-surface stat-card-clickable" id="kpi-relations-card" tabindex="0" role="button"><span class="stat-label">Graph Relations</span><span class="stat-value" style="color:var(--m3-tertiary);">' + escapeHtml(totalRelations) + '</span><span class="stat-foot">SurrealDB RELATE links</span></div>' +
+        '<div class="stat-card glass-surface"><span class="stat-label">Indexed Embeddings</span><span class="stat-value" style="color:var(--pass-fg);">' + escapeHtml(indexedEmbeddings) + '</span><span class="stat-foot">Semantic cosine vectors</span></div>' +
+      "</section>" +
+
       '<section class="split-2">' +
         '<div class="panel glass-surface">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
@@ -546,12 +829,44 @@
     if (b1) b1.addEventListener("click", function () { openMCPDialog(null); });
     const b2 = document.getElementById("dash-add-skill");
     if (b2) b2.addEventListener("click", function () { openSkillDialog(null); });
+    const bDiscover = document.getElementById("dash-discover-btn");
+    if (bDiscover) {
+      bDiscover.addEventListener("click", function () {
+        state.memoriesHub.tab = "discovery";
+        navigateTo("memories");
+      });
+    }
+    const bBootstrap = document.getElementById("dash-bootstrap-btn");
+    if (bBootstrap) {
+      bBootstrap.addEventListener("click", function () {
+        state.memoriesHub.tab = "bootstrap";
+        navigateTo("memories");
+      });
+    }
     const b3 = document.getElementById("dash-go-harnesses");
     if (b3) b3.addEventListener("click", function () { navigateTo("harnesses"); });
     const b4 = document.getElementById("dash-go-playground");
     if (b4) b4.addEventListener("click", function () { navigateTo("playground"); });
     const b5 = document.getElementById("dash-harnesses-link");
     if (b5) b5.addEventListener("click", function () { navigateTo("harnesses"); });
+
+    const kRoles = document.getElementById("kpi-roles-card");
+    if (kRoles) {
+      kRoles.addEventListener("click", function () { navigateTo("roles"); });
+      kRoles.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); navigateTo("roles"); } });
+    }
+    const kMem = document.getElementById("kpi-memories-card");
+    if (kMem) {
+      const goMem = function () { state.memoriesHub.tab = "discovery"; navigateTo("memories"); };
+      kMem.addEventListener("click", goMem);
+      kMem.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); goMem(); } });
+    }
+    const kRel = document.getElementById("kpi-relations-card");
+    if (kRel) {
+      const goRel = function () { state.memoriesHub.tab = "bootstrap"; navigateTo("memories"); };
+      kRel.addEventListener("click", goRel);
+      kRel.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); goRel(); } });
+    }
   }
 
   // =========================================================================
@@ -1231,6 +1546,11 @@
       const riskBg = score >= 50 ? "var(--fail-bg)" : (score >= 20 ? "var(--warn-bg)" : "var(--pass-bg)");
       const shaShort = s.sha256 ? String(s.sha256).slice(0, 12) : "unhashed";
       const fileCount = s.files ? Object.keys(s.files).length : 0;
+      const agentScan = s.validation && s.validation.agent_scan ? s.validation.agent_scan : null;
+      const agentStatus = agentScan ? String(agentScan.status || "").toLowerCase() : "";
+      const agentLabel = agentScan
+        ? ("Ghostty: " + (agentStatus === "skipped_no_agent" ? "NO AGENT" : agentStatus.toUpperCase()) + (agentScan.harness_id ? " (" + agentScan.harness_id + ")" : ""))
+        : "";
       const tags = (Array.isArray(s.tags) ? s.tags : []).map(function (t) {
         return '<span class="m3-badge badge-subtle">#' + escapeHtml(t) + "</span>";
       }).join("");
@@ -1247,6 +1567,7 @@
           '<p class="card-desc">' + escapeHtml(s.description || "No description provided.") + "</p>" +
           '<div class="tags-row">' +
             '<span class="m3-badge ' + statusBadgeClass(status) + '">' + escapeHtml(status.toUpperCase()) + "</span>" +
+            (agentScan ? '<span class="m3-badge ' + statusBadgeClass(agentStatus) + '">' + escapeHtml(agentLabel) + "</span>" : "") +
             '<span class="m3-badge badge-subtle mono">SHA ' + escapeHtml(shaShort) + "</span>" +
             (fileCount ? '<span class="m3-badge badge-primary">' + escapeHtml(fileCount) + " aux file(s)</span>" : "") +
             '<span class="m3-badge ' + (s.shareable ? "badge-secondary" : "badge-subtle") + '">' + (s.shareable ? "Shareable" : "Quarantined/Private") + "</span>" +
@@ -1352,12 +1673,284 @@
     });
   }
 
+  function sanitizeCssText(css) {
+    return String(css || "")
+      .replace(/<\s*\/?\s*style/gi, "")
+      .replace(/url\s*\(/gi, "blocked-url(")
+      .replace(/expression\s*\(/gi, "blocked-expr(")
+      .replace(/@import/gi, "/*blocked*/")
+      .replace(/javascript\s*:/gi, "blocked:")
+      .replace(/-moz-binding/gi, "blocked");
+  }
+
+  function sanitizeGhosttyHtml(rawHtml) {
+    const raw = String(rawHtml || "");
+    if (!raw.trim()) return "";
+    if (typeof DOMParser === "undefined") {
+      return "<pre>" + escapeHtml(raw) + "</pre>";
+    }
+    const allowedTags = new Set(["STYLE", "SPAN", "DIV", "PRE", "CODE", "BR", "B", "I", "U", "STRONG", "EM", "P"]);
+    const dropSubtreeTags = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "LINK", "META", "BASE", "FORM", "SVG", "MATH", "NOSCRIPT", "TEMPLATE"]);
+    const doc = new DOMParser().parseFromString(raw, "text/html");
+
+    function cleanNode(node, outDoc) {
+      if (!node) return null;
+      if (node.nodeType === 3) {
+        return outDoc.createTextNode(node.nodeValue || "");
+      }
+      if (node.nodeType !== 1) return null;
+      const tag = node.tagName ? node.tagName.toUpperCase() : "";
+      if (dropSubtreeTags.has(tag)) return null;
+      if (!allowedTags.has(tag)) {
+        const frag = outDoc.createDocumentFragment();
+        Array.from(node.childNodes || []).forEach(function (child) {
+          const cleaned = cleanNode(child, outDoc);
+          if (cleaned) frag.appendChild(cleaned);
+        });
+        return frag;
+      }
+      const el = outDoc.createElement(tag.toLowerCase());
+      if (tag === "STYLE") {
+        el.textContent = sanitizeCssText(node.textContent || "");
+        return el;
+      }
+      const cls = node.getAttribute("class");
+      if (cls) {
+        const safeCls = cls.replace(/[^a-zA-Z0-9 _-]/g, "").trim();
+        if (safeCls) el.setAttribute("class", safeCls);
+      }
+      const st = node.getAttribute("style");
+      if (st) {
+        const safeSt = sanitizeCssText(st).trim();
+        if (safeSt) el.setAttribute("style", safeSt);
+      }
+      Array.from(node.childNodes || []).forEach(function (child) {
+        const cleaned = cleanNode(child, outDoc);
+        if (cleaned) el.appendChild(cleaned);
+      });
+      return el;
+    }
+
+    const outDoc = document.implementation.createHTMLDocument("");
+    const wrap = outDoc.createElement("div");
+    Array.from((doc.head && doc.head.childNodes) || []).forEach(function (child) {
+      if (child.tagName && child.tagName.toUpperCase() === "STYLE") {
+        const cleaned = cleanNode(child, outDoc);
+        if (cleaned) wrap.appendChild(cleaned);
+      }
+    });
+    Array.from((doc.body && doc.body.childNodes) || []).forEach(function (child) {
+      const cleaned = cleanNode(child, outDoc);
+      if (cleaned) wrap.appendChild(cleaned);
+    });
+    return wrap.innerHTML;
+  }
+
+  function buildGhosttySrcdoc(sanitizedHtml) {
+    return (
+      "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
+      "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">" +
+      "<style>" +
+      ":root{" +
+        "--vt-palette-0:#1d1f21;--vt-palette-1:#f87171;--vt-palette-2:#34d399;--vt-palette-3:#fbbf24;" +
+        "--vt-palette-4:#60a5fa;--vt-palette-5:#c084fc;--vt-palette-6:#22d3ee;--vt-palette-7:#e2e8f0;" +
+        "--vt-palette-8:#64748b;--vt-palette-9:#fca5a5;--vt-palette-10:#6ee7b7;--vt-palette-11:#fde68a;" +
+        "--vt-palette-12:#93c5fd;--vt-palette-13:#d8b4fe;--vt-palette-14:#67e8f9;--vt-palette-15:#f8fafc;" +
+      "}" +
+      "*{box-sizing:border-box;}" +
+      "html,body{margin:0;padding:12px 14px;background:#090c14;color:#e2e8f0;" +
+      "font-family:'JetBrains Mono','SF Mono','Fira Code',ui-monospace,Menlo,monospace;" +
+      "font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;}" +
+      "pre,code{margin:0;font-family:inherit;white-space:pre-wrap;}" +
+      "</style></head><body>" + sanitizedHtml + "</body></html>"
+    );
+  }
+
+  function registerGhosttyViewer(agentScan) {
+    if (ghosttyViewerStore.size > 48) {
+      const firstKey = ghosttyViewerStore.keys().next().value;
+      if (firstKey) ghosttyViewerStore.delete(firstKey);
+    }
+    ghosttyViewerSeq += 1;
+    const id = "gv-" + ghosttyViewerSeq;
+    const html = String((agentScan && agentScan.terminal_html) || "");
+    const plain = String((agentScan && agentScan.terminal_plain) || "");
+    ghosttyViewerStore.set(id, { html: html, plain: plain });
+    return id;
+  }
+
+  function renderGhosttyTerminalCard(agentScan) {
+    if (!agentScan) return "";
+    const htmlStr = String(agentScan.terminal_html || "");
+    const plainStr = String(agentScan.terminal_plain || "");
+    if (!htmlStr && !plainStr) return "";
+
+    const viewerId = registerGhosttyViewer(agentScan);
+    const hasHtml = Boolean(htmlStr.trim());
+    const hasPlain = Boolean(plainStr.trim());
+    const initialMode = hasHtml ? "html" : "plain";
+    const metaParts = ["libghostty-vt"];
+    if (agentScan.harness_id) metaParts.push(agentScan.harness_id);
+    if (agentScan.duration_ms) metaParts.push(agentScan.duration_ms + "ms");
+
+    return (
+      '<div class="ghostty-terminal-card" data-ghostty-viewer="' + escapeHtml(viewerId) + '">' +
+        '<div class="ghostty-titlebar">' +
+          '<div class="ghostty-title-left">' +
+            '<span class="ghostty-dots" aria-hidden="true">' +
+              '<span class="ghostty-dot ghostty-dot-red"></span>' +
+              '<span class="ghostty-dot ghostty-dot-yellow"></span>' +
+              '<span class="ghostty-dot ghostty-dot-green"></span>' +
+            "</span>" +
+            '<span class="ghostty-title-text">' + escapeHtml(metaParts.join(" · ")) + "</span>" +
+          "</div>" +
+          '<div class="ghostty-mode-tabs">' +
+            '<button type="button" class="ghostty-tab-btn' + (initialMode === "html" ? " active" : "") + '" data-gv-mode="html"' + (hasHtml ? "" : " disabled") + ">Styled Ghostty HTML</button>" +
+            '<button type="button" class="ghostty-tab-btn' + (initialMode === "plain" ? " active" : "") + '" data-gv-mode="plain"' + (hasPlain ? "" : " disabled") + ">Plain Text</button>" +
+            '<button type="button" class="ghostty-tab-btn" data-gv-copy="1">Copy</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="ghostty-body">' +
+          '<iframe class="ghostty-iframe" sandbox="" title="Ghostty PTY Transcript" style="display:' + (initialMode === "html" ? "block" : "none") + ';"></iframe>' +
+          '<pre class="ghostty-plain-pre" style="display:' + (initialMode === "plain" ? "block" : "none") + ';">' + escapeHtml(plainStr || "(no plain text transcript)") + "</pre>" +
+        "</div>" +
+      "</div>"
+    );
+  }
+
+  function hydrateGhosttyViewers(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("[data-ghostty-viewer]").forEach(function (card) {
+      const id = card.getAttribute("data-ghostty-viewer");
+      const entry = ghosttyViewerStore.get(id);
+      if (!entry) return;
+
+      const iframe = card.querySelector(".ghostty-iframe");
+      const pre = card.querySelector(".ghostty-plain-pre");
+      if (iframe && entry.html && !iframe.dataset.hydrated) {
+        iframe.srcdoc = buildGhosttySrcdoc(sanitizeGhosttyHtml(entry.html));
+        iframe.dataset.hydrated = "1";
+      }
+
+      card.querySelectorAll("[data-gv-mode]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const mode = btn.getAttribute("data-gv-mode");
+          card.querySelectorAll("[data-gv-mode]").forEach(function (b) {
+            b.classList.toggle("active", b === btn);
+          });
+          if (iframe) iframe.style.display = mode === "html" ? "block" : "none";
+          if (pre) pre.style.display = mode === "plain" ? "block" : "none";
+        });
+      });
+
+      const copyBtn = card.querySelector("[data-gv-copy]");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", function () {
+          copyText(entry.plain || entry.html, "Ghostty transcript");
+        });
+      }
+    });
+  }
+
+  function deriveStaticScannerStatus(report, findings) {
+    const nonAgent = findings.filter(function (f) {
+      return !String(f.rule_id || "").toUpperCase().startsWith("AGENT_");
+    });
+    const hasCriticalOrHigh = nonAgent.some(function (f) {
+      const sev = String(f.severity || "").toLowerCase();
+      return sev === "critical" || sev === "high";
+    });
+    if (hasCriticalOrHigh) return "fail";
+    const hasMed = nonAgent.some(function (f) {
+      return String(f.severity || "").toLowerCase() === "medium";
+    });
+    if (hasMed) return "warn";
+    if (!report.agent_scan && report.status) return String(report.status).toLowerCase();
+    return "pass";
+  }
+
+  function agentStatusBadgeInfo(agentScan) {
+    if (!agentScan) {
+      return { cls: "badge-subtle", label: "SKIPPED" };
+    }
+    const st = String(agentScan.status || "skipped_no_agent").toLowerCase();
+    switch (st) {
+      case "pass": return { cls: "badge-pass", label: "PASS" };
+      case "warn": return { cls: "badge-warn", label: "WARN" };
+      case "fail": return { cls: "badge-fail", label: "FAIL" };
+      case "error": return { cls: "badge-warn", label: "ERROR" };
+      case "skipped_no_agent": return { cls: "badge-subtle", label: "SKIPPED (NO AGENT)" };
+      default: return { cls: "badge-subtle", label: st.toUpperCase() };
+    }
+  }
+
+  function mergeValidationFindings(report) {
+    const out = [];
+    const seen = new Set();
+    const lists = [
+      Array.isArray(report.findings) ? report.findings : [],
+      report.agent_scan && Array.isArray(report.agent_scan.findings) ? report.agent_scan.findings : []
+    ];
+    lists.forEach(function (list) {
+      list.forEach(function (f) {
+        const key = [f.rule_id || "", f.file || "", f.line || 0, f.title || "", f.message || ""].join("|");
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(f);
+        }
+      });
+    });
+    return out;
+  }
+
   function renderValidationFindingsHtml(report) {
     if (!report) return '<p style="margin:0;color:var(--text-secondary);">No validation report available yet. Run a security scan.</p>';
     const status = String(report.status || "pending").toLowerCase();
     const score = Number(report.risk_score || 0);
     const barColor = status === "fail" ? "var(--fail-fg)" : (status === "warn" ? "var(--warn-fg)" : "var(--pass-fg)");
-    const findings = Array.isArray(report.findings) ? report.findings : [];
+    const findings = mergeValidationFindings(report);
+    const staticStatus = deriveStaticScannerStatus(report, findings);
+    const staticCount = findings.filter(function (f) {
+      return !String(f.rule_id || "").toUpperCase().startsWith("AGENT_");
+    }).length;
+
+    const agentScan = report.agent_scan || null;
+    const agentBadge = agentStatusBadgeInfo(agentScan);
+    const agentDuration = agentScan && agentScan.duration_ms ? (agentScan.duration_ms + "ms") : "—";
+    const agentHarness = agentScan && agentScan.harness_id ? agentScan.harness_id : "none";
+    const agentSummary = agentScan && agentScan.summary
+      ? agentScan.summary
+      : (agentScan ? "Agent harness scan completed." : "Agent harness scan was skipped or not yet executed.");
+
+    const dualScanHtml =
+      '<div class="dual-scan-grid">' +
+        '<div class="scanner-card">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:13px;">Static Scanner</strong>' +
+            '<span class="m3-badge ' + statusBadgeClass(staticStatus) + '">' + escapeHtml(staticStatus.toUpperCase()) + "</span>" +
+          "</div>" +
+          '<div class="tags-row">' +
+            '<span class="m3-badge badge-subtle">' + escapeHtml(report.checked_rules || 0) + " rules checked</span>" +
+            '<span class="m3-badge badge-subtle">' + escapeHtml(staticCount) + " finding(s)</span>" +
+          "</div>" +
+          '<div style="font-size:12px;color:var(--text-secondary);">Zero-dependency deterministic rule engine across SKILL.md &amp; auxiliary scripts.</div>' +
+        "</div>" +
+        '<div class="scanner-card">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:13px;">Agent Harness Scanner (Ghostty PTY)</strong>' +
+            '<span class="m3-badge ' + agentBadge.cls + '">' + escapeHtml(agentBadge.label) + "</span>" +
+          "</div>" +
+          '<div class="tags-row">' +
+            '<span class="m3-badge badge-primary mono">harness: ' + escapeHtml(agentHarness) + "</span>" +
+            '<span class="m3-badge badge-subtle mono">' + escapeHtml(agentDuration) + "</span>" +
+            (agentScan && agentScan.risk_score !== undefined ? '<span class="m3-badge badge-subtle">risk ' + escapeHtml(agentScan.risk_score) + "/100</span>" : "") +
+          "</div>" +
+          '<div style="font-size:12px;color:var(--text-secondary);">' + escapeHtml(agentSummary) + "</div>" +
+          (agentScan && agentScan.command ? '<div class="code-preview" title="' + escapeHtml(agentScan.command) + '">' + escapeHtml(agentScan.command) + "</div>" : "") +
+        "</div>" +
+      "</div>";
+
+    const terminalViewerHtml = renderGhosttyTerminalCard(agentScan);
 
     const findingsHtml = findings.length
       ? findings.map(function (f) {
@@ -1390,13 +1983,15 @@
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
           '<div style="display:flex;align-items:center;gap:8px;">' +
             '<span class="m3-badge ' + statusBadgeClass(status) + '">' + escapeHtml(status.toUpperCase()) + "</span>" +
-            '<strong>Risk Score: ' + escapeHtml(score) + "/100</strong>" +
+            '<strong>Combined Risk Score: ' + escapeHtml(score) + "/100</strong>" +
           "</div>" +
           '<span style="font-size:12px;color:var(--text-muted);">Checked ' + escapeHtml(report.checked_rules || 0) + " rules &middot; " + escapeHtml(formatTime(report.scanned_at)) + "</span>" +
         "</div>" +
         '<div class="risk-meter-track"><div class="risk-meter-fill" style="width:' + Math.min(100, Math.max(0, score)) + "%;background:" + barColor + ';"></div></div>' +
         (report.summary ? '<p style="margin:2px 0 0;font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(report.summary) + "</p>" : "") +
       "</div>" +
+      dualScanHtml +
+      terminalViewerHtml +
       findingsHtml
     );
   }
@@ -1417,6 +2012,13 @@
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
           '<div class="mono" style="font-size:12px;color:var(--text-muted);">Slug: ' + escapeHtml(currentSkill.slug) + " &middot; SHA256: " + escapeHtml(currentSkill.sha256 || "—") + "</div>" +
         "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:12.5px;font-weight:700;">Skip Agent Harness Scan on Re-Scan</div>' +
+            '<div style="font-size:11px;color:var(--text-muted);">Off by default — runs Dual Scan (Static + Agent Harness via libghostty PTY).</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="rescan-skip-agent" type="checkbox"><span class="m3-switch-track"></span></label>' +
+        "</div>" +
         renderValidationFindingsHtml(report)
       );
     }
@@ -1430,12 +2032,20 @@
       '<button type="button" class="m3-btn m3-btn-filled" id="report-deploy-btn"' + (canDeploy ? "" : " disabled title='Blocked due to fail status'") + ">Deploy to Harness</button>",
       { wide: true }
     );
+    const bodyEl = root.querySelector("#sec-report-body");
+    hydrateGhosttyViewers(bodyEl);
 
     root.querySelector("#rescan-skill-btn").addEventListener("click", async function () {
       const btn = this;
+      const skipEl = root.querySelector("#rescan-skip-agent");
+      const skipAgent = skipEl ? Boolean(skipEl.checked) : false;
       btn.disabled = true;
+      btn.textContent = skipAgent ? "Running Static Scan..." : "Running Dual Scan...";
       try {
-        const res = await apiFetch("/api/v1/skills/" + encodeURIComponent(currentSkill.slug) + "/revalidate", { method: "POST" });
+        const res = await apiFetch("/api/v1/skills/" + encodeURIComponent(currentSkill.slug) + "/revalidate", {
+          method: "POST",
+          body: { skip_agent_scan: skipAgent }
+        });
         if (res && res.slug) {
           currentSkill = res;
         } else if (res && res.status) {
@@ -1445,7 +2055,10 @@
             validation: res
           });
         }
-        root.querySelector("#sec-report-body").innerHTML = buildContent();
+        bodyEl.innerHTML = buildContent();
+        const newSkipEl = root.querySelector("#rescan-skip-agent");
+        if (newSkipEl) newSkipEl.checked = skipAgent;
+        hydrateGhosttyViewers(bodyEl);
         const deployBtn = root.querySelector("#report-deploy-btn");
         if (deployBtn) deployBtn.disabled = String(currentSkill.validation_status || "").toLowerCase() === "fail";
         showToast("Re-scanned skill: " + String(currentSkill.validation_status || "").toUpperCase(), currentSkill.validation_status === "fail" ? "fail" : "pass");
@@ -1454,6 +2067,7 @@
         showToast(err.message, "fail");
       } finally {
         btn.disabled = false;
+        btn.textContent = "Re-Run Security Scan";
       }
     });
 
@@ -1540,6 +2154,14 @@
           '<label class="m3-switch"><input id="skill-shareable" type="checkbox"' + (s.shareable !== false ? " checked" : "") + '><span class="m3-switch-track"></span></label>' +
         "</div>" +
 
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Skip Agent Harness Scan</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Off by default — runs Dual Scan (Static Rules + local Agent CLI inside libghostty PTY). Enable for fast static-only scan.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="skill-skip-agent-scan" type="checkbox"><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+
         '<div id="prescan-output" style="display:none;flex-direction:column;gap:10px;"></div>' +
       "</div>";
 
@@ -1598,7 +2220,8 @@
         content: root.querySelector("#skill-content").value,
         files: files,
         tags: root.querySelector("#skill-tags").value.split(",").map(function (t) { return t.trim(); }).filter(Boolean),
-        shareable: root.querySelector("#skill-shareable").checked
+        shareable: root.querySelector("#skill-shareable").checked,
+        skip_agent_scan: Boolean(root.querySelector("#skill-skip-agent-scan").checked)
       };
     }
 
@@ -1606,17 +2229,20 @@
       const btn = this;
       const payload = collectPayload(true);
       btn.disabled = true;
+      btn.textContent = payload.skip_agent_scan ? "Scanning..." : "Dual Scanning...";
       try {
         const res = await apiFetch("/api/v1/skills/validate", { method: "POST", body: payload });
         const report = res.report || res.validation || res;
         const out = root.querySelector("#prescan-output");
         out.style.display = "flex";
         out.innerHTML = renderValidationFindingsHtml(report);
+        hydrateGhosttyViewers(out);
         showToast("Pre-scan result: " + String(report.status || "done").toUpperCase() + " (Risk " + (report.risk_score || 0) + "/100)", report.status === "fail" ? "fail" : (report.status === "warn" ? "warn" : "pass"));
       } catch (err) {
         showToast(err.message, "fail");
       } finally {
         btn.disabled = false;
+        btn.textContent = "Security Pre-Scan";
       }
     });
 
@@ -1628,6 +2254,7 @@
         return;
       }
       btn.disabled = true;
+      btn.textContent = payload.skip_agent_scan ? "Saving..." : "Scanning & Saving...";
       try {
         if (isEdit) {
           await apiFetch("/api/v1/skills/" + encodeURIComponent(s.slug), { method: "PUT", body: payload });
@@ -1641,12 +2268,1469 @@
       } catch (err) {
         showToast(err.message, "fail");
         btn.disabled = false;
+        btn.textContent = isEdit ? "Save & Validate" : "Create & Validate";
       }
     });
   }
 
   // =========================================================================
-  // View 4: Agent Harnesses & Installations
+  // View 4: Agent Roles & Personas
+  // =========================================================================
+
+  function parseListInput(text) {
+    const out = [];
+    const seen = new Set();
+    String(text || "").split(/[,\r\n]+/).forEach(function (part) {
+      const val = part.trim();
+      if (val && !seen.has(val)) {
+        seen.add(val);
+        out.push(val);
+      }
+    });
+    return out;
+  }
+
+  function formatScorePill(score) {
+    const n = Number(score || 0);
+    const cls = n >= 0.75 ? "badge-pass" : (n >= 0.45 ? "badge-secondary" : "badge-subtle");
+    return '<span class="m3-badge score-pill ' + cls + '">' + escapeHtml(n.toFixed(2)) + "</span>";
+  }
+
+  function renderRolesView() {
+    const q = state.filters.roleQuery.trim().toLowerCase();
+    const shareOnly = Boolean(state.filters.roleShareableOnly);
+    const semActive = Boolean(state.filters.roleSemanticActive && Array.isArray(state.filters.roleSemanticHits));
+    const scoreMap = new Map();
+
+    let displayRoles = state.roles.slice();
+    if (semActive) {
+      const roleBySlug = new Map();
+      state.roles.forEach(function (r) { roleBySlug.set(r.slug, r); });
+      const ordered = [];
+      state.filters.roleSemanticHits.forEach(function (hit) {
+        scoreMap.set(hit.slug, hit.score);
+        const full = roleBySlug.get(hit.slug);
+        if (full) {
+          ordered.push(full);
+        } else {
+          ordered.push({
+            slug: hit.slug,
+            name: hit.name || hit.slug,
+            description: hit.description || "",
+            tags: hit.tags || [],
+            shareable: true
+          });
+        }
+      });
+      displayRoles = ordered;
+    }
+
+    const filtered = displayRoles.filter(function (r) {
+      if (shareOnly && !r.shareable) return false;
+      if (semActive) return true;
+      if (!q) return true;
+      const hay = [
+        r.slug, r.name, r.description, r.system_prompt, r.default_harness,
+        Array.isArray(r.capabilities) ? r.capabilities.join(" ") : "",
+        Array.isArray(r.recommended_skills) ? r.recommended_skills.join(" ") : "",
+        Array.isArray(r.recommended_mcps) ? r.recommended_mcps.join(" ") : "",
+        Array.isArray(r.tags) ? r.tags.join(" ") : ""
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    const cards = filtered.map(function (r) {
+      const caps = (Array.isArray(r.capabilities) ? r.capabilities : []).map(function (c) {
+        return '<span class="m3-badge badge-primary">' + escapeHtml(c) + "</span>";
+      }).join("");
+      const recSkills = (Array.isArray(r.recommended_skills) ? r.recommended_skills : []).map(function (s) {
+        return '<span class="m3-badge badge-secondary mono">skill:' + escapeHtml(s) + "</span>";
+      }).join("");
+      const recMCPs = (Array.isArray(r.recommended_mcps) ? r.recommended_mcps : []).map(function (m) {
+        return '<span class="m3-badge badge-tertiary mono">mcp:' + escapeHtml(m) + "</span>";
+      }).join("");
+      const tags = (Array.isArray(r.tags) ? r.tags : []).map(function (t) {
+        return '<span class="m3-badge badge-subtle">#' + escapeHtml(t) + "</span>";
+      }).join("");
+      const hasScore = scoreMap.has(r.slug);
+
+      return (
+        '<article class="item-card glass-surface">' +
+          '<div class="card-head">' +
+            '<div style="min-width:0;">' +
+              '<h3 class="card-title">' + escapeHtml(r.name || r.slug) + "</h3>" +
+              '<div class="card-slug">' + escapeHtml(r.slug) + "</div>" +
+            "</div>" +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' +
+              (hasScore ? formatScorePill(scoreMap.get(r.slug)) : "") +
+              (r.default_harness ? '<span class="m3-badge badge-primary mono">' + escapeHtml(r.default_harness) + "</span>" : "") +
+            "</div>" +
+          "</div>" +
+          '<p class="card-desc">' + escapeHtml(r.description || "No role description provided.") + "</p>" +
+          (r.system_prompt ? '<div class="code-preview" title="' + escapeHtml(r.system_prompt) + '">' + escapeHtml(r.system_prompt) + "</div>" : "") +
+          '<div class="tags-row">' +
+            '<span class="m3-badge ' + (r.shareable ? "badge-pass" : "badge-subtle") + '">' + (r.shareable ? "Shareable" : "Local Only") + "</span>" +
+            caps + recSkills + recMCPs + tags +
+          "</div>" +
+          '<div class="card-actions">' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-action="bootstrap-role" data-slug="' + escapeHtml(r.slug) + '">Bootstrap</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" data-action="edit-role" data-slug="' + escapeHtml(r.slug) + '">Edit</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-action="delete-role" data-slug="' + escapeHtml(r.slug) + '">Delete</button>' +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    const semMeta = state.filters.roleSemanticMeta;
+
+    return (
+      '<section class="view-header glass-surface">' +
+        '<div>' +
+          '<h1 class="view-title">Agent Roles &amp; Personas</h1>' +
+          '<p class="view-subtitle">Curate reusable role personas with system prompts, capabilities, default harness targets, and recommended skills/MCPs.</p>' +
+        "</div>" +
+        '<button type="button" class="m3-btn m3-btn-filled" id="btn-new-role">+ Add Role</button>' +
+      "</section>" +
+
+      '<section class="panel glass-surface filter-bar">' +
+        '<div style="display:flex;align-items:center;gap:8px;flex:1;min-width:260px;flex-wrap:wrap;">' +
+          '<div class="search-box" style="max-width:460px;">' +
+            '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+            '<input type="search" id="role-search-input" class="m3-input" placeholder="Filter roles locally or run semantic search..." value="' + escapeHtml(state.filters.roleQuery) + '">' +
+          "</div>" +
+          '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" id="role-semantic-btn">Semantic Filter</button>' +
+          (semActive ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="role-semantic-clear-btn">Clear Semantic</button>' : "") +
+        "</div>" +
+        '<div class="chip-group">' +
+          (semActive && semMeta ? '<span class="m3-badge badge-secondary">' + escapeHtml(semMeta.provider || "local") + (semMeta.model ? " · " + escapeHtml(semMeta.model) : "") + "</span>" : "") +
+          '<button type="button" class="m3-filter-chip' + (!shareOnly ? " active" : "") + '" id="role-filter-all">All Roles</button>' +
+          '<button type="button" class="m3-filter-chip' + (shareOnly ? " active" : "") + '" id="role-filter-shareable">Shareable Only</button>' +
+        "</div>" +
+      "</section>" +
+
+      (cards
+        ? '<section class="cards-grid">' + cards + "</section>"
+        : '<section class="empty-state glass-surface"><strong>No roles match your filter</strong><span>Create a role persona to bind system prompts, capabilities, skills, and MCP servers together.</span></section>')
+    );
+  }
+
+  function bindRolesEvents() {
+    const newBtn = document.getElementById("btn-new-role");
+    if (newBtn) newBtn.addEventListener("click", function () { openRoleDialog(null); });
+
+    const search = document.getElementById("role-search-input");
+    if (search) {
+      search.addEventListener("input", function () {
+        state.filters.roleQuery = this.value;
+        if (!this.value.trim()) {
+          state.filters.roleSemanticActive = false;
+          state.filters.roleSemanticHits = null;
+        }
+        if (!state.filters.roleSemanticActive) {
+          renderActiveView();
+          const el = document.getElementById("role-search-input");
+          if (el) {
+            el.focus();
+            el.setSelectionRange(el.value.length, el.value.length);
+          }
+        }
+      });
+      search.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" && this.value.trim()) {
+          ev.preventDefault();
+          runRoleSemanticFilter();
+        }
+      });
+    }
+
+    const semBtn = document.getElementById("role-semantic-btn");
+    if (semBtn) semBtn.addEventListener("click", runRoleSemanticFilter);
+
+    const semClear = document.getElementById("role-semantic-clear-btn");
+    if (semClear) {
+      semClear.addEventListener("click", function () {
+        state.filters.roleSemanticActive = false;
+        state.filters.roleSemanticHits = null;
+        state.filters.roleSemanticMeta = null;
+        renderActiveView();
+      });
+    }
+
+    const allChip = document.getElementById("role-filter-all");
+    if (allChip) {
+      allChip.addEventListener("click", function () {
+        state.filters.roleShareableOnly = false;
+        renderActiveView();
+      });
+    }
+    const shareChip = document.getElementById("role-filter-shareable");
+    if (shareChip) {
+      shareChip.addEventListener("click", function () {
+        state.filters.roleShareableOnly = true;
+        renderActiveView();
+      });
+    }
+
+    document.querySelectorAll("[data-action='bootstrap-role']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.memoriesHub.bootstrapRoleSlug = btn.getAttribute("data-slug");
+        state.memoriesHub.tab = "bootstrap";
+        navigateTo("memories");
+      });
+    });
+
+    document.querySelectorAll("[data-action='edit-role']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const r = state.roles.find(function (x) { return x.slug === btn.getAttribute("data-slug"); });
+        if (r) openRoleDialog(r);
+      });
+    });
+
+    document.querySelectorAll("[data-action='delete-role']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const slug = btn.getAttribute("data-slug");
+        confirmAction(
+          "Delete Role",
+          'Delete role persona "' + slug + '" from the catalogue?',
+          "Delete Role",
+          async function () {
+            await apiFetch("/api/v1/roles/" + encodeURIComponent(slug), { method: "DELETE" });
+            showToast('Deleted role "' + slug + '"', "pass");
+            await refreshCurrentView();
+          }
+        );
+      });
+    });
+  }
+
+  async function runRoleSemanticFilter() {
+    const q = state.filters.roleQuery.trim();
+    if (!q) {
+      state.filters.roleSemanticActive = false;
+      state.filters.roleSemanticHits = null;
+      renderActiveView();
+      return;
+    }
+    const btn = document.getElementById("role-semantic-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/discover", {
+        method: "POST",
+        body: { query: q, types: ["role"], limit: 25 }
+      });
+      const hits = unwrapList(res && res.roles ? res.roles : res, ["roles", "hits", "items"]);
+      state.filters.roleSemanticActive = true;
+      state.filters.roleSemanticHits = hits;
+      state.filters.roleSemanticMeta = {
+        provider: (res && res.provider) || "local",
+        model: (res && res.model) || ""
+      };
+      renderActiveView();
+    } catch (err) {
+      showToast("Semantic role filter failed: " + err.message, "fail");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openRoleDialog(existing) {
+    const isEdit = Boolean(existing);
+    const r = existing || {
+      slug: "",
+      name: "",
+      description: "",
+      system_prompt: "",
+      capabilities: [],
+      recommended_skills: [],
+      recommended_mcps: [],
+      default_harness: "",
+      tags: [],
+      shareable: true
+    };
+    const harnesses = state.harnesses.length ? state.harnesses : FALLBACK_HARNESSES;
+    const harnessOptions = ['<option value="">Any / Unspecified</option>'].concat(
+      harnesses.map(function (h) {
+        const sel = h.id === r.default_harness ? " selected" : "";
+        return '<option value="' + escapeHtml(h.id) + '"' + sel + ">" + escapeHtml(h.name + " (" + h.id + ")") + "</option>";
+      })
+    ).join("");
+
+    const skillQuickPicks = state.skills.slice(0, 12).map(function (s) {
+      const selected = (r.recommended_skills || []).includes(s.slug);
+      return '<button type="button" class="quick-pick-chip' + (selected ? " selected" : "") + '" data-pick-target="role-rec-skills" data-pick-slug="' + escapeHtml(s.slug) + '">' + escapeHtml(s.slug) + "</button>";
+    }).join("");
+
+    const mcpQuickPicks = state.mcps.slice(0, 12).map(function (m) {
+      const selected = (r.recommended_mcps || []).includes(m.slug);
+      return '<button type="button" class="quick-pick-chip' + (selected ? " selected" : "") + '" data-pick-target="role-rec-mcps" data-pick-slug="' + escapeHtml(m.slug) + '">' + escapeHtml(m.slug) + "</button>";
+    }).join("");
+
+    const body =
+      '<form id="role-form" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="role-name">Role Name *</label>' +
+            '<input id="role-name" class="m3-input" placeholder="e.g. Security Auditor" value="' + escapeHtml(r.name || "") + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="role-slug">Slug *</label>' +
+            '<input id="role-slug" class="m3-input mono" ' + (isEdit ? "readonly" : "") + ' placeholder="security-auditor" value="' + escapeHtml(r.slug || "") + '">' +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="role-harness">Default Harness</label>' +
+            '<select id="role-harness" class="m3-select">' + harnessOptions + "</select>" +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="role-tags">Tags (comma-separated)</label>' +
+            '<input id="role-tags" class="m3-input" placeholder="security, review, go" value="' + escapeHtml((r.tags || []).join(", ")) + '">' +
+          "</div>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="role-desc">Description</label>' +
+          '<input id="role-desc" class="m3-input" placeholder="Persona responsibilities and focus areas" value="' + escapeHtml(r.description || "") + '">' +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="role-system-prompt">System Prompt</label>' +
+          '<textarea id="role-system-prompt" class="m3-textarea mono" style="min-height:110px;" placeholder="You are a rigorous security reviewer...">' + escapeHtml(r.system_prompt || "") + "</textarea>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="role-capabilities">Capabilities (comma-separated)</label>' +
+          '<input id="role-capabilities" class="m3-input" placeholder="static-analysis, threat-modeling, code-review" value="' + escapeHtml((r.capabilities || []).join(", ")) + '">' +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="role-rec-skills">Recommended Skills (slugs)</label>' +
+            '<input id="role-rec-skills" class="m3-input mono" placeholder="git-precheck, go-reviewer" value="' + escapeHtml((r.recommended_skills || []).join(", ")) + '">' +
+            (skillQuickPicks ? '<div class="quick-pick-chips">' + skillQuickPicks + "</div>" : "") +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="role-rec-mcps">Recommended MCPs (slugs)</label>' +
+            '<input id="role-rec-mcps" class="m3-input mono" placeholder="context7-docs, surreal-kb" value="' + escapeHtml((r.recommended_mcps || []).join(", ")) + '">' +
+            (mcpQuickPicks ? '<div class="quick-pick-chips">' + mcpQuickPicks + "</div>" : "") +
+          "</div>" +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Shareable with Network Peers</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Include this role persona in peer sync bundles.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="role-shareable" type="checkbox"' + (r.shareable !== false ? " checked" : "") + '><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+      "</form>";
+
+    const footer =
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Cancel</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="role-save-btn">' + (isEdit ? "Save Role" : "Create Role") + "</button>";
+
+    const root = openModal(isEdit ? "Edit Role" : "Add Agent Role", body, footer, { wide: true });
+    const nameEl = root.querySelector("#role-name");
+    const slugEl = root.querySelector("#role-slug");
+
+    if (!isEdit) {
+      nameEl.addEventListener("input", function () {
+        if (!slugEl.dataset.touched) slugEl.value = normalizeSlug(nameEl.value);
+      });
+      slugEl.addEventListener("input", function () {
+        slugEl.dataset.touched = "1";
+      });
+    }
+
+    root.querySelectorAll("[data-pick-target]").forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        const targetEl = root.querySelector("#" + chip.getAttribute("data-pick-target"));
+        const slug = chip.getAttribute("data-pick-slug");
+        if (!targetEl || !slug) return;
+        const current = parseListInput(targetEl.value);
+        const idx = current.indexOf(slug);
+        if (idx >= 0) {
+          current.splice(idx, 1);
+          chip.classList.remove("selected");
+        } else {
+          current.push(slug);
+          chip.classList.add("selected");
+        }
+        targetEl.value = current.join(", ");
+      });
+    });
+
+    root.querySelector("#role-save-btn").addEventListener("click", async function () {
+      const btn = this;
+      const payload = {
+        slug: normalizeSlug(slugEl.value || nameEl.value),
+        name: nameEl.value.trim(),
+        description: root.querySelector("#role-desc").value.trim(),
+        system_prompt: root.querySelector("#role-system-prompt").value,
+        capabilities: parseListInput(root.querySelector("#role-capabilities").value),
+        recommended_skills: parseListInput(root.querySelector("#role-rec-skills").value),
+        recommended_mcps: parseListInput(root.querySelector("#role-rec-mcps").value),
+        default_harness: root.querySelector("#role-harness").value,
+        tags: parseListInput(root.querySelector("#role-tags").value),
+        shareable: root.querySelector("#role-shareable").checked
+      };
+      if (!payload.name || !payload.slug) {
+        showToast("Role name and slug are required", "warn");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        if (isEdit) {
+          await apiFetch("/api/v1/roles/" + encodeURIComponent(r.slug), { method: "PUT", body: payload });
+          showToast('Updated role "' + payload.slug + '"', "pass");
+        } else {
+          await apiFetch("/api/v1/roles", { method: "POST", body: payload });
+          showToast('Created role "' + payload.slug + '"', "pass");
+        }
+        closeModal();
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // =========================================================================
+  // View 5: Memory & Context Hub (Semantic Discovery, Recall, Graph, Bootstrap)
+  // =========================================================================
+
+  function kindBadgeClass(kind) {
+    switch (String(kind || "").toLowerCase()) {
+      case "decision":
+      case "architecture": return "badge-primary";
+      case "convention":
+      case "preference": return "badge-secondary";
+      case "gotcha": return "badge-warn";
+      default: return "badge-subtle";
+    }
+  }
+
+  function formatBootstrapMarkdown(ctx) {
+    if (!ctx) return "";
+    const lines = [
+      "# MCP PITA Agent Context Bootstrap",
+      ""
+    ];
+    if (ctx.project_path) lines.push("- **Project Path:** `" + ctx.project_path + "`");
+    if (ctx.task) lines.push("- **Task:** " + ctx.task);
+    if (ctx.role_slug) lines.push("- **Role Slug:** `" + ctx.role_slug + "`");
+    if (Array.isArray(ctx.detected_harnesses) && ctx.detected_harnesses.length) {
+      lines.push("- **Detected Harnesses:** " + ctx.detected_harnesses.map(function (h) { return "`" + h + "`"; }).join(", "));
+    }
+    if (ctx.generated_at) lines.push("- **Generated At:** " + ctx.generated_at);
+
+    const roles = Array.isArray(ctx.recommended_roles) ? ctx.recommended_roles : [];
+    if (roles.length) {
+      lines.push("", "## Recommended Role Personas", "");
+      roles.forEach(function (r) {
+        lines.push("### " + (r.name || r.slug) + " (`" + r.slug + "`)");
+        if (r.description) lines.push(r.description);
+        if (r.system_prompt) {
+          lines.push("", "**System Prompt:**", "```", r.system_prompt, "```");
+        }
+        if (Array.isArray(r.capabilities) && r.capabilities.length) {
+          lines.push("- **Capabilities:** " + r.capabilities.join(", "));
+        }
+        if (Array.isArray(r.recommended_skills) && r.recommended_skills.length) {
+          lines.push("- **Recommended Skills:** " + r.recommended_skills.join(", "));
+        }
+        if (Array.isArray(r.recommended_mcps) && r.recommended_mcps.length) {
+          lines.push("- **Recommended MCPs:** " + r.recommended_mcps.join(", "));
+        }
+        lines.push("");
+      });
+    }
+
+    const mems = Array.isArray(ctx.memories) ? ctx.memories : [];
+    if (mems.length) {
+      lines.push("", "## Relevant Agent Memories (" + mems.length + ")", "");
+      mems.forEach(function (m) {
+        lines.push("- **[" + (m.kind || "fact") + " | " + (m.scope || "project") + "] " + (m.title || m.slug) + "** (`" + m.slug + "`)");
+        if (m.summary) lines.push("  - Summary: " + m.summary);
+        if (m.content) lines.push("  - Detail: " + m.content);
+      });
+    }
+
+    const rels = Array.isArray(ctx.relations) ? ctx.relations : [];
+    if (rels.length) {
+      lines.push("", "## Knowledge Graph Relations (" + rels.length + ")", "");
+      rels.forEach(function (rel) {
+        lines.push("- `" + rel.from_type + ":" + rel.from_slug + "` --[" + rel.relation + "]--> `" + rel.to_type + ":" + rel.to_slug + "`" + (rel.note ? " (" + rel.note + ")" : ""));
+      });
+    }
+
+    const skills = Array.isArray(ctx.validated_skills) ? ctx.validated_skills : [];
+    if (skills.length) {
+      lines.push("", "## Validated Skills (" + skills.length + ")", "");
+      skills.forEach(function (s) {
+        lines.push("- `" + s.slug + "` — " + (s.name || s.slug) + (s.description ? ": " + s.description : ""));
+      });
+    }
+
+    const mcps = Array.isArray(ctx.validated_mcps) ? ctx.validated_mcps : [];
+    if (mcps.length) {
+      lines.push("", "## Validated MCP Servers (" + mcps.length + ")", "");
+      mcps.forEach(function (m) {
+        lines.push("- `" + m.slug + "` (" + (m.transport || "stdio") + ") — " + (m.name || m.slug) + (m.description ? ": " + m.description : ""));
+      });
+    }
+
+    return lines.join("\n");
+  }
+
+  function renderDiscoverResultsHtml() {
+    const res = state.memoriesHub.discoverResult;
+    if (!res) return "";
+    const groups = [
+      { key: "mcps", title: "MCP Servers", items: Array.isArray(res.mcps) ? res.mcps : [], type: "mcp" },
+      { key: "skills", title: "Validated Skills", items: Array.isArray(res.skills) ? res.skills : [], type: "skill" },
+      { key: "roles", title: "Agent Roles", items: Array.isArray(res.roles) ? res.roles : [], type: "role" },
+      { key: "memories", title: "Agent Memories", items: Array.isArray(res.memories) ? res.memories : [], type: "memory" }
+    ];
+    const totalHits = groups.reduce(function (acc, g) { return acc + g.items.length; }, 0);
+
+    const groupsHtml = groups.filter(function (g) { return g.items.length > 0; }).map(function (g) {
+      const cards = g.items.map(function (hit) {
+        const iType = hit.item_type || g.type;
+        const tags = (Array.isArray(hit.tags) ? hit.tags : []).map(function (t) {
+          return '<span class="m3-badge badge-subtle">#' + escapeHtml(t) + "</span>";
+        }).join("");
+        return (
+          '<article class="item-card glass-surface">' +
+            '<div class="card-head">' +
+              '<div style="min-width:0;">' +
+                '<h3 class="card-title">' + escapeHtml(hit.name || hit.slug) + "</h3>" +
+                '<div class="card-slug">' + escapeHtml(iType + ":" + hit.slug) + "</div>" +
+              "</div>" +
+              formatScorePill(hit.score) +
+            "</div>" +
+            '<p class="card-desc">' + escapeHtml(hit.description || "Semantic match.") + "</p>" +
+            '<div class="tags-row">' +
+              '<span class="m3-badge badge-primary">' + escapeHtml(String(iType).toUpperCase()) + "</span>" +
+              (hit.kind ? '<span class="m3-badge ' + kindBadgeClass(hit.kind) + '">' + escapeHtml(hit.kind) + "</span>" : "") +
+              (hit.scope ? '<span class="m3-badge badge-secondary">' + escapeHtml(hit.scope) + "</span>" : "") +
+              tags +
+            "</div>" +
+            '<div class="card-actions">' +
+              '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-discover-open="' + escapeHtml(iType) + '" data-slug="' + escapeHtml(hit.slug) + '">Open</button>' +
+            "</div>" +
+          "</article>"
+        );
+      }).join("");
+      return (
+        '<div class="discover-group">' +
+          '<h3 class="discover-group-title">' + escapeHtml(g.title) + " (" + escapeHtml(g.items.length) + ")</h3>" +
+          '<div class="cards-grid">' + cards + "</div>" +
+        "</div>"
+      );
+    }).join("");
+
+    return (
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;">' +
+        '<div style="font-size:12.5px;color:var(--text-secondary);">Discovery for <code class="mono">' + escapeHtml(res.query || "") + "</code> &middot; <strong>" + escapeHtml(totalHits) + " match(es)</strong></div>" +
+        '<div style="display:flex;gap:6px;align-items:center;">' +
+          (res.provider ? '<span class="m3-badge badge-secondary">' + escapeHtml(res.provider) + (res.model ? " · " + escapeHtml(res.model) : "") + "</span>" : "") +
+          '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="discover-clear-btn">Clear</button>' +
+        "</div>" +
+      "</div>" +
+      (groupsHtml
+        ? '<div class="discover-groups">' + groupsHtml + "</div>"
+        : '<div class="finding-card"><strong>No semantic hits returned</strong><span style="font-size:12.5px;color:var(--text-secondary);">Try broader terms or add more MCPs, skills, roles, or memories first.</span></div>')
+    );
+  }
+
+  function renderMemoriesDiscoveryTab() {
+    const activeTypes = state.memoriesHub.discoverTypes;
+    const fKind = state.filters.memoryKind;
+    const fScope = state.filters.memoryScope;
+    const mQuery = state.filters.memoryQuery.trim().toLowerCase();
+    const useSearchResults = Array.isArray(state.filters.memorySearchResults);
+    const sourceList = useSearchResults ? state.filters.memorySearchResults : state.memories;
+
+    const filteredMemories = sourceList.filter(function (item) {
+      const k = String(item.kind || "").toLowerCase();
+      const sc = String(item.scope || "").toLowerCase();
+      if (fKind !== "all" && k !== fKind) return false;
+      if (fScope !== "all" && sc !== fScope) return false;
+      if (!useSearchResults && mQuery) {
+        const hay = [
+          item.slug, item.title, item.name, item.summary, item.content, item.description,
+          item.project_path, item.role_slug,
+          Array.isArray(item.tags) ? item.tags.join(" ") : ""
+        ].join(" ").toLowerCase();
+        return hay.includes(mQuery);
+      }
+      return true;
+    });
+
+    const memoryCards = filteredMemories.map(function (m) {
+      const full = state.memories.find(function (x) { return x.slug === m.slug; }) || m;
+      const title = full.title || m.name || m.slug;
+      const bodyPreview = full.summary || full.content || m.description || "No memory content.";
+      const tags = (Array.isArray(full.tags) ? full.tags : []).map(function (t) {
+        return '<span class="m3-badge badge-subtle">#' + escapeHtml(t) + "</span>";
+      }).join("");
+      const hasScore = m.score !== undefined && m.score !== null;
+
+      return (
+        '<article class="item-card glass-surface">' +
+          '<div class="card-head">' +
+            '<div style="min-width:0;">' +
+              '<h3 class="card-title">' + escapeHtml(title) + "</h3>" +
+              '<div class="card-slug">' + escapeHtml(m.slug) + "</div>" +
+            "</div>" +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' +
+              (hasScore ? formatScorePill(m.score) : "") +
+              '<span class="m3-badge ' + kindBadgeClass(full.kind || m.kind) + '">' + escapeHtml(String(full.kind || m.kind || "fact").toUpperCase()) + "</span>" +
+            "</div>" +
+          "</div>" +
+          '<p class="card-desc">' + escapeHtml(bodyPreview) + "</p>" +
+          '<div class="tags-row">' +
+            '<span class="m3-badge badge-secondary">' + escapeHtml(String(full.scope || m.scope || "global")) + "</span>" +
+            (full.importance !== undefined ? '<span class="m3-badge badge-subtle mono">imp ' + escapeHtml(Number(full.importance).toFixed(2)) + "</span>" : "") +
+            (full.confidence !== undefined ? '<span class="m3-badge badge-subtle mono">conf ' + escapeHtml(Number(full.confidence).toFixed(2)) + "</span>" : "") +
+            (full.role_slug ? '<span class="m3-badge badge-primary mono">role:' + escapeHtml(full.role_slug) + "</span>" : "") +
+            (full.project_path ? '<span class="m3-badge badge-subtle mono" title="' + escapeHtml(full.project_path) + '">proj</span>' : "") +
+            (full.access_count ? '<span class="m3-badge badge-subtle">' + escapeHtml(full.access_count) + " hits</span>" : "") +
+            tags +
+          "</div>" +
+          '<div class="card-actions">' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" data-action="edit-memory" data-slug="' + escapeHtml(m.slug) + '">Edit</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-action="link-memory" data-slug="' + escapeHtml(m.slug) + '">Link Graph</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-action="delete-memory" data-slug="' + escapeHtml(m.slug) + '">Delete</button>' +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    return (
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+          '<div>' +
+            '<h2 style="margin:0;font-size:17px;font-weight:800;">Semantic Discovery (<code class="mono">POST /api/v1/discover</code>)</h2>' +
+            '<p style="margin:3px 0 0;font-size:12.5px;color:var(--text-secondary);">Search across MCPs, validated Skills, Roles, and Memories with cosine similarity scores.</p>' +
+          "</div>" +
+        "</div>" +
+        '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">' +
+          '<div class="search-box" style="max-width:none;flex:1;min-width:240px;">' +
+            '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+            '<input type="search" id="discover-query-input" class="m3-input" placeholder="e.g. database schema conventions, ssh credential security audit..." value="' + escapeHtml(state.memoriesHub.discoverQuery) + '">' +
+          "</div>" +
+          '<select id="discover-limit" class="m3-select" style="width:110px;">' +
+            [5, 10, 20, 30].map(function (n) {
+              return '<option value="' + n + '"' + (Number(state.memoriesHub.discoverLimit) === n ? " selected" : "") + ">Top " + n + "</option>";
+            }).join("") +
+          "</select>" +
+          '<button type="button" class="m3-btn m3-btn-filled" id="discover-run-btn">Discover</button>' +
+        "</div>" +
+        '<div class="chip-group">' +
+          ["mcp", "skill", "role", "memory"].map(function (t) {
+            const on = activeTypes.includes(t);
+            const label = t === "mcp" ? "MCPs" : (t === "skill" ? "Skills" : (t === "role" ? "Roles" : "Memories"));
+            return '<button type="button" class="m3-filter-chip' + (on ? " active" : "") + '" data-discover-type="' + t + '">' + escapeHtml(label) + "</button>";
+          }).join("") +
+        "</div>" +
+        renderDiscoverResultsHtml() +
+      "</section>" +
+
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+          '<div>' +
+            '<h2 style="margin:0;font-size:17px;font-weight:800;">Memory Recall &amp; Filters (<code class="mono">POST /api/v1/memories/search</code>)</h2>' +
+            '<p style="margin:3px 0 0;font-size:12.5px;color:var(--text-secondary);">Filter scoped memories by Kind and Scope or run semantic recall.</p>' +
+          "</div>" +
+          (useSearchResults ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="memory-search-reset-btn">Show All (' + escapeHtml(state.memories.length) + ")</button>" : "") +
+        "</div>" +
+        '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">' +
+          '<div class="search-box" style="max-width:none;flex:1;min-width:240px;">' +
+            '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+            '<input type="search" id="memory-search-input" class="m3-input" placeholder="Search memories by title, content, tag, or semantic concept..." value="' + escapeHtml(state.filters.memoryQuery) + '">' +
+          "</div>" +
+          '<button type="button" class="m3-btn m3-btn-tonal" id="memory-search-btn">Search Memories</button>' +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Kind</span>' +
+          '<div class="chip-group">' +
+            ["all"].concat(MEMORY_KINDS).map(function (k) {
+              const label = k === "all" ? "All Kinds" : k;
+              return '<button type="button" class="m3-filter-chip' + (fKind === k ? " active" : "") + '" data-mem-kind="' + k + '">' + escapeHtml(label) + "</button>";
+            }).join("") +
+          "</div>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Scope</span>' +
+          '<div class="chip-group">' +
+            ["all"].concat(MEMORY_SCOPES).map(function (sc) {
+              const label = sc === "all" ? "All Scopes" : sc;
+              return '<button type="button" class="m3-filter-chip' + (fScope === sc ? " active" : "") + '" data-mem-scope="' + sc + '">' + escapeHtml(label) + "</button>";
+            }).join("") +
+          "</div>" +
+        "</div>" +
+      "</section>" +
+
+      (memoryCards
+        ? '<section class="cards-grid">' + memoryCards + "</section>"
+        : '<section class="empty-state glass-surface"><strong>No memories match your filter</strong><span>Store a project decision, convention, gotcha, or fact to share context across sessions.</span></section>')
+    );
+  }
+
+  function renderMemoriesBootstrapTab() {
+    const hub = state.memoriesHub;
+    const draft = hub.relationDraft;
+    const bootProj = hub.bootstrapProjectPath || state.projectDir || ".";
+    const bootRes = hub.bootstrapResult;
+    const bootFmt = hub.bootstrapFormat || "markdown";
+    const bootOutput = bootRes
+      ? (bootFmt === "json" ? JSON.stringify(bootRes, null, 2) : formatBootstrapMarkdown(bootRes))
+      : "";
+
+    const roleOptions = ['<option value="">(Auto-match recommended roles by task)</option>'].concat(
+      state.roles.map(function (r) {
+        const sel = r.slug === hub.bootstrapRoleSlug ? " selected" : "";
+        return '<option value="' + escapeHtml(r.slug) + '"' + sel + ">" + escapeHtml((r.name || r.slug) + " (" + r.slug + ")") + "</option>";
+      })
+    ).join("");
+
+    const slugSuggestions = []
+      .concat(state.memories.map(function (m) { return m.slug; }))
+      .concat(state.roles.map(function (r) { return r.slug; }))
+      .concat(state.skills.map(function (s) { return s.slug; }))
+      .concat(state.mcps.map(function (m) { return m.slug; }));
+    const uniqueSlugOptions = Array.from(new Set(slugSuggestions)).sort().map(function (s) {
+      return '<option value="' + escapeHtml(s) + '"></option>';
+    }).join("");
+
+    const relQ = state.filters.relationQuery.trim().toLowerCase();
+    const filteredRels = state.relations.filter(function (rel) {
+      if (!relQ) return true;
+      const hay = [rel.from_type, rel.from_slug, rel.relation, rel.to_type, rel.to_slug, rel.note].join(" ").toLowerCase();
+      return hay.includes(relQ);
+    });
+
+    const relationRows = filteredRels.map(function (rel) {
+      return (
+        '<div class="relation-edge-row">' +
+          '<div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">' +
+            '<div class="relation-chain">' +
+              '<span class="m3-badge badge-secondary mono">' + escapeHtml(rel.from_type + ":" + rel.from_slug) + "</span>" +
+              '<span class="relation-arrow">' + escapeHtml(rel.relation) + " &middot; w=" + escapeHtml(Number(rel.weight !== undefined ? rel.weight : 1).toFixed(2)) + " &rarr;</span>" +
+              '<span class="m3-badge badge-tertiary mono">' + escapeHtml(rel.to_type + ":" + rel.to_slug) + "</span>" +
+            "</div>" +
+            (rel.note ? '<div style="font-size:12px;color:var(--text-secondary);">' + escapeHtml(rel.note) + "</div>" : "") +
+          "</div>" +
+          '<div style="display:flex;align-items:center;gap:8px;">' +
+            '<span style="font-size:11.5px;color:var(--text-muted);">' + escapeHtml(formatTime(rel.created_at)) + "</span>" +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-delete-relation="' + escapeHtml(rel.id) + '">Delete</button>' +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+
+    return (
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+          '<div>' +
+            '<h2 style="margin:0;font-size:17px;font-weight:800;">Blank-Agent Context Bootstrapper (<code class="mono">POST /api/v1/bootstrap</code>)</h2>' +
+            '<p style="margin:3px 0 0;font-size:12.5px;color:var(--text-secondary);">Generate an instant copyable Markdown or JSON context bundle (memories, graph relations, role prompts, validated skills &amp; MCPs) for a fresh agent.</p>' +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="boot-project-path">Project Path</label>' +
+            '<input id="boot-project-path" class="m3-input mono" placeholder="/path/to/repo" value="' + escapeHtml(bootProj) + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="boot-role-slug">Target Role Persona</label>' +
+            '<select id="boot-role-slug" class="m3-select">' + roleOptions + "</select>" +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="boot-task">Task Description</label>' +
+            '<input id="boot-task" class="m3-input" placeholder="e.g. Build SurrealDB graph queries and validate skills" value="' + escapeHtml(hub.bootstrapTask) + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="boot-limit">Item Limit</label>' +
+            '<div style="display:flex;gap:8px;align-items:center;">' +
+              '<input id="boot-limit" type="number" min="1" max="50" class="m3-input" value="' + escapeHtml(hub.bootstrapLimit || 10) + '">' +
+              '<button type="button" class="m3-btn m3-btn-filled" id="boot-run-btn">Generate Bundle</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        (bootRes
+          ? '<div style="display:flex;flex-direction:column;gap:10px;padding-top:4px;">' +
+              '<div class="tags-row">' +
+                '<span class="m3-badge badge-pass">' + escapeHtml((bootRes.memories || []).length) + " memories</span>" +
+                '<span class="m3-badge badge-primary">' + escapeHtml((bootRes.relations || []).length) + " relations</span>" +
+                '<span class="m3-badge badge-secondary">' + escapeHtml((bootRes.recommended_roles || []).length) + " roles</span>" +
+                '<span class="m3-badge badge-subtle">' + escapeHtml((bootRes.validated_skills || []).length) + " skills</span>" +
+                '<span class="m3-badge badge-subtle">' + escapeHtml((bootRes.validated_mcps || []).length) + " MCPs</span>" +
+                (Array.isArray(bootRes.detected_harnesses) && bootRes.detected_harnesses.length
+                  ? '<span class="m3-badge badge-tertiary">Harnesses: ' + escapeHtml(bootRes.detected_harnesses.join(", ")) + "</span>"
+                  : "") +
+              "</div>" +
+              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                '<div class="chip-group">' +
+                  '<button type="button" class="m3-filter-chip' + (bootFmt === "markdown" ? " active" : "") + '" data-boot-fmt="markdown">Markdown Prompt</button>' +
+                  '<button type="button" class="m3-filter-chip' + (bootFmt === "json" ? " active" : "") + '" data-boot-fmt="json">Raw JSON</button>' +
+                "</div>" +
+                '<div class="chip-group">' +
+                  '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" id="boot-copy-md-btn">Copy Markdown</button>' +
+                  '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="boot-copy-json-btn">Copy JSON</button>' +
+                "</div>" +
+              "</div>" +
+              '<pre class="pre-code" id="boot-output-pre">' + escapeHtml(bootOutput) + "</pre>" +
+            "</div>"
+          : "") +
+      "</section>" +
+
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div>' +
+          '<h2 style="margin:0;font-size:17px;font-weight:800;">SurrealDB Graph Relations (<code class="mono">GET/POST/DELETE /api/v1/relations</code>)</h2>' +
+          '<p style="margin:3px 0 0;font-size:12.5px;color:var(--text-secondary);">Link Memories, Roles, Skills, and MCP Servers with weighted directed graph edges.</p>' +
+        "</div>" +
+        '<datalist id="rel-slug-suggestions">' + uniqueSlugOptions + "</datalist>" +
+        '<datalist id="rel-verb-suggestions">' +
+          RELATION_VERBS.map(function (v) { return '<option value="' + escapeHtml(v) + '"></option>'; }).join("") +
+        "</datalist>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="rel-from-type">From Node</label>' +
+            '<div style="display:flex;gap:8px;">' +
+              '<select id="rel-from-type" class="m3-select" style="width:130px;">' +
+                RELATION_NODE_TYPES.map(function (t) {
+                  return '<option value="' + t + '"' + (draft.from_type === t ? " selected" : "") + ">" + t + "</option>";
+                }).join("") +
+              "</select>" +
+              '<input id="rel-from-slug" class="m3-input mono" list="rel-slug-suggestions" placeholder="source-slug" value="' + escapeHtml(draft.from_slug) + '">' +
+            "</div>" +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="rel-to-type">To Node</label>' +
+            '<div style="display:flex;gap:8px;">' +
+              '<select id="rel-to-type" class="m3-select" style="width:130px;">' +
+                RELATION_NODE_TYPES.map(function (t) {
+                  return '<option value="' + t + '"' + (draft.to_type === t ? " selected" : "") + ">" + t + "</option>";
+                }).join("") +
+              "</select>" +
+              '<input id="rel-to-slug" class="m3-input mono" list="rel-slug-suggestions" placeholder="target-slug" value="' + escapeHtml(draft.to_slug) + '">' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="rel-verb">Relation &amp; Weight</label>' +
+            '<div style="display:flex;gap:8px;">' +
+              '<input id="rel-verb" class="m3-input mono" list="rel-verb-suggestions" placeholder="applies_to" value="' + escapeHtml(draft.relation) + '">' +
+              '<input id="rel-weight" type="number" step="0.1" min="0" max="1" class="m3-input mono" style="width:95px;" value="' + escapeHtml(draft.weight !== undefined ? draft.weight : 1.0) + '">' +
+            "</div>" +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="rel-note">Note (optional)</label>' +
+            '<div style="display:flex;gap:8px;">' +
+              '<input id="rel-note" class="m3-input" placeholder="Why these nodes are linked" value="' + escapeHtml(draft.note) + '">' +
+              '<button type="button" class="m3-btn m3-btn-tonal" id="rel-create-btn">+ Link</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="filter-bar">' +
+          '<strong style="font-size:14px;">Graph Edges (' + escapeHtml(filteredRels.length) + ")</strong>" +
+          '<div class="search-box" style="max-width:340px;">' +
+            '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+            '<input type="search" id="rel-filter-input" class="m3-input" placeholder="Filter graph relations..." value="' + escapeHtml(state.filters.relationQuery) + '">' +
+          "</div>" +
+        "</div>" +
+        '<div class="audit-list">' +
+          (relationRows || '<p style="margin:0;color:var(--text-secondary);font-size:13px;">No graph relations yet. Create a link between a memory, role, skill, or MCP above.</p>') +
+        "</div>" +
+      "</section>"
+    );
+  }
+
+  function renderMemoriesView() {
+    const tab = state.memoriesHub.tab === "bootstrap" ? "bootstrap" : "discovery";
+
+    return (
+      '<section class="view-header glass-surface">' +
+        '<div>' +
+          '<h1 class="view-title">Memory &amp; Context Hub</h1>' +
+          '<p class="view-subtitle">Semantic discovery across all capabilities, scoped memories, SurrealDB graph links, and blank-agent context bootstrapping.</p>' +
+        "</div>" +
+        '<button type="button" class="m3-btn m3-btn-filled" id="btn-new-memory">+ Add Memory</button>' +
+      "</section>" +
+
+      '<section class="subtab-bar glass-surface">' +
+        '<button type="button" class="subtab-btn' + (tab === "discovery" ? " active" : "") + '" data-mem-tab="discovery">Semantic Discovery &amp; Memory Recall (' + escapeHtml(state.memories.length) + ")</button>" +
+        '<button type="button" class="subtab-btn' + (tab === "bootstrap" ? " active" : "") + '" data-mem-tab="bootstrap">Graph Relations &amp; Blank-Agent Bootstrapper (' + escapeHtml(state.relations.length) + ")</button>" +
+      "</section>" +
+
+      (tab === "discovery" ? renderMemoriesDiscoveryTab() : renderMemoriesBootstrapTab())
+    );
+  }
+
+  function bindMemoriesEvents() {
+    const newMemBtn = document.getElementById("btn-new-memory");
+    if (newMemBtn) newMemBtn.addEventListener("click", function () { openMemoryDialog(null); });
+
+    document.querySelectorAll("[data-mem-tab]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.memoriesHub.tab = this.getAttribute("data-mem-tab");
+        renderActiveView();
+      });
+    });
+
+    const discInput = document.getElementById("discover-query-input");
+    if (discInput) {
+      discInput.addEventListener("input", function () {
+        state.memoriesHub.discoverQuery = this.value;
+      });
+      discInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          runSemanticDiscover();
+        }
+      });
+    }
+
+    const discLimit = document.getElementById("discover-limit");
+    if (discLimit) {
+      discLimit.addEventListener("change", function () {
+        state.memoriesHub.discoverLimit = Number(this.value) || 10;
+      });
+    }
+
+    document.querySelectorAll("[data-discover-type]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const t = this.getAttribute("data-discover-type");
+        const arr = state.memoriesHub.discoverTypes.slice();
+        const idx = arr.indexOf(t);
+        if (idx >= 0) {
+          if (arr.length > 1) arr.splice(idx, 1);
+        } else {
+          arr.push(t);
+        }
+        state.memoriesHub.discoverTypes = arr;
+        renderActiveView();
+      });
+    });
+
+    const discBtn = document.getElementById("discover-run-btn");
+    if (discBtn) discBtn.addEventListener("click", runSemanticDiscover);
+
+    const discClear = document.getElementById("discover-clear-btn");
+    if (discClear) {
+      discClear.addEventListener("click", function () {
+        state.memoriesHub.discoverResult = null;
+        renderActiveView();
+      });
+    }
+
+    document.querySelectorAll("[data-discover-open]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const iType = btn.getAttribute("data-discover-open");
+        const slug = btn.getAttribute("data-slug");
+        if (iType === "mcp") {
+          const m = state.mcps.find(function (x) { return x.slug === slug; });
+          if (m) openMCPSnippetsDialog(m); else navigateTo("mcps");
+        } else if (iType === "skill") {
+          const s = state.skills.find(function (x) { return x.slug === slug; });
+          if (s) openSecurityReportModal(s); else navigateTo("skills");
+        } else if (iType === "role") {
+          const r = state.roles.find(function (x) { return x.slug === slug; });
+          if (r) openRoleDialog(r); else navigateTo("roles");
+        } else if (iType === "memory") {
+          const mem = state.memories.find(function (x) { return x.slug === slug; });
+          if (mem) openMemoryDialog(mem);
+        }
+      });
+    });
+
+    const memSearchInput = document.getElementById("memory-search-input");
+    if (memSearchInput) {
+      memSearchInput.addEventListener("input", function () {
+        state.filters.memoryQuery = this.value;
+        if (!this.value.trim() && state.filters.memorySearchResults) {
+          state.filters.memorySearchResults = null;
+          renderActiveView();
+          const el = document.getElementById("memory-search-input");
+          if (el) el.focus();
+          return;
+        }
+        if (!state.filters.memorySearchResults) {
+          renderActiveView();
+          const el = document.getElementById("memory-search-input");
+          if (el) {
+            el.focus();
+            el.setSelectionRange(el.value.length, el.value.length);
+          }
+        }
+      });
+      memSearchInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          runMemorySearch();
+        }
+      });
+    }
+
+    const memSearchBtn = document.getElementById("memory-search-btn");
+    if (memSearchBtn) memSearchBtn.addEventListener("click", runMemorySearch);
+
+    const memResetBtn = document.getElementById("memory-search-reset-btn");
+    if (memResetBtn) {
+      memResetBtn.addEventListener("click", function () {
+        state.filters.memorySearchResults = null;
+        state.filters.memoryQuery = "";
+        renderActiveView();
+      });
+    }
+
+    document.querySelectorAll("[data-mem-kind]").forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        state.filters.memoryKind = this.getAttribute("data-mem-kind");
+        if (state.filters.memorySearchResults) {
+          runMemorySearch();
+        } else {
+          renderActiveView();
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-mem-scope]").forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        state.filters.memoryScope = this.getAttribute("data-mem-scope");
+        if (state.filters.memorySearchResults) {
+          runMemorySearch();
+        } else {
+          renderActiveView();
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-action='edit-memory']").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const slug = btn.getAttribute("data-slug");
+        let m = state.memories.find(function (x) { return x.slug === slug; });
+        if (!m) {
+          try {
+            m = await apiFetch("/api/v1/memories/" + encodeURIComponent(slug));
+          } catch (err) {
+            showToast(err.message, "fail");
+            return;
+          }
+        }
+        if (m) openMemoryDialog(m);
+      });
+    });
+
+    document.querySelectorAll("[data-action='link-memory']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.memoriesHub.relationDraft.from_type = "memory";
+        state.memoriesHub.relationDraft.from_slug = btn.getAttribute("data-slug");
+        state.memoriesHub.tab = "bootstrap";
+        renderActiveView();
+      });
+    });
+
+    document.querySelectorAll("[data-action='delete-memory']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const slug = btn.getAttribute("data-slug");
+        confirmAction(
+          "Delete Memory",
+          'Delete memory "' + slug + '" from SurrealDB?',
+          "Delete Memory",
+          async function () {
+            await apiFetch("/api/v1/memories/" + encodeURIComponent(slug), { method: "DELETE" });
+            if (Array.isArray(state.filters.memorySearchResults)) {
+              state.filters.memorySearchResults = state.filters.memorySearchResults.filter(function (x) { return x.slug !== slug; });
+            }
+            showToast('Deleted memory "' + slug + '"', "pass");
+            await refreshCurrentView();
+          }
+        );
+      });
+    });
+
+    const bootProj = document.getElementById("boot-project-path");
+    if (bootProj) bootProj.addEventListener("input", function () { state.memoriesHub.bootstrapProjectPath = this.value; });
+    const bootRole = document.getElementById("boot-role-slug");
+    if (bootRole) bootRole.addEventListener("change", function () { state.memoriesHub.bootstrapRoleSlug = this.value; });
+    const bootTask = document.getElementById("boot-task");
+    if (bootTask) bootTask.addEventListener("input", function () { state.memoriesHub.bootstrapTask = this.value; });
+    const bootLimit = document.getElementById("boot-limit");
+    if (bootLimit) bootLimit.addEventListener("input", function () { state.memoriesHub.bootstrapLimit = Number(this.value) || 10; });
+
+    const bootRunBtn = document.getElementById("boot-run-btn");
+    if (bootRunBtn) bootRunBtn.addEventListener("click", runBootstrapBundle);
+
+    document.querySelectorAll("[data-boot-fmt]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.memoriesHub.bootstrapFormat = this.getAttribute("data-boot-fmt");
+        renderActiveView();
+      });
+    });
+
+    const copyMdBtn = document.getElementById("boot-copy-md-btn");
+    if (copyMdBtn && state.memoriesHub.bootstrapResult) {
+      copyMdBtn.addEventListener("click", function () {
+        copyText(formatBootstrapMarkdown(state.memoriesHub.bootstrapResult), "Bootstrap Markdown");
+      });
+    }
+    const copyJsonBtn = document.getElementById("boot-copy-json-btn");
+    if (copyJsonBtn && state.memoriesHub.bootstrapResult) {
+      copyJsonBtn.addEventListener("click", function () {
+        copyText(JSON.stringify(state.memoriesHub.bootstrapResult, null, 2), "Bootstrap JSON");
+      });
+    }
+
+    const rFromType = document.getElementById("rel-from-type");
+    if (rFromType) rFromType.addEventListener("change", function () { state.memoriesHub.relationDraft.from_type = this.value; });
+    const rFromSlug = document.getElementById("rel-from-slug");
+    if (rFromSlug) rFromSlug.addEventListener("input", function () { state.memoriesHub.relationDraft.from_slug = this.value; });
+    const rToType = document.getElementById("rel-to-type");
+    if (rToType) rToType.addEventListener("change", function () { state.memoriesHub.relationDraft.to_type = this.value; });
+    const rToSlug = document.getElementById("rel-to-slug");
+    if (rToSlug) rToSlug.addEventListener("input", function () { state.memoriesHub.relationDraft.to_slug = this.value; });
+    const rVerb = document.getElementById("rel-verb");
+    if (rVerb) rVerb.addEventListener("input", function () { state.memoriesHub.relationDraft.relation = this.value; });
+    const rWeight = document.getElementById("rel-weight");
+    if (rWeight) rWeight.addEventListener("input", function () { state.memoriesHub.relationDraft.weight = Number(this.value); });
+    const rNote = document.getElementById("rel-note");
+    if (rNote) rNote.addEventListener("input", function () { state.memoriesHub.relationDraft.note = this.value; });
+
+    const relCreateBtn = document.getElementById("rel-create-btn");
+    if (relCreateBtn) relCreateBtn.addEventListener("click", createGraphRelation);
+
+    const relFilter = document.getElementById("rel-filter-input");
+    if (relFilter) {
+      relFilter.addEventListener("input", function () {
+        state.filters.relationQuery = this.value;
+        renderActiveView();
+        const el = document.getElementById("rel-filter-input");
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-delete-relation]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const id = btn.getAttribute("data-delete-relation");
+        confirmAction(
+          "Delete Graph Relation",
+          "Remove this SurrealDB graph edge?",
+          "Delete Relation",
+          async function () {
+            await apiFetch("/api/v1/relations/" + encodeURIComponent(id), { method: "DELETE" });
+            showToast("Deleted graph relation", "pass");
+            await refreshCurrentView();
+          }
+        );
+      });
+    });
+  }
+
+  async function runSemanticDiscover() {
+    const query = state.memoriesHub.discoverQuery.trim();
+    if (!query) {
+      showToast("Enter a query for semantic discovery", "warn");
+      return;
+    }
+    const btn = document.getElementById("discover-run-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/discover", {
+        method: "POST",
+        body: {
+          query: query,
+          types: state.memoriesHub.discoverTypes,
+          limit: Number(state.memoriesHub.discoverLimit) || 10
+        }
+      });
+      state.memoriesHub.discoverResult = res;
+      renderActiveView();
+    } catch (err) {
+      showToast("Discovery failed: " + err.message, "fail");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function runMemorySearch() {
+    const query = state.filters.memoryQuery.trim();
+    const kind = state.filters.memoryKind === "all" ? "" : state.filters.memoryKind;
+    const scope = state.filters.memoryScope === "all" ? "" : state.filters.memoryScope;
+    const btn = document.getElementById("memory-search-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/memories/search", {
+        method: "POST",
+        body: {
+          query: query,
+          kind: kind,
+          scope: scope,
+          limit: 25
+        }
+      });
+      const list = unwrapList(res, ["memories", "hits", "results", "items"]);
+      if (res && Array.isArray(res.hits) && Array.isArray(res.memories)) {
+        const scoreBySlug = new Map();
+        res.hits.forEach(function (h) {
+          if (h && h.slug !== undefined && h.score !== undefined) {
+            scoreBySlug.set(h.slug, h.score);
+          }
+        });
+        list.forEach(function (m) {
+          if (m && m.score === undefined && scoreBySlug.has(m.slug)) {
+            m.score = scoreBySlug.get(m.slug);
+          }
+        });
+      }
+      state.filters.memorySearchResults = list;
+      renderActiveView();
+    } catch (err) {
+      showToast("Memory search failed: " + err.message, "fail");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function runBootstrapBundle() {
+    const hub = state.memoriesHub;
+    const projectPath = (hub.bootstrapProjectPath || state.projectDir || ".").trim();
+    const task = (hub.bootstrapTask || "").trim();
+    const roleSlug = (hub.bootstrapRoleSlug || "").trim();
+    const limit = Number(hub.bootstrapLimit) || 10;
+
+    const btn = document.getElementById("boot-run-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/bootstrap", {
+        method: "POST",
+        body: {
+          project_path: projectPath,
+          task: task,
+          role_slug: roleSlug,
+          limit: limit
+        }
+      });
+      state.memoriesHub.bootstrapResult = res;
+      renderActiveView();
+      showToast("Generated blank-agent bootstrap bundle", "pass");
+    } catch (err) {
+      showToast("Bootstrap failed: " + err.message, "fail");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function createGraphRelation() {
+    const d = state.memoriesHub.relationDraft;
+    const payload = {
+      from_type: d.from_type || "memory",
+      from_slug: String(d.from_slug || "").trim(),
+      relation: String(d.relation || "applies_to").trim(),
+      to_type: d.to_type || "role",
+      to_slug: String(d.to_slug || "").trim(),
+      weight: Number.isFinite(Number(d.weight)) ? Number(d.weight) : 1.0,
+      note: String(d.note || "").trim()
+    };
+    if (!payload.from_slug || !payload.to_slug || !payload.relation) {
+      showToast("From slug, relation, and to slug are required", "warn");
+      return;
+    }
+    const btn = document.getElementById("rel-create-btn");
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch("/api/v1/relations", { method: "POST", body: payload });
+      state.memoriesHub.relationDraft.from_slug = "";
+      state.memoriesHub.relationDraft.to_slug = "";
+      state.memoriesHub.relationDraft.note = "";
+      showToast("Created graph relation", "pass");
+      await refreshCurrentView();
+    } catch (err) {
+      showToast("Failed to create relation: " + err.message, "fail");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openMemoryDialog(existing) {
+    const isEdit = Boolean(existing);
+    const m = existing || {
+      slug: "",
+      title: "",
+      content: "",
+      summary: "",
+      kind: "fact",
+      scope: "project",
+      project_path: state.projectDir || "",
+      role_slug: "",
+      agent_id: "",
+      tags: [],
+      metadata: {},
+      importance: 0.7,
+      confidence: 0.9,
+      shareable: true,
+      expires_at: ""
+    };
+
+    const roleOpts = ['<option value="">None</option>'].concat(
+      state.roles.map(function (r) {
+        const sel = r.slug === m.role_slug ? " selected" : "";
+        return '<option value="' + escapeHtml(r.slug) + '"' + sel + ">" + escapeHtml((r.name || r.slug) + " (" + r.slug + ")") + "</option>";
+      })
+    ).join("");
+
+    const expiresStr = m.expires_at ? String(m.expires_at) : "";
+
+    const body =
+      '<form id="memory-form" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-title">Title *</label>' +
+            '<input id="mem-title" class="m3-input" placeholder="e.g. SurrealDB v3 CGO Link Flags" value="' + escapeHtml(m.title || "") + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-slug">Slug *</label>' +
+            '<input id="mem-slug" class="m3-input mono" ' + (isEdit ? "readonly" : "") + ' placeholder="surrealdb-cgo-link-flags" value="' + escapeHtml(m.slug || "") + '">' +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-kind">Kind *</label>' +
+            '<select id="mem-kind" class="m3-select">' +
+              MEMORY_KINDS.map(function (k) {
+                return '<option value="' + k + '"' + (m.kind === k ? " selected" : "") + ">" + k + "</option>";
+              }).join("") +
+            "</select>" +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-scope">Scope *</label>' +
+            '<select id="mem-scope" class="m3-select">' +
+              MEMORY_SCOPES.map(function (sc) {
+                return '<option value="' + sc + '"' + (m.scope === sc ? " selected" : "") + ">" + sc + "</option>";
+              }).join("") +
+            "</select>" +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-project-path">Project Path</label>' +
+            '<input id="mem-project-path" class="m3-input mono" placeholder="/path/to/repo" value="' + escapeHtml(m.project_path || "") + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-role-slug">Role Slug (optional)</label>' +
+            '<select id="mem-role-slug" class="m3-select">' + roleOpts + "</select>" +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-importance">Importance (0.0 - 1.0)</label>' +
+            '<input id="mem-importance" type="number" step="0.05" min="0" max="1" class="m3-input mono" value="' + escapeHtml(m.importance !== undefined ? m.importance : 0.7) + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-confidence">Confidence (0.0 - 1.0)</label>' +
+            '<input id="mem-confidence" type="number" step="0.05" min="0" max="1" class="m3-input mono" value="' + escapeHtml(m.confidence !== undefined ? m.confidence : 0.9) + '">' +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-agent-id">Agent ID (optional)</label>' +
+            '<input id="mem-agent-id" class="m3-input mono" placeholder="claude-code / v2-ui" value="' + escapeHtml(m.agent_id || "") + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-expires-at">Expires At (RFC3339, optional)</label>' +
+            '<input id="mem-expires-at" class="m3-input mono" placeholder="2026-12-31T23:59:59Z" value="' + escapeHtml(expiresStr) + '">' +
+          "</div>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="mem-summary">Summary (optional)</label>' +
+          '<input id="mem-summary" class="m3-input" placeholder="One-line recall summary" value="' + escapeHtml(m.summary || "") + '">' +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="mem-content">Memory Content *</label>' +
+          '<textarea id="mem-content" class="m3-textarea" style="min-height:120px;" placeholder="Detailed knowledge, convention, gotcha, or architecture decision...">' + escapeHtml(m.content || "") + "</textarea>" +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-tags">Tags (comma-separated)</label>' +
+            '<input id="mem-tags" class="m3-input" placeholder="surrealdb, security, build" value="' + escapeHtml((m.tags || []).join(", ")) + '">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="mem-metadata">Metadata (KEY=VALUE per line)</label>' +
+            '<textarea id="mem-metadata" class="m3-textarea mono" style="min-height:68px;" placeholder="source=review&#10;ticket=MCP-42">' + escapeHtml(mapToLines(m.metadata)) + "</textarea>" +
+          "</div>" +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Shareable with Network Peers</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Allow this memory to be included in shared catalogue bundles.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="mem-shareable" type="checkbox"' + (m.shareable !== false ? " checked" : "") + '><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+      "</form>";
+
+    const footer =
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Cancel</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="mem-save-btn">' + (isEdit ? "Save Memory" : "Store Memory") + "</button>";
+
+    const root = openModal(isEdit ? "Edit Memory" : "Store Agent Memory", body, footer, { wide: true });
+    const titleEl = root.querySelector("#mem-title");
+    const slugEl = root.querySelector("#mem-slug");
+
+    if (!isEdit) {
+      titleEl.addEventListener("input", function () {
+        if (!slugEl.dataset.touched) slugEl.value = normalizeSlug(titleEl.value);
+      });
+      slugEl.addEventListener("input", function () {
+        slugEl.dataset.touched = "1";
+      });
+    }
+
+    root.querySelector("#mem-save-btn").addEventListener("click", async function () {
+      const btn = this;
+      const expVal = root.querySelector("#mem-expires-at").value.trim();
+      const payload = {
+        slug: normalizeSlug(slugEl.value || titleEl.value),
+        title: titleEl.value.trim(),
+        content: root.querySelector("#mem-content").value.trim(),
+        summary: root.querySelector("#mem-summary").value.trim(),
+        kind: root.querySelector("#mem-kind").value,
+        scope: root.querySelector("#mem-scope").value,
+        project_path: root.querySelector("#mem-project-path").value.trim(),
+        role_slug: root.querySelector("#mem-role-slug").value,
+        agent_id: root.querySelector("#mem-agent-id").value.trim(),
+        tags: parseListInput(root.querySelector("#mem-tags").value),
+        metadata: parseKeyValueLines(root.querySelector("#mem-metadata").value),
+        importance: Number(root.querySelector("#mem-importance").value),
+        confidence: Number(root.querySelector("#mem-confidence").value),
+        shareable: root.querySelector("#mem-shareable").checked
+      };
+      if (expVal) payload.expires_at = expVal;
+
+      if (!payload.title || !payload.slug || !payload.content) {
+        showToast("Title, slug, and content are required", "warn");
+        return;
+      }
+
+      btn.disabled = true;
+      try {
+        if (isEdit) {
+          await apiFetch("/api/v1/memories/" + encodeURIComponent(m.slug), { method: "PUT", body: payload });
+          showToast('Updated memory "' + payload.slug + '"', "pass");
+        } else {
+          await apiFetch("/api/v1/memories", { method: "POST", body: payload });
+          showToast('Stored memory "' + payload.slug + '"', "pass");
+        }
+        closeModal();
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // =========================================================================
+  // View 6: Agent Harnesses & Installations
   // =========================================================================
 
   function renderHarnessesView() {
@@ -2081,6 +4165,14 @@
           '<div class="stat-card glass-surface"><span class="stat-label">Skills Added</span><span class="stat-value" style="color:var(--pass-fg);">' + escapeHtml(res.skills_added || 0) + "</span></div>" +
           '<div class="stat-card glass-surface"><span class="stat-label">Skills Updated</span><span class="stat-value">' + escapeHtml(res.skills_updated || 0) + "</span></div>" +
         "</div>" +
+        ((res.roles_added || res.roles_updated || res.memories_added || res.memories_updated)
+          ? '<div class="stats-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));">' +
+              '<div class="stat-card glass-surface"><span class="stat-label">Roles Added</span><span class="stat-value">' + escapeHtml(res.roles_added || 0) + "</span></div>" +
+              '<div class="stat-card glass-surface"><span class="stat-label">Roles Updated</span><span class="stat-value">' + escapeHtml(res.roles_updated || 0) + "</span></div>" +
+              '<div class="stat-card glass-surface"><span class="stat-label">Memories Added</span><span class="stat-value">' + escapeHtml(res.memories_added || 0) + "</span></div>" +
+              '<div class="stat-card glass-surface"><span class="stat-label">Memories Updated</span><span class="stat-value">' + escapeHtml(res.memories_updated || 0) + "</span></div>" +
+            "</div>"
+          : "") +
         '<div class="field-group">' +
           '<span class="field-label">Skills Rejected by Local Security Scanner (' + escapeHtml(rejected.length) + ")</span>" +
           rejectedHtml +
@@ -2314,6 +4406,8 @@
   function openQuickAddModal() {
     if (state.route === "mcps") { openMCPDialog(null); return; }
     if (state.route === "skills") { openSkillDialog(null); return; }
+    if (state.route === "roles") { openRoleDialog(null); return; }
+    if (state.route === "memories") { openMemoryDialog(null); return; }
 
     const body =
       '<div style="display:grid;gap:10px;">' +
@@ -2322,8 +4416,16 @@
           '<span class="m3-badge badge-primary">MCP</span>' +
         "</button>" +
         '<button type="button" class="harness-check-item" id="qa-add-skill" style="justify-content:space-between;">' +
-          '<div><strong>Add &amp; Scan Skill</strong><div class="field-hint">Create SKILL.md + auxiliary scripts with live security validation</div></div>' +
+          '<div><strong>Add &amp; Scan Skill</strong><div class="field-hint">Create SKILL.md + auxiliary scripts with Dual Scan (Static + Ghostty)</div></div>' +
           '<span class="m3-badge badge-secondary">Skill</span>' +
+        "</button>" +
+        '<button type="button" class="harness-check-item" id="qa-add-role" style="justify-content:space-between;">' +
+          '<div><strong>Add Agent Role</strong><div class="field-hint">Define a persona with capabilities, skills, and MCP recommendations</div></div>' +
+          '<span class="m3-badge badge-primary">Role</span>' +
+        "</button>" +
+        '<button type="button" class="harness-check-item" id="qa-add-memory" style="justify-content:space-between;">' +
+          '<div><strong>Store Agent Memory</strong><div class="field-hint">Persist a decision, convention, gotcha, or architecture fact</div></div>' +
+          '<span class="m3-badge badge-secondary">Memory</span>' +
         "</button>" +
         '<button type="button" class="harness-check-item" id="qa-go-network" style="justify-content:space-between;">' +
           '<div><strong>Connect Network Peer</strong><div class="field-hint">Pull or sync validated bundles from a colleague node</div></div>' +
@@ -2334,6 +4436,8 @@
     const root = openModal("Quick Create", body, '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>');
     root.querySelector("#qa-add-mcp").addEventListener("click", function () { closeModal(); openMCPDialog(null); });
     root.querySelector("#qa-add-skill").addEventListener("click", function () { closeModal(); openSkillDialog(null); });
+    root.querySelector("#qa-add-role").addEventListener("click", function () { closeModal(); openRoleDialog(null); });
+    root.querySelector("#qa-add-memory").addEventListener("click", function () { closeModal(); openMemoryDialog(null); });
     root.querySelector("#qa-go-network").addEventListener("click", function () { closeModal(); navigateTo("network"); });
   }
 
@@ -2357,6 +4461,14 @@
       case "skills":
         container.innerHTML = renderSkillsView();
         bindSkillsEvents();
+        break;
+      case "roles":
+        container.innerHTML = renderRolesView();
+        bindRolesEvents();
+        break;
+      case "memories":
+        container.innerHTML = renderMemoriesView();
+        bindMemoriesEvents();
         break;
       case "harnesses":
         container.innerHTML = renderHarnessesView();
@@ -2392,6 +4504,9 @@
     if (railTheme) railTheme.addEventListener("click", toggleTheme);
     const topTheme = document.getElementById("top-theme-btn");
     if (topTheme) topTheme.addEventListener("click", toggleTheme);
+
+    const scannerBtn = document.getElementById("scanner-status-badge");
+    if (scannerBtn) scannerBtn.addEventListener("click", openScannerAgentsModal);
 
     const projBtn = document.getElementById("project-dir-btn");
     if (projBtn) projBtn.addEventListener("click", openProjectDirModal);

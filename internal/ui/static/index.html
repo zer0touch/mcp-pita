@@ -76,6 +76,27 @@
           <span class="rail-text">Skills Lab</span>
         </button>
 
+        <button class="rail-item" data-nav="roles" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="8" r="3.5"/>
+              <path d="M5 20a7 7 0 0 1 14 0"/>
+              <path d="M17.5 7.5 19 9l2.5-2.5"/>
+            </svg>
+          </span>
+          <span class="rail-text">Roles</span>
+        </button>
+
+        <button class="rail-item" data-nav="memories" type="button">
+          <span class="rail-pill">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0-6 6c0 2.2 1.2 4.1 3 5.1V17a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2.9c1.8-1 3-2.9 3-5.1a6 6 0 0 0-6-6Z"/>
+              <path d="M9.5 19h5M10 22h4"/>
+            </svg>
+          </span>
+          <span class="rail-text">Memory Hub</span>
+        </button>
+
         <button class="rail-item" data-nav="harnesses" type="button">
           <span class="rail-pill">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -135,8 +156,13 @@
         <div class="top-bar-meta">
           <span id="db-driver-badge" class="m3-assist-chip chip-db" title="Active Database Driver">
             <span class="status-dot dot-ok"></span>
-            <span id="db-driver-text">SQLite</span>
+            <span id="db-driver-text">SurrealDB</span>
           </span>
+
+          <button id="scanner-status-badge" class="m3-assist-chip chip-scanner" type="button" title="libghostty VT &amp; Agent CLI Scanner Status">
+            <span id="scanner-status-dot" class="status-dot dot-muted"></span>
+            <span id="scanner-status-text">libghostty &middot; 0 CLIs</span>
+          </button>
 
           <button id="project-dir-btn" class="m3-assist-chip chip-project" type="button" title="Click to set active project workspace directory">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -183,6 +209,14 @@
     <button class="bottom-nav-item" data-nav="skills" type="button">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2.5 4.5 5.8v5.5c0 5 3.2 9.5 7.5 10.7 4.3-1.2 7.5-5.7 7.5-10.7V5.8L12 2.5Z"/></svg>
       <span>Skills</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="roles" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+      <span>Roles</span>
+    </button>
+    <button class="bottom-nav-item" data-nav="memories" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0-6 6c0 2.2 1.2 4.1 3 5.1V17a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2.9c1.8-1 3-2.9 3-5.1a6 6 0 0 0-6-6Z"/></svg>
+      <span>Memory</span>
     </button>
     <button class="bottom-nav-item" data-nav="harnesses" type="button">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>

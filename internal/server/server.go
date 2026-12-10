@@ -16,10 +16,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
+	"github.com/zer0touch/mcp-pita/internal/terminal"
 	"github.com/zer0touch/mcp-pita/internal/validator"
 )
 
@@ -27,15 +30,17 @@ const maxAPIRequestBytes = 8 << 20 // 8 MiB
 
 // Config configures an HTTP Server instance.
 type Config struct {
-	Store      *store.Store
-	Registry   *harness.Registry
-	MCPServer  *mcpserver.Server
-	UIHandler  http.Handler
-	Version    string
-	NodeName   string
-	BindAddr   string
-	ShareToken string // if non-empty, protects /share/v1/* with Bearer token
-	ProjectDir string // default project directory
+	Store        *store.Store
+	Registry     *harness.Registry
+	MCPServer    *mcpserver.Server
+	UIHandler    http.Handler
+	Embedder     embeddings.Embedder // defaults to LocalEmbedder when nil in New
+	AgentScanner *agentscan.Scanner  // defaults to agentscan.NewScanner("", "", 0) when nil in New
+	Version      string
+	NodeName     string
+	BindAddr     string
+	ShareToken   string // if non-empty, protects /share/v1/* with Bearer token
+	ProjectDir   string // default project directory
 }
 
 // Server serves the management REST API, peer sharing API, MCP endpoint, and Web UI.
@@ -47,6 +52,12 @@ type Server struct {
 func New(cfg Config) *Server {
 	if cfg.Registry == nil {
 		cfg.Registry = harness.NewDefaultRegistry()
+	}
+	if cfg.Embedder == nil {
+		cfg.Embedder = embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
+	}
+	if cfg.AgentScanner == nil {
+		cfg.AgentScanner = agentscan.NewScanner("", "", 0)
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
@@ -62,11 +73,35 @@ func New(cfg Config) *Server {
 		cfg.MCPServer = mcpserver.New(mcpserver.Config{
 			Store:             cfg.Store,
 			Registry:          cfg.Registry,
+			Embedder:          cfg.Embedder,
+			AgentScanner:      cfg.AgentScanner,
 			Version:           cfg.Version,
 			DefaultProjectDir: cfg.ProjectDir,
 		})
 	}
 	return &Server{cfg: cfg}
+}
+
+func (s *Server) embedder() embeddings.Embedder {
+	if s.cfg.Embedder != nil {
+		return s.cfg.Embedder
+	}
+	return embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
+}
+
+func (s *Server) scannerForRequest(agentScanner string) *agentscan.Scanner {
+	base := s.cfg.AgentScanner
+	if base == nil {
+		base = agentscan.NewScanner("", "", 0)
+	}
+	pref := strings.TrimSpace(agentScanner)
+	if pref == "" {
+		return base
+	}
+	if strings.EqualFold(pref, "custom") {
+		return agentscan.NewScanner("custom", base.CustomCmd, base.Timeout)
+	}
+	return agentscan.NewScanner(pref, "", base.Timeout)
 }
 
 // Handler builds and returns the root http.Handler with Go 1.22 routing and middleware.
@@ -98,6 +133,28 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/harnesses", s.handleListHarnesses)
 	mux.HandleFunc("POST /api/v1/harnesses/scan", s.handleScanHarnesses)
 	mux.HandleFunc("GET /api/v1/installations", s.handleListInstallations)
+
+	mux.HandleFunc("GET /api/v1/scanner/agents", s.handleScannerAgents)
+
+	mux.HandleFunc("GET /api/v1/roles", s.handleListRoles)
+	mux.HandleFunc("POST /api/v1/roles", s.handleCreateRole)
+	mux.HandleFunc("GET /api/v1/roles/{slug}", s.handleGetRole)
+	mux.HandleFunc("PUT /api/v1/roles/{slug}", s.handleUpdateRole)
+	mux.HandleFunc("DELETE /api/v1/roles/{slug}", s.handleDeleteRole)
+
+	mux.HandleFunc("GET /api/v1/memories", s.handleListMemories)
+	mux.HandleFunc("POST /api/v1/memories", s.handleCreateMemory)
+	mux.HandleFunc("POST /api/v1/memories/search", s.handleSearchMemories)
+	mux.HandleFunc("GET /api/v1/memories/{slug}", s.handleGetMemory)
+	mux.HandleFunc("PUT /api/v1/memories/{slug}", s.handleUpdateMemory)
+	mux.HandleFunc("DELETE /api/v1/memories/{slug}", s.handleDeleteMemory)
+
+	mux.HandleFunc("GET /api/v1/relations", s.handleListRelations)
+	mux.HandleFunc("POST /api/v1/relations", s.handleCreateRelation)
+	mux.HandleFunc("DELETE /api/v1/relations/{id}", s.handleDeleteRelation)
+
+	mux.HandleFunc("POST /api/v1/discover", s.handleDiscover)
+	mux.HandleFunc("POST /api/v1/bootstrap", s.handleBootstrap)
 
 	mux.HandleFunc("GET /api/v1/peers", s.handleListPeers)
 	mux.HandleFunc("POST /api/v1/peers", s.handleAddPeer)
@@ -145,13 +202,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("query stats: %v", err))
 		return
 	}
+	emb := s.embedder()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"version":     s.cfg.Version,
-		"driver":      s.cfg.Store.DriverName(),
-		"node_name":   s.cfg.NodeName,
-		"project_dir": s.cfg.ProjectDir,
-		"stats":       stats,
+		"status":          "ok",
+		"version":         s.cfg.Version,
+		"driver":          s.cfg.Store.DriverName(),
+		"node_name":       s.cfg.NodeName,
+		"project_dir":     s.cfg.ProjectDir,
+		"ghostty_version": terminal.GhosttyVersion(),
+		"embed_provider":  emb.Provider(),
+		"embed_model":     emb.Model(),
+		"stats":           stats,
 	})
 }
 
@@ -270,6 +331,25 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 		}
 		if errors.Is(err, io.EOF) {
 			return errors.New("request body cannot be empty")
+		}
+		return fmt.Errorf("invalid JSON payload: %w", err)
+	}
+	return nil
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return fmt.Errorf("request body exceeds %d bytes", maxAPIRequestBytes)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
 		return fmt.Errorf("invalid JSON payload: %w", err)
 	}
