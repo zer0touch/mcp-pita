@@ -164,12 +164,11 @@ sequenceDiagram
 `agentscan.DetectAgents()` discovers available agent scanners in deterministic priority order:
 
 1. **`MCP_PITA_AGENT_SCANNER_CMD`** (`id: "custom"`, `source: "env:MCP_PITA_AGENT_SCANNER_CMD"`): Runs the configured shell command via `/bin/sh -c` with prompt redirection `< "$MCP_PITA_SCAN_PROMPT_FILE"`. Also exports `MCP_PITA_SCAN_PROMPT_FILE` (path to temp prompt file) and `MCP_PITA_SCAN_PROMPT` (inline prompt text when `<= 256 KiB`).
-2. **`claude`** (`claude-code`): `claude -p <review-prompt> --output-format text` (strips `CLAUDECODE=` from the subprocess environment so nested invocations succeed).
-3. **`gemini`** (`gemini-cli`): `gemini -p <review-prompt> --output-format text`.
+2. **`agy`** (`antigravity`): `agy --output-format text --sandbox --disable-slash-commands --mode plan --print=<review-prompt>` (replaces the deprecated `gemini` CLI; `agy`, `antigravity`, `gemini`, and `gemini-cli` selectors all route to `agy`).
+3. **`claude`** (`claude-code`): `claude -p <review-prompt> --output-format text` (strips `CLAUDECODE=` from the subprocess environment so nested invocations succeed).
 4. **`codex`** (`codex`): `codex exec <review-prompt>`.
 5. **`opencode`** (`opencode`): `opencode run <review-prompt>`.
-6. **`antigravity`** (`antigravity`): `antigravity -p <review-prompt>`.
-7. **`cursor-agent`** (`cursor`): `cursor-agent -p <review-prompt> --output-format text`.
+6. **`cursor-agent`** (`cursor`): `cursor-agent -p <review-prompt> --output-format text`.
 
 Every scan runs inside a freshly created empty temporary working directory (`os.MkdirTemp("", "mcp-pita-agentscan-*")`, removed immediately on completion). For `custom` commands, the temporary prompt file is created outside `workDir` so the sandbox directory remains empty.
 
@@ -211,7 +210,7 @@ Untrusted skill contents can try to instruct the reviewing LLM to ignore rules o
 
 ### 5. Opt-Out & Configuration Controls
 
-- **CLI**: `skill add` and `skill validate` run Dual Scan automatically by default. Pass `--no-agent-scan` to skip agent scanning, or `--agent-scanner <id-or-cmd>` to choose a specific scanner CLI (`claude-code`, `gemini-cli`, `codex`, `opencode`, `antigravity`, `cursor`, or a shell command).
+- **CLI**: `skill add` and `skill validate` run Dual Scan automatically by default. Pass `--no-agent-scan` to skip agent scanning, or `--agent-scanner <id-or-cmd>` to choose a specific scanner CLI (`agy` / `antigravity`, `claude-code`, `codex`, `opencode`, `cursor`, or a shell command; `gemini` / `gemini-cli` route to `agy`).
 - **REST API**: `POST /api/v1/skills`, `PUT /api/v1/skills/{slug}`, `POST /api/v1/skills/validate`, and `POST /api/v1/skills/{slug}/revalidate` accept optional `"skip_agent_scan": true` (default `false`) and `"agent_scanner": "..."`.
 - **Web UI**: The Skills & Security Lab provides a **"Skip Agent Harness Scan"** switch (off by default) alongside the embedded **Ghostty PTY Transcript Viewer**.
 - **MCP Server (`validate_skill_content`)**: Defaults to fast static validation (`agent_scan: false`); pass `"agent_scan": true` to run Dual Scan when `AgentScanner` is configured.

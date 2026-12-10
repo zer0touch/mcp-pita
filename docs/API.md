@@ -218,7 +218,7 @@ Creates or updates a skill, computes `sha256` via `models.ComputeSkillSHA256`, r
 }
 ```
 - `skip_agent_scan` *(optional `bool`, default `false`)*: When `true`, skips the sandboxed agent-harness Ghostty PTY scan and runs static validation only.
-- `agent_scanner` *(optional `string`)*: Preferred scanner harness ID (`claude-code`, `gemini-cli`, `codex`, `opencode`, `antigravity`, `cursor`, `custom`) for this request.
+- `agent_scanner` *(optional `string`)*: Preferred scanner harness ID (`antigravity` / `agy`, `claude-code`, `codex`, `opencode`, `cursor`, `custom`; legacy `gemini` / `gemini-cli` aliases route to `agy`) for this request.
 
 #### `POST /api/v1/skills/validate`
 Runs a live **Dual Security Pre-Scan** (`ValidateSkill` + optional Ghostty PTY `ScanSkill`) **without persisting** to the database.

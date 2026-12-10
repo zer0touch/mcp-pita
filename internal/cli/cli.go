@@ -453,7 +453,7 @@ func buildEmbedder(opts globalOptions) (embeddings.Embedder, error) {
 
 func isKnownAgentID(id string) bool {
 	switch strings.ToLower(strings.TrimSpace(id)) {
-	case "claude", "claude-code", "gemini", "gemini-cli", "codex", "opencode", "antigravity", "cursor", "cursor-agent", "custom":
+	case "agy", "antigravity", "claude", "claude-code", "gemini", "gemini-cli", "codex", "opencode", "cursor", "cursor-agent", "custom":
 		return true
 	default:
 		return false

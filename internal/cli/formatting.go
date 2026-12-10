@@ -700,7 +700,7 @@ func (f *formatter) printBootstrapContext(boot models.BootstrapContext) {
 func (f *formatter) printScannerStatus(ghosttyVer string, agents []agentscan.DetectedAgent) {
 	_, _ = fmt.Fprintf(f.out, "Ghostty PTY Engine: %s\n", ghosttyVer)
 	if len(agents) == 0 {
-		_, _ = fmt.Fprintln(f.out, "Detected Agent CLIs: none (static skill scanner remains active; set MCP_PITA_AGENT_SCANNER_CMD or install claude/gemini/codex/opencode/antigravity/cursor-agent)")
+		_, _ = fmt.Fprintln(f.out, "Detected Agent CLIs: none (static skill scanner remains active; set MCP_PITA_AGENT_SCANNER_CMD or install agy/claude/codex/opencode/cursor-agent)")
 		return
 	}
 	_, _ = fmt.Fprintf(f.out, "Detected Agent CLIs (%d):\n", len(agents))

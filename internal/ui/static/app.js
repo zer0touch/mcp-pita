@@ -489,7 +489,7 @@
             "</div>"
           );
         }).join("")
-      : '<p style="margin:0;color:var(--text-secondary);font-size:13px;">No local agent CLIs detected on PATH (e.g. <code class="mono">claude</code>, <code class="mono">gemini</code>, <code class="mono">codex</code>, <code class="mono">opencode</code>, <code class="mono">antigravity</code>, <code class="mono">cursor-agent</code>) or via <code class="mono">MCP_PITA_AGENT_SCANNER_CMD</code>. Static security scanning remains active.</p>';
+      : '<p style="margin:0;color:var(--text-secondary);font-size:13px;">No local agent CLIs detected on PATH (e.g. <code class="mono">agy</code>, <code class="mono">claude</code>, <code class="mono">codex</code>, <code class="mono">opencode</code>, <code class="mono">cursor-agent</code>) or via <code class="mono">MCP_PITA_AGENT_SCANNER_CMD</code>. Static security scanning remains active.</p>';
 
     const body =
       '<div style="display:flex;flex-direction:column;gap:12px;">' +

@@ -24,17 +24,19 @@ func createExecutable(t *testing.T, dir, name string) string {
 func TestDetectAgentsPriorityAndEnvOverride(t *testing.T) {
 	binDir := t.TempDir()
 	// Create binaries in reverse order to verify DetectAgents uses spec priority order.
+	// Deprecated "gemini" binary must be ignored in favor of "agy".
 	cursorPath := createExecutable(t, binDir, "cursor-agent")
 	codexPath := createExecutable(t, binDir, "codex")
-	geminiPath := createExecutable(t, binDir, "gemini")
+	_ = createExecutable(t, binDir, "gemini")
 	claudePath := createExecutable(t, binDir, "claude")
+	agyPath := createExecutable(t, binDir, "agy")
 
 	t.Setenv("PATH", binDir)
 	t.Setenv(EnvAgentScannerCmd, "echo custom-scanner")
 
 	agents := DetectAgents()
 	if len(agents) != 5 {
-		t.Fatalf("expected 5 detected agents (custom + 4 PATH CLIs), got %d: %+v", len(agents), agents)
+		t.Fatalf("expected 5 detected agents (custom + 4 PATH CLIs, ignoring deprecated gemini), got %d: %+v", len(agents), agents)
 	}
 
 	want := []struct {
@@ -43,8 +45,8 @@ func TestDetectAgentsPriorityAndEnvOverride(t *testing.T) {
 		source string
 	}{
 		{id: "custom", bin: "echo custom-scanner", source: "env:" + EnvAgentScannerCmd},
+		{id: "antigravity", bin: agyPath, source: "path"},
 		{id: "claude-code", bin: claudePath, source: "path"},
-		{id: "gemini-cli", bin: geminiPath, source: "path"},
 		{id: "codex", bin: codexPath, source: "path"},
 		{id: "cursor", bin: cursorPath, source: "path"},
 	}
@@ -75,10 +77,6 @@ func TestBuildScanCommandDrivers(t *testing.T) {
 			wantArgs: []string{"/usr/bin/claude", "-p", prompt, "--output-format", "text"},
 		},
 		{
-			agent:    DetectedAgent{ID: "gemini-cli", BinaryPath: "/usr/bin/gemini"},
-			wantArgs: []string{"/usr/bin/gemini", "-p", prompt, "--output-format", "text"},
-		},
-		{
 			agent:    DetectedAgent{ID: "codex", BinaryPath: "/usr/bin/codex"},
 			wantArgs: []string{"/usr/bin/codex", "exec", prompt},
 		},
@@ -87,8 +85,8 @@ func TestBuildScanCommandDrivers(t *testing.T) {
 			wantArgs: []string{"/usr/bin/opencode", "run", prompt},
 		},
 		{
-			agent:    DetectedAgent{ID: "antigravity", BinaryPath: "/usr/bin/antigravity"},
-			wantArgs: []string{"/usr/bin/antigravity", "-p", prompt},
+			agent:    DetectedAgent{ID: "antigravity", BinaryPath: "/usr/local/bin/agy"},
+			wantArgs: []string{"/usr/local/bin/agy", "--output-format", "text", "--sandbox", "--disable-slash-commands", "--mode", "plan", "--print=" + prompt},
 		},
 		{
 			agent:    DetectedAgent{ID: "cursor", BinaryPath: "/usr/bin/cursor-agent"},
@@ -325,7 +323,7 @@ func TestMergeValidationElevationAndNonDestructiveErrors(t *testing.T) {
 	// 2. Agent warn elevates static pass -> warn.
 	warnRes := models.AgentScanResult{
 		Status:    "warn",
-		HarnessID: "gemini-cli",
+		HarnessID: "antigravity",
 		RiskScore: 40,
 		Summary:   "Suspicious instruction",
 		Findings: []models.ValidationFinding{
@@ -376,29 +374,57 @@ func TestMergeValidationElevationAndNonDestructiveErrors(t *testing.T) {
 
 func TestScanSkillPreferredHarnessSelection(t *testing.T) {
 	binDir := t.TempDir()
-	// Create both claude (higher priority) and gemini (preferred).
+	// Create agy (higher priority) and claude; also verify deprecated gemini is not invoked even when requested.
 	claudeScript := "#!/bin/sh\nprintf '{\"verdict\":\"fail\",\"risk_score\":99,\"summary\":\"from claude\",\"findings\":[]}\\n'\n"
-	geminiScript := "#!/bin/sh\nprintf '{\"verdict\":\"warn\",\"risk_score\":30,\"summary\":\"from gemini\",\"findings\":[]}\\n'\n"
+	agyScript := `#!/bin/sh
+has_print=0
+has_sandbox=0
+has_disable=0
+has_plan=0
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    --print=*) has_print=1 ;;
+    --sandbox) has_sandbox=1 ;;
+    --disable-slash-commands) has_disable=1 ;;
+    plan)
+      if [ "$prev" = "--mode" ]; then has_plan=1; fi
+      ;;
+  esac
+  prev="$arg"
+done
+if [ "$has_print" -ne 1 ] || [ "$has_sandbox" -ne 1 ] || [ "$has_disable" -ne 1 ] || [ "$has_plan" -ne 1 ]; then
+  echo "missing expected agy flags: $*" >&2
+  exit 2
+fi
+printf '{"verdict":"warn","risk_score":30,"summary":"from agy","findings":[]}\n'
+`
+	deprecatedGeminiScript := "#!/bin/sh\necho 'deprecated gemini should never run' >&2\nexit 9\n"
 	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o755); err != nil {
 		t.Fatalf("write mock claude: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "gemini"), []byte(geminiScript), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyScript), 0o755); err != nil {
+		t.Fatalf("write mock agy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "gemini"), []byte(deprecatedGeminiScript), 0o755); err != nil {
 		t.Fatalf("write mock gemini: %v", err)
 	}
 
 	t.Setenv("PATH", binDir+":/bin:/usr/bin")
 	t.Setenv(EnvAgentScannerCmd, "")
 
-	scanner := NewScanner("gemini-cli", "", 5*time.Second)
-	res := scanner.ScanSkill(context.Background(), &models.Skill{
-		Slug:    "pref-skill",
-		Name:    "Pref Skill",
-		Content: "---\nname: pref-skill\ndescription: test\n---\n",
-	})
-	if res.HarnessID != "gemini-cli" {
-		t.Fatalf("HarnessID = %q, want %q", res.HarnessID, "gemini-cli")
-	}
-	if res.Status != "warn" || res.RiskScore != 30 || res.Summary != "from gemini" {
-		t.Fatalf("unexpected result from preferred harness: %+v", res)
+	for _, pref := range []string{"agy", "antigravity", "gemini", "gemini-cli"} {
+		scanner := NewScanner(pref, "", 5*time.Second)
+		res := scanner.ScanSkill(context.Background(), &models.Skill{
+			Slug:    "pref-skill",
+			Name:    "Pref Skill",
+			Content: "---\nname: pref-skill\ndescription: test\n---\n",
+		})
+		if res.HarnessID != "antigravity" {
+			t.Fatalf("pref=%q HarnessID = %q, want %q", pref, res.HarnessID, "antigravity")
+		}
+		if res.Status != "warn" || res.RiskScore != 30 || res.Summary != "from agy" {
+			t.Fatalf("pref=%q unexpected result from agy: %+v", pref, res)
+		}
 	}
 }

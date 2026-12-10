@@ -42,7 +42,7 @@ Every AI coding agent stores Model Context Protocol (MCP) servers, reusable Skil
 
 - **Unified MCP, Skill, Role & Memory Control Plane**: Store stdio/HTTP/SSE MCP servers, `SKILL.md` + auxiliary scripts (`SHA-256` verified), reusable **Role Personas**, and scoped **Agent Memories** (`fact`, `decision`, `preference`, `architecture`, `convention`, `gotcha`, `context`, `session`) connected via weighted **SurrealDB `RELATE` graph edges**.
 - **Embedded SurrealDB v3 Persistence**: Zero-external-server storage via `libsurrealdb_c.a` (`surrealkv://~/.mcp-pita/surreal.db` by default, `mem://` for ephemeral runs, or remote `http://`/`https://`/`ws://`/`wss://` SurrealDB servers) with `384`-dim `HNSW` cosine indexes across all four entity tables.
-- **Automatic Dual Skill Scanning (Static + Ghostty PTY Agent Harness)**: Pairs **30 static skill rules** (+ **32 MCP rules**) with sandboxed behavioral reviews run by locally installed coding agent CLIs (`claude`, `gemini`, `codex`, `opencode`, `antigravity`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`) inside an isolated temp directory and embedded **`libghostty-vt`** `120x40` PTY—featuring nonce-isolated `<untrusted_skill_payload>` anti-prompt-injection framing and styled Ghostty HTML transcript capture.
+- **Automatic Dual Skill Scanning (Static + Ghostty PTY Agent Harness)**: Pairs **30 static skill rules** (+ **32 MCP rules**) with sandboxed behavioral reviews run by locally installed coding agent CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`) inside an isolated temp directory and embedded **`libghostty-vt`** `120x40` PTY—featuring nonce-isolated `<untrusted_skill_payload>` anti-prompt-injection framing and styled Ghostty HTML transcript capture.
 - **Semantic Vector Discovery & Blank-Agent Bootstrap**: Pure-Go `local` 384-dim embedder (`mcp-pita-hash-384-v1`) plus pluggable `ollama`, `openai`, and `gemini` providers power `mcp-pita discover`, `mcp-pita bootstrap`, `POST /api/v1/discover`, and `POST /api/v1/bootstrap`.
 - **12 Frontier Coding Harnesses & Atomic I/O**: Non-destructive JSON/JSONC/TOML config merging, atomic directory swaps for skills, global & project auto-detection, and reverse scanning (`harness scan --import`).
 - **LAN Peer Sync with Local Re-Embedding**: Share redacted MCPs, validated Skills, Roles, and non-expired Memories over `/share/v1/*` with Bearer auth (`--token`), mandatory consumer-side `SHA-256` verification, zero-trust local re-scanning, and automatic local re-embedding.
@@ -382,7 +382,7 @@ mcp-pita help [<command>]
 | `roo-code` | Roo Code | JSON | `<AppData>/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `.roo/mcp.json` | `~/.roo/skills` | `.roo/skills` |
 | `zed` | Zed | JSON | `~/.config/zed/settings.json` | `.zed/settings.json` | `~/.config/zed/skills` | `.zed/skills` |
 
-> `<AppData>` resolves to `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` / `~/.config` on Linux, and `%APPDATA%` on Windows. Detected CLIs (`claude`, `gemini`, `codex`, `opencode`, `antigravity`, `cursor-agent`) also power automatic agent-assisted skill scanning in [`internal/agentscan`](internal/agentscan/drivers.go). See [`docs/HARNESSES.md`](docs/HARNESSES.md) for full schema dialects and scanner details.
+> `<AppData>` resolves to `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` / `~/.config` on Linux, and `%APPDATA%` on Windows. Detected CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`) also power automatic agent-assisted skill scanning in [`internal/agentscan`](internal/agentscan/drivers.go). See [`docs/HARNESSES.md`](docs/HARNESSES.md) for full schema dialects and scanner details.
 
 ---
 
@@ -398,7 +398,7 @@ Every skill (`SKILL.md` + all auxiliary files) and MCP server passes through [`i
    - `prompt_injection`: Stealth/override directives and Markdown/HTML tracking exfiltration URLs.
    - `structure_safety` & `mcp_security`: Path traversal jailing, YAML frontmatter checks, stdio shell injection, insecure HTTP, and automatic secret redaction (`${KEY_NAME}`).
 2. **Sandboxed `libghostty-vt` Agent Harness Scan (`agentscan`)**:
-   - Runs `MCP_PITA_AGENT_SCANNER_CMD` or detected agent CLIs (`claude`, `gemini`, `codex`, `opencode`, `antigravity`, `cursor-agent`) inside an empty `os.MkdirTemp` directory and a `120x40` `libghostty-vt` PTY (`60s` timeout).
+   - Runs `MCP_PITA_AGENT_SCANNER_CMD` or detected agent CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`) inside an empty `os.MkdirTemp` directory and a `120x40` `libghostty-vt` PTY (`60s` timeout).
    - Wraps skill content in nonce-isolated `<untrusted_skill_payload nonce="...">` anti-prompt-injection tags.
    - Merges findings and scores via `MergeValidation` (`fail > warn > pass`), captures styled Ghostty HTML + plain text transcripts, and falls back harmlessly (`skipped_no_agent`) when no CLI is installed.
 

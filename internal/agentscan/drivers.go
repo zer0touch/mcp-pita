@@ -36,11 +36,10 @@ type agentSpec struct {
 }
 
 var supportedAgentSpecs = []agentSpec{
+	{binary: "agy", id: "antigravity", name: "Google Antigravity (agy)"},
 	{binary: "claude", id: "claude-code", name: "Claude Code"},
-	{binary: "gemini", id: "gemini-cli", name: "Gemini CLI"},
 	{binary: "codex", id: "codex", name: "OpenAI Codex CLI"},
 	{binary: "opencode", id: "opencode", name: "OpenCode"},
-	{binary: "antigravity", id: "antigravity", name: "Google Antigravity"},
 	{binary: "cursor-agent", id: "cursor", name: "Cursor"},
 }
 
@@ -78,13 +77,11 @@ func normalizeAgentID(id string) string {
 	switch strings.ToLower(strings.TrimSpace(id)) {
 	case "claude", "claude-code":
 		return "claude-code"
-	case "gemini", "gemini-cli":
-		return "gemini-cli"
 	case "codex":
 		return "codex"
 	case "opencode":
 		return "opencode"
-	case "antigravity":
+	case "agy", "antigravity", "gemini", "gemini-cli":
 		return "antigravity"
 	case "cursor", "cursor-agent":
 		return "cursor"
@@ -145,11 +142,6 @@ func prepareScanCommand(agent DetectedAgent, prompt string, workDir string, sepa
 		cmd.Env = buildAgentEnv(true)
 		displayCmd = "claude -p <review-prompt> --output-format text"
 
-	case "gemini-cli":
-		cmd = exec.Command(bin, "-p", prompt, "--output-format", "text")
-		cmd.Env = buildAgentEnv(false)
-		displayCmd = "gemini -p <review-prompt> --output-format text"
-
 	case "codex":
 		cmd = exec.Command(bin, "exec", prompt)
 		cmd.Env = buildAgentEnv(false)
@@ -161,9 +153,15 @@ func prepareScanCommand(agent DetectedAgent, prompt string, workDir string, sepa
 		displayCmd = "opencode run <review-prompt>"
 
 	case "antigravity":
-		cmd = exec.Command(bin, "-p", prompt)
+		cmd = exec.Command(bin,
+			"--output-format", "text",
+			"--sandbox",
+			"--disable-slash-commands",
+			"--mode", "plan",
+			"--print="+prompt,
+		)
 		cmd.Env = buildAgentEnv(false)
-		displayCmd = "antigravity -p <review-prompt>"
+		displayCmd = "agy --output-format text --sandbox --disable-slash-commands --mode plan --print=<review-prompt>"
 
 	case "cursor":
 		cmd = exec.Command(bin, "-p", prompt, "--output-format", "text")

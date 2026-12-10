@@ -36,7 +36,7 @@ flowchart LR
         DB[("Embedded SurrealDB v3<br/>(SurrealKV, In-Memory, or Remote)")]
         GHOSTTY["libghostty-vt Static Lib<br/>(120x40 PTY + HTML Snapshot)"]
         AGENTS["12 Harness Configs & Skills Dirs"]
-        CLIS["Local Agent CLIs<br/>(claude, gemini, codex, opencode, antigravity, cursor-agent)"]
+        CLIS["Local Agent CLIs<br/>(agy, claude, codex, opencode, cursor-agent)"]
     end
 
     CLI --> STORE
@@ -98,7 +98,7 @@ flowchart LR
 | **`embeddings`** | `internal/embeddings/` | Pure-Go `Embedder` interface (`384`-dim default), deterministic `LocalEmbedder` (`mcp-pita-hash-384-v1`), HTTP adapters for `OllamaEmbedder`, `OpenAIEmbedder`, and `GeminiEmbedder`, `Normalize`, `CosineSimilarity`, and `TextFor*` builders. |
 | **`validator`** | `internal/validator/` | Zero-external-dependency static security scanner (`30` skill rules, `32` MCP rules), risk scoring, YAML frontmatter syntax validation, hidden Unicode smuggling detection, and `RedactMCPForSharing`. |
 | **`terminal`** | `internal/terminal/` | CGO bindings over `libghostty-vt` (`go.mitchellh.com/libghostty`) and `creack/pty`, managing `120x40` PTY execution, async DSR/DA terminal replies, `SIGTERM`->`SIGKILL` teardown, and plain/HTML/VT screen snapshots. |
-| **`agentscan`** | `internal/agentscan/` | Automatic local coding-agent CLI detection (`claude`, `gemini`, `codex`, `opencode`, `antigravity`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`), sandboxed temp-dir execution, nonce-isolated anti-prompt-injection framing, JSON verdict extraction, and `MergeValidation`. |
+| **`agentscan`** | `internal/agentscan/` | Automatic local coding-agent CLI detection (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`), sandboxed temp-dir execution, nonce-isolated anti-prompt-injection framing, JSON verdict extraction, and `MergeValidation`. |
 | **`harness`** | `internal/harness/` | Registry of 12 coding harness adapters, `Env` injection, global/project marker detection, JSON/JSONC/TOML non-destructive config editing, atomic skill folder swaps, and reverse scanning. |
 | **`mcpserver`** | `internal/mcpserver/server.go` | Model Context Protocol JSON-RPC 2.0 server (`2025-03-26` & `2024-11-05`) over Streamable HTTP, SSE, and line-delimited stdio, exposing 15 (+1 gated) tools and 6 `pita://` resources. |
 | **`network`** | `internal/network/sync.go` | Share bundle construction (`BuildShareBundle` for MCPs, Skills, Roles, Memories), zero-trust peer pulling with local re-embedding (`PullFromPeer`, `PullFromPeerWithEmbedder`, `PullFromSavedPeerWithEmbedder`), and active non-loopback IPv4 URL discovery (`LocalShareURLs`). |
