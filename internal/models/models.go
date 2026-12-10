@@ -371,6 +371,100 @@ type CatalogueStats struct {
 	IndexedEmbeddings  int `json:"indexed_embeddings"`
 }
 
+// SkillImportResult summarizes discovering, scanning, and importing skills from an external source.
+type SkillImportResult struct {
+	Source      string          `json:"source"`
+	SourceKind  string          `json:"source_kind"` // "github"|"npx_skills"|"npm_package"|"raw_url"
+	ResolvedURL string          `json:"resolved_url,omitempty"`
+	SkillFilter string          `json:"skill_filter,omitempty"`
+	ScanOnly    bool            `json:"scan_only"`
+	Discovered  int             `json:"discovered"`
+	Imported    []Skill         `json:"imported,omitempty"`
+	Scanned     []Skill         `json:"scanned,omitempty"`
+	Rejected    []RejectedSkill `json:"rejected,omitempty"`
+	Errors      []string        `json:"errors,omitempty"`
+	ImportedAt  time.Time       `json:"imported_at"`
+}
+
+// OrcaProject describes a project tracked by Orca.
+type OrcaProject struct {
+	ID             string   `json:"id"`
+	DisplayName    string   `json:"display_name"`
+	Kind           string   `json:"kind,omitempty"`
+	Provider       string   `json:"provider,omitempty"`
+	Owner          string   `json:"owner,omitempty"`
+	Repo           string   `json:"repo,omitempty"`
+	RemoteURL      string   `json:"remote_url,omitempty"`
+	SourceRepoIDs  []string `json:"source_repo_ids,omitempty"`
+	WorkspaceCount int      `json:"workspace_count"`
+}
+
+// OrcaRepo describes a repository registered with Orca.
+type OrcaRepo struct {
+	ID          string `json:"id"`
+	Path        string `json:"path"`
+	DisplayName string `json:"display_name"`
+	Kind        string `json:"kind,omitempty"`
+	HostID      string `json:"host_id,omitempty"`
+	IsLocal     bool   `json:"is_local"`
+	RemoteURL   string `json:"remote_url,omitempty"`
+}
+
+// OrcaWorkspace describes an Orca workspace and its detected capabilities.
+type OrcaWorkspace struct {
+	ID                string   `json:"id"`
+	ProjectID         string   `json:"project_id,omitempty"`
+	ProjectName       string   `json:"project_name,omitempty"`
+	RepoID            string   `json:"repo_id,omitempty"`
+	HostID            string   `json:"host_id,omitempty"`
+	IsLocal           bool     `json:"is_local"`
+	Path              string   `json:"path"`
+	Branch            string   `json:"branch,omitempty"`
+	DisplayName       string   `json:"display_name"`
+	Status            string   `json:"status,omitempty"`
+	CreatedWithAgent  string   `json:"created_with_agent,omitempty"`
+	IsMainWorktree    bool     `json:"is_main_worktree"`
+	IsArchived        bool     `json:"is_archived"`
+	DetectedHarnesses []string `json:"detected_harnesses,omitempty"`
+	ConfiguredMCPs    []string `json:"configured_mcps,omitempty"`
+	InstalledSkills   []string `json:"installed_skills,omitempty"`
+}
+
+// OrcaDiscovery captures the result of discovering Orca projects, repos, and workspaces.
+type OrcaDiscovery struct {
+	OrcaCLIAvailable    bool            `json:"orca_cli_available"`
+	OrcaCLIPath         string          `json:"orca_cli_path,omitempty"`
+	DiscoveryMode       string          `json:"discovery_mode"` // "cli+fs"|"cli"|"filesystem"
+	Projects            []OrcaProject   `json:"projects,omitempty"`
+	Repos               []OrcaRepo      `json:"repos,omitempty"`
+	Workspaces          []OrcaWorkspace `json:"workspaces,omitempty"`
+	HostMCPCount        int             `json:"host_mcp_count"`
+	InstalledSkillCount int             `json:"installed_skill_count"`
+	Warnings            []string        `json:"warnings,omitempty"`
+	DiscoveredAt        time.Time       `json:"discovered_at"`
+}
+
+// OrcaConfigureRequest specifies MCP servers and skills to apply or remove in an Orca workspace.
+type OrcaConfigureRequest struct {
+	Workspace             string   `json:"workspace"`
+	MCPs                  []string `json:"mcps,omitempty"`
+	Skills                []string `json:"skills,omitempty"`
+	RemoveMCPs            []string `json:"remove_mcps,omitempty"`
+	RemoveSkills          []string `json:"remove_skills,omitempty"`
+	Harnesses             []string `json:"harnesses,omitempty"`
+	IncludeWorkspaceAgent bool     `json:"include_workspace_agent"`
+}
+
+// OrcaConfigureResult summarizes the outcome of configuring an Orca workspace.
+type OrcaConfigureResult struct {
+	Workspace       OrcaWorkspace   `json:"workspace"`
+	TargetHarnesses []string        `json:"target_harnesses"`
+	MCPResults      []ApplyResult   `json:"mcp_results,omitempty"`
+	SkillResults    []ApplyResult   `json:"skill_results,omitempty"`
+	BlockedSkills   []RejectedSkill `json:"blocked_skills,omitempty"`
+	Errors          []string        `json:"errors,omitempty"`
+}
+
 // MCPFilter filters MCPServer queries in the store.
 type MCPFilter struct {
 	Query         string        `json:"query,omitempty"`

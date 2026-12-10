@@ -87,7 +87,7 @@ func (a *Adapter) ProjectMarkers() []string {
 
 // MCPPath resolves the MCP configuration file path for the given scope and environment.
 func (a *Adapter) MCPPath(env Env, scope models.Scope, projectDir string) (string, error) {
-	env = normalizeEnv(env)
+	env = NormalizeEnv(env)
 	switch scope {
 	case models.ScopeGlobal:
 		if !a.supportsGlobal || a.globalMCPPathFn == nil {
@@ -109,7 +109,7 @@ func (a *Adapter) MCPPath(env Env, scope models.Scope, projectDir string) (strin
 
 // SkillsDir resolves the skills directory path for the given scope and environment.
 func (a *Adapter) SkillsDir(env Env, scope models.Scope, projectDir string) (string, error) {
-	env = normalizeEnv(env)
+	env = NormalizeEnv(env)
 	if !a.supportsSkills {
 		return "", fmt.Errorf("harness %q does not support skills", a.id)
 	}
@@ -150,7 +150,7 @@ func (a *Adapter) DetectGlobal(env Env) bool {
 	if !a.supportsGlobal {
 		return false
 	}
-	env = normalizeEnv(env)
+	env = NormalizeEnv(env)
 	if a.detectGlobalCustom != nil {
 		return a.detectGlobalCustom(env)
 	}
@@ -171,7 +171,7 @@ func (a *Adapter) DetectGlobal(env Env) bool {
 
 // Info builds a models.HarnessInfo snapshot for the given environment and project directory.
 func (a *Adapter) Info(env Env, projectDir string) models.HarnessInfo {
-	env = normalizeEnv(env)
+	env = NormalizeEnv(env)
 
 	info := models.HarnessInfo{
 		ID:              a.id,
@@ -506,7 +506,47 @@ func defaultAdapters() []*Adapter {
 				return filepath.Join(env.HomeDir, ".config", "zed", "skills")
 			},
 		},
+		{
+			id:              "orca",
+			name:            "Orca",
+			vendor:          "Orca",
+			configFormat:    formatJSON,
+			rootKey:         "mcpServers",
+			schema:          schemaStandard,
+			supportsGlobal:  true,
+			supportsProject: true,
+			supportsSkills:  true,
+			projectMCPPath:  ".orca/mcp.json",
+			projectSkillDir: ".agents/skills",
+			projectMarkers:  []string{".orca", "orca.yaml", ".orca/mcp.json"},
+			globalMCPPathFn: func(env Env) string {
+				return filepath.Join(env.HomeDir, ".orca", "mcp.json")
+			},
+			globalSkillsDirFn: func(env Env) string {
+				return filepath.Join(env.HomeDir, ".agents", "skills")
+			},
+			detectGlobalCustom: OrcaGlobalDetected,
+		},
 	}
+}
+
+// OrcaGlobalDetected reports whether Orca's global user directories (~/.orca,
+// ~/orca/workspaces, ~/orca/projects, or <AppData>/orca) exist inside env without
+// inspecting host-level paths outside Env.
+func OrcaGlobalDetected(env Env) bool {
+	env = NormalizeEnv(env)
+	if env.HomeDir != "" {
+		if pathExists(filepath.Join(env.HomeDir, ".orca")) ||
+			pathExists(filepath.Join(env.HomeDir, ".orca", "mcp.json")) ||
+			pathExists(filepath.Join(env.HomeDir, "orca", "workspaces")) ||
+			pathExists(filepath.Join(env.HomeDir, "orca", "projects")) {
+			return true
+		}
+	}
+	if env.AppDataDir != "" && pathExists(filepath.Join(env.AppDataDir, "orca")) {
+		return true
+	}
+	return false
 }
 
 func resolveMCPSlug(mcp models.MCPServer) (string, error) {

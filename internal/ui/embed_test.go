@@ -98,6 +98,14 @@ func TestHandlerServesEmbeddedAssets(t *testing.T) {
 			wantContain: `data-nav="memories"`,
 		},
 		{
+			name:        "spa orca route fallback",
+			method:      http.MethodGet,
+			path:        "/orca",
+			wantCode:    http.StatusOK,
+			wantType:    "text/html",
+			wantContain: `data-nav="orca"`,
+		},
+		{
 			name:     "api route not masked by spa fallback",
 			method:   http.MethodGet,
 			path:     "/api/v1/unknown",
@@ -229,6 +237,81 @@ func TestV2AssetsContainRequiredFeatures(t *testing.T) {
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}
+
+func TestV3AssetsContainRequiredFeatures(t *testing.T) {
+	t.Parallel()
+
+	h := ui.Handler()
+
+	fetch := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	indexHTML := fetch("/index.html")
+	for _, want := range []string{
+		`data-nav="orca"`,
+		`<span class="rail-text">Orca</span>`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+
+	stylesCSS := fetch("/styles.css")
+	for _, want := range []string{
+		".stats-grid-6",
+		".orca-projects-strip",
+		".orca-workspace-card",
+		".import-result-card",
+		"repeat(9,",
+	} {
+		if !strings.Contains(stylesCSS, want) {
+			t.Fatalf("styles.css missing %q", want)
+		}
+	}
+
+	appJS := fetch("/app.js")
+	for _, want := range []string{
+		"Import from GitHub / npx",
+		"/api/v1/skills/import",
+		"/api/v1/orca/discover",
+		"/api/v1/orca/workspaces/configure",
+		`id: "orca"`,
+		"~/.orca/mcp.json",
+		".orca/mcp.json",
+		`"orca"`,
+		"Inspect Ghostty Transcript",
+		"allow_unsafe",
+		"scan_only",
+		"skill_filter",
+		"include_workspace_agent",
+		"import_skill_from_source",
+		"discover_orca_workspaces",
+		"configure_orca_workspace",
+		"Frontier Agent Harnesses",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+
+	for _, unwanted := range []string{
+		"Across 12 Harnesses",
+		"Inspect 12 Harnesses",
+		"12 Frontier Agent Harnesses",
+	} {
+		if strings.Contains(appJS, unwanted) {
+			t.Fatalf("app.js still contains stale harness count %q", unwanted)
 		}
 	}
 }

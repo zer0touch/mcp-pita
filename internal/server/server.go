@@ -21,6 +21,8 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/orca"
+	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/terminal"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -34,8 +36,10 @@ type Config struct {
 	Registry     *harness.Registry
 	MCPServer    *mcpserver.Server
 	UIHandler    http.Handler
-	Embedder     embeddings.Embedder // defaults to LocalEmbedder when nil in New
-	AgentScanner *agentscan.Scanner  // defaults to agentscan.NewScanner("", "", 0) when nil in New
+	Embedder     embeddings.Embedder   // defaults to LocalEmbedder when nil in New
+	AgentScanner *agentscan.Scanner    // defaults to agentscan.NewScanner("", "", 0) when nil in New
+	Orca         *orca.Client          // defaults to orca.NewClient(cfg.Registry.Env()) when nil in New
+	Importer     *skillimport.Importer // defaults to skillimport.NewImporter(...) when nil in New
 	Version      string
 	NodeName     string
 	BindAddr     string
@@ -59,6 +63,12 @@ func New(cfg Config) *Server {
 	if cfg.AgentScanner == nil {
 		cfg.AgentScanner = agentscan.NewScanner("", "", 0)
 	}
+	if cfg.Orca == nil {
+		cfg.Orca = orca.NewClient(cfg.Registry.Env())
+	}
+	if cfg.Importer == nil {
+		cfg.Importer = skillimport.NewImporter(cfg.Store, cfg.Embedder, cfg.AgentScanner)
+	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
 	}
@@ -75,6 +85,8 @@ func New(cfg Config) *Server {
 			Registry:          cfg.Registry,
 			Embedder:          cfg.Embedder,
 			AgentScanner:      cfg.AgentScanner,
+			Orca:              cfg.Orca,
+			Importer:          cfg.Importer,
 			Version:           cfg.Version,
 			DefaultProjectDir: cfg.ProjectDir,
 		})
@@ -87,6 +99,23 @@ func (s *Server) embedder() embeddings.Embedder {
 		return s.cfg.Embedder
 	}
 	return embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
+}
+
+func (s *Server) orcaClient() *orca.Client {
+	if s.cfg.Orca != nil {
+		return s.cfg.Orca
+	}
+	if s.cfg.Registry != nil {
+		return orca.NewClient(s.cfg.Registry.Env())
+	}
+	return orca.NewClient(harness.DefaultEnv())
+}
+
+func (s *Server) skillImporter() *skillimport.Importer {
+	if s.cfg.Importer != nil {
+		return s.cfg.Importer
+	}
+	return skillimport.NewImporter(s.cfg.Store, s.embedder(), s.scannerForRequest(""))
 }
 
 func (s *Server) scannerForRequest(agentScanner string) *agentscan.Scanner {
@@ -123,6 +152,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/skills", s.handleListSkills)
 	mux.HandleFunc("POST /api/v1/skills", s.handleCreateSkill)
 	mux.HandleFunc("POST /api/v1/skills/validate", s.handleValidateSkill)
+	mux.HandleFunc("POST /api/v1/skills/import", s.handleImportSkills)
 	mux.HandleFunc("GET /api/v1/skills/{slug}", s.handleGetSkill)
 	mux.HandleFunc("PUT /api/v1/skills/{slug}", s.handleUpdateSkill)
 	mux.HandleFunc("DELETE /api/v1/skills/{slug}", s.handleDeleteSkill)
@@ -133,6 +163,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/harnesses", s.handleListHarnesses)
 	mux.HandleFunc("POST /api/v1/harnesses/scan", s.handleScanHarnesses)
 	mux.HandleFunc("GET /api/v1/installations", s.handleListInstallations)
+
+	mux.HandleFunc("GET /api/v1/orca/discover", s.handleOrcaDiscover)
+	mux.HandleFunc("POST /api/v1/orca/workspaces/configure", s.handleOrcaConfigure)
 
 	mux.HandleFunc("GET /api/v1/scanner/agents", s.handleScannerAgents)
 

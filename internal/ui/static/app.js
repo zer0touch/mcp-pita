@@ -17,7 +17,8 @@
     { id: "opencode", name: "OpenCode", vendor: "SST / Anomaly", config_format: "json", supports_global: true, supports_project: true, supports_skills: true, global_mcp_path: "~/.config/opencode/opencode.json", project_mcp_path: "opencode.json", global_skills_dir: "~/.config/opencode/skills", project_skills_dir: ".opencode/skills", project_markers: ["opencode.json", ".opencode"] },
     { id: "cline", name: "Cline", vendor: "Cline", config_format: "json", supports_global: true, supports_project: true, supports_skills: true, global_mcp_path: "Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json", project_mcp_path: ".cline/mcp.json", global_skills_dir: "~/.cline/skills", project_skills_dir: ".cline/skills", project_markers: [".cline", ".clinerules"] },
     { id: "roo-code", name: "Roo Code", vendor: "Roo Code", config_format: "json", supports_global: true, supports_project: true, supports_skills: true, global_mcp_path: "Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json", project_mcp_path: ".roo/mcp.json", global_skills_dir: "~/.roo/skills", project_skills_dir: ".roo/skills", project_markers: [".roo", ".roorules"] },
-    { id: "zed", name: "Zed", vendor: "Zed Industries", config_format: "json", supports_global: true, supports_project: true, supports_skills: true, global_mcp_path: "~/.config/zed/settings.json", project_mcp_path: ".zed/settings.json", global_skills_dir: "~/.zed/skills", project_skills_dir: ".zed/skills", project_markers: [".zed"] }
+    { id: "zed", name: "Zed", vendor: "Zed Industries", config_format: "json", supports_global: true, supports_project: true, supports_skills: true, global_mcp_path: "~/.config/zed/settings.json", project_mcp_path: ".zed/settings.json", global_skills_dir: "~/.zed/skills", project_skills_dir: ".zed/skills", project_markers: [".zed"] },
+    { id: "orca", name: "Orca", vendor: "Orca", config_format: "json", supports_global: true, supports_project: true, supports_skills: true, global_mcp_path: "~/.orca/mcp.json", project_mcp_path: ".orca/mcp.json", global_skills_dir: "~/.agents/skills", project_skills_dir: ".agents/skills", project_markers: [".orca", "orca.yaml", ".orca/mcp.json"] }
   ];
 
   const PLAYGROUND_PRESETS = {
@@ -171,6 +172,53 @@
           note: "Required build configuration for native dependencies"
         }
       }
+    },
+    import_skill_from_source: {
+      jsonrpc: "2.0",
+      id: 14,
+      method: "tools/call",
+      params: {
+        name: "import_skill_from_source",
+        arguments: {
+          source: "https://github.com/vercel-labs/agent-skills",
+          skill_filter: "",
+          scan_only: true,
+          skip_agent_scan: false,
+          allow_unsafe: false,
+          shareable: true,
+          tags: ["imported", "github"]
+        }
+      }
+    },
+    discover_orca_workspaces: {
+      jsonrpc: "2.0",
+      id: 15,
+      method: "tools/call",
+      params: {
+        name: "discover_orca_workspaces",
+        arguments: {
+          project_filter: "",
+          local_only: false,
+          include_archived: false
+        }
+      }
+    },
+    configure_orca_workspace: {
+      jsonrpc: "2.0",
+      id: 16,
+      method: "tools/call",
+      params: {
+        name: "configure_orca_workspace",
+        arguments: {
+          workspace: "my-project/main",
+          mcps: [],
+          skills: [],
+          remove_mcps: [],
+          remove_skills: [],
+          harnesses: ["orca"],
+          include_workspace_agent: true
+        }
+      }
     }
   };
 
@@ -248,6 +296,15 @@
       response: null,
       clientTarget: "antigravity",
       clientMode: "http"
+    },
+    orca: {
+      discovery: null,
+      error: "",
+      filters: {
+        project: "",
+        localOnly: false,
+        includeArchived: false
+      }
     }
   };
 
@@ -627,6 +684,24 @@
     }
   }
 
+  async function loadOrcaDiscovery() {
+    state.orca.error = "";
+    try {
+      const f = state.orca.filters;
+      const params = new URLSearchParams();
+      if (f.project && f.project.trim()) params.set("project", f.project.trim());
+      if (f.localOnly) params.set("local_only", "true");
+      if (f.includeArchived) params.set("include_archived", "true");
+      const qs = params.toString();
+      const res = await apiFetch("/api/v1/orca/discover" + (qs ? "?" + qs : ""));
+      state.orca.discovery = res;
+      return res;
+    } catch (err) {
+      state.orca.error = err && err.message ? err.message : "Failed to discover Orca workspaces";
+      throw err;
+    }
+  }
+
   async function refreshCurrentView() {
     await Promise.all([loadHealth(), loadScannerAgents()]);
     try {
@@ -659,6 +734,9 @@
         case "harnesses":
           await Promise.all([loadHarnesses(), loadInstallations()]);
           break;
+        case "orca":
+          await Promise.all([loadOrcaDiscovery(), loadMCPs(), loadSkills(), loadHarnesses()]);
+          break;
         case "network":
           await Promise.all([loadNetworkInfo(), loadPeers()]);
           break;
@@ -675,7 +753,7 @@
   // Routing
   // =========================================================================
 
-  const VALID_ROUTES = ["dashboard", "mcps", "skills", "roles", "memories", "harnesses", "network", "playground"];
+  const VALID_ROUTES = ["dashboard", "mcps", "skills", "roles", "memories", "harnesses", "orca", "network", "playground"];
 
   function resolveInitialRoute() {
     const hash = window.location.hash.replace(/^#\/?/, "");
@@ -758,14 +836,15 @@
       '<section class="hero-panel glass-surface">' +
         '<div class="hero-content">' +
           '<span class="hero-eyebrow"><span class="status-dot dot-ok"></span> Security-First MCP &amp; Skill Control Plane</span>' +
-          '<h1 class="hero-title">Manage MCPs &amp; Agent Skills Across 12 Harnesses</h1>' +
+          '<h1 class="hero-title">Manage MCPs &amp; Agent Skills Across ' + escapeHtml(harnesses.length) + ' Harnesses</h1>' +
           '<p class="hero-desc">Catalogue stdio &amp; HTTP/SSE servers, scan skills for credential harvesting, prompt injection, and RCE before deployment, and sync validated bundles across your team.</p>' +
           '<div class="hero-actions">' +
             '<button type="button" class="m3-btn m3-btn-filled" id="dash-add-mcp">+ Add MCP Server</button>' +
             '<button type="button" class="m3-btn m3-btn-tonal" id="dash-add-skill">+ Scan &amp; Add Skill</button>' +
             '<button type="button" class="m3-btn m3-btn-secondary" id="dash-discover-btn">Discover Capabilities</button>' +
             '<button type="button" class="m3-btn m3-btn-tonal" id="dash-bootstrap-btn">Bootstrap Blank Agent</button>' +
-            '<button type="button" class="m3-btn m3-btn-outlined" id="dash-go-harnesses">Inspect 12 Harnesses</button>' +
+            '<button type="button" class="m3-btn m3-btn-tonal" id="dash-go-orca">Orca Workspaces</button>' +
+            '<button type="button" class="m3-btn m3-btn-outlined" id="dash-go-harnesses">Inspect ' + escapeHtml(harnesses.length) + ' Harnesses</button>' +
             '<button type="button" class="m3-btn m3-btn-outlined" id="dash-go-playground">MCP Playground</button>' +
           "</div>" +
         "</div>" +
@@ -843,6 +922,8 @@
         navigateTo("memories");
       });
     }
+    const bOrca = document.getElementById("dash-go-orca");
+    if (bOrca) bOrca.addEventListener("click", function () { navigateTo("orca"); });
     const b3 = document.getElementById("dash-go-harnesses");
     if (b3) b3.addEventListener("click", function () { navigateTo("harnesses"); });
     const b4 = document.getElementById("dash-go-playground");
@@ -1589,7 +1670,10 @@
           '<h1 class="view-title">Skills &amp; Security Lab</h1>' +
           '<p class="view-subtitle">Every SKILL.md and auxiliary script is statically scanned for credential harvesting, exfiltration, RCE, and prompt injection.</p>' +
         "</div>" +
-        '<button type="button" class="m3-btn m3-btn-filled" id="btn-new-skill">+ Add &amp; Scan Skill</button>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+          '<button type="button" class="m3-btn m3-btn-tonal" id="btn-import-skill">Import from GitHub / npx</button>' +
+          '<button type="button" class="m3-btn m3-btn-filled" id="btn-new-skill">+ Add &amp; Scan Skill</button>' +
+        "</div>" +
       "</section>" +
 
       '<section class="panel glass-surface filter-bar">' +
@@ -1612,6 +1696,9 @@
   }
 
   function bindSkillsEvents() {
+    const importBtn = document.getElementById("btn-import-skill");
+    if (importBtn) importBtn.addEventListener("click", function () { openSkillImportDialog(""); });
+
     const newBtn = document.getElementById("btn-new-skill");
     if (newBtn) newBtn.addEventListener("click", function () { openSkillDialog(null); });
 
@@ -1903,6 +1990,32 @@
     return out;
   }
 
+  function renderFindingCardsHtml(findings, emptyMessage) {
+    if (!Array.isArray(findings) || !findings.length) {
+      return '<div class="finding-card" style="border-color:var(--pass-border);"><strong style="color:var(--pass-fg);">All security checks passed!</strong><span style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(emptyMessage || "Zero malicious indicators or policy violations detected across SKILL.md and auxiliary files.") + "</span></div>";
+    }
+    return findings.map(function (f) {
+      const sev = String(f.severity || "low").toLowerCase();
+      const sevBadge = sev === "critical" || sev === "high" ? "badge-fail" : (sev === "medium" ? "badge-warn" : "badge-subtle");
+      return (
+        '<div class="finding-card">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
+              '<span class="m3-badge ' + sevBadge + '">' + escapeHtml(sev.toUpperCase()) + "</span>" +
+              '<code class="mono" style="font-size:12px;font-weight:700;">' + escapeHtml(f.rule_id || "RULE") + "</code>" +
+              '<span class="m3-badge badge-subtle">' + escapeHtml(f.category || "policy") + "</span>" +
+            "</div>" +
+            (f.file ? '<code class="mono" style="font-size:11.5px;color:var(--text-muted);">' + escapeHtml(f.file) + (f.line ? ":" + escapeHtml(f.line) : "") + "</code>" : "") +
+          "</div>" +
+          '<div style="font-size:13.5px;font-weight:700;">' + escapeHtml(f.title || "") + "</div>" +
+          '<div style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(f.message || "") + "</div>" +
+          (f.match ? '<div class="code-preview">' + escapeHtml(f.match) + "</div>" : "") +
+          (f.remediation ? '<div style="font-size:12px;color:var(--m3-on-secondary-container);background:var(--m3-secondary-container);padding:8px 10px;border-radius:8px;"><strong>Remediation:</strong> ' + escapeHtml(f.remediation) + "</div>" : "") +
+        "</div>"
+      );
+    }).join("");
+  }
+
   function renderValidationFindingsHtml(report) {
     if (!report) return '<p style="margin:0;color:var(--text-secondary);">No validation report available yet. Run a security scan.</p>';
     const status = String(report.status || "pending").toLowerCase();
@@ -1951,29 +2064,7 @@
       "</div>";
 
     const terminalViewerHtml = renderGhosttyTerminalCard(agentScan);
-
-    const findingsHtml = findings.length
-      ? findings.map(function (f) {
-          const sev = String(f.severity || "low").toLowerCase();
-          const sevBadge = sev === "critical" || sev === "high" ? "badge-fail" : (sev === "medium" ? "badge-warn" : "badge-subtle");
-          return (
-            '<div class="finding-card">' +
-              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
-                '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
-                  '<span class="m3-badge ' + sevBadge + '">' + escapeHtml(sev.toUpperCase()) + "</span>" +
-                  '<code class="mono" style="font-size:12px;font-weight:700;">' + escapeHtml(f.rule_id || "RULE") + "</code>" +
-                  '<span class="m3-badge badge-subtle">' + escapeHtml(f.category || "policy") + "</span>" +
-                "</div>" +
-                (f.file ? '<code class="mono" style="font-size:11.5px;color:var(--text-muted);">' + escapeHtml(f.file) + (f.line ? ":" + escapeHtml(f.line) : "") + "</code>" : "") +
-              "</div>" +
-              '<div style="font-size:13.5px;font-weight:700;">' + escapeHtml(f.title || "") + "</div>" +
-              '<div style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(f.message || "") + "</div>" +
-              (f.match ? '<div class="code-preview">' + escapeHtml(f.match) + "</div>" : "") +
-              (f.remediation ? '<div style="font-size:12px;color:var(--m3-on-secondary-container);background:var(--m3-secondary-container);padding:8px 10px;border-radius:8px;"><strong>Remediation:</strong> ' + escapeHtml(f.remediation) + "</div>" : "") +
-            "</div>"
-          );
-        }).join("")
-      : '<div class="finding-card" style="border-color:var(--pass-border);"><strong style="color:var(--pass-fg);">All security checks passed!</strong><span style="font-size:12.5px;color:var(--text-secondary);">Zero malicious indicators or policy violations detected across SKILL.md and auxiliary files.</span></div>';
+    const findingsHtml = renderFindingCardsHtml(findings);
 
     return (
       (status === "fail"
@@ -2271,6 +2362,296 @@
         btn.textContent = isEdit ? "Save & Validate" : "Create & Validate";
       }
     });
+  }
+
+  function renderSkillImportItemCard(sk, idx) {
+    const report = sk.validation || {
+      status: sk.validation_status,
+      risk_score: sk.risk_score,
+      findings: [],
+      checked_rules: 0
+    };
+    const status = String(sk.validation_status || report.status || "pending").toLowerCase();
+    const score = Number(sk.risk_score !== undefined ? sk.risk_score : (report.risk_score || 0));
+    const barColor = status === "fail" ? "var(--fail-fg)" : (status === "warn" ? "var(--warn-fg)" : "var(--pass-fg)");
+    const riskColor = status === "fail" ? "var(--fail-fg)" : (status === "warn" ? "var(--warn-fg)" : "var(--pass-fg)");
+    const riskBorder = status === "fail" ? "var(--fail-border)" : (status === "warn" ? "var(--warn-border)" : "var(--pass-border)");
+    const riskBg = status === "fail" ? "var(--fail-bg)" : (status === "warn" ? "var(--warn-bg)" : "var(--pass-bg)");
+
+    const findings = mergeValidationFindings(report);
+    const staticStatus = deriveStaticScannerStatus(report, findings);
+    const agentScan = report.agent_scan || null;
+    const agentBadge = agentStatusBadgeInfo(agentScan);
+    const hasTranscript = Boolean(agentScan && (String(agentScan.terminal_html || "").trim() || String(agentScan.terminal_plain || "").trim()));
+    const transcriptPanelId = "import-ghostty-" + idx;
+    const findingsPanelId = "import-findings-" + idx;
+    const shaShort = sk.sha256 ? String(sk.sha256).slice(0, 12) : "unhashed";
+    const fileCount = sk.files ? Object.keys(sk.files).length : 0;
+
+    return (
+      '<article class="import-result-card">' +
+        '<div class="card-head">' +
+          '<div style="min-width:0;">' +
+            '<h3 class="card-title">' + escapeHtml(sk.name || sk.slug) + "</h3>" +
+            '<div class="card-slug">' + escapeHtml(sk.slug) + (sk.version ? " &middot; v" + escapeHtml(sk.version) : "") + " &middot; SHA " + escapeHtml(shaShort) + "</div>" +
+          "</div>" +
+          '<span class="risk-pill" style="color:' + riskColor + ";border-color:" + riskBorder + ";background:" + riskBg + ';">Risk ' + escapeHtml(score) + "/100</span>" +
+        "</div>" +
+        (sk.description ? '<p class="card-desc">' + escapeHtml(sk.description) + "</p>" : "") +
+        '<div class="tags-row">' +
+          '<span class="m3-badge ' + statusBadgeClass(status) + '">Overall: ' + escapeHtml(status.toUpperCase()) + "</span>" +
+          '<span class="m3-badge ' + statusBadgeClass(staticStatus) + '">Static: ' + escapeHtml(staticStatus.toUpperCase()) + "</span>" +
+          '<span class="m3-badge ' + agentBadge.cls + '">Agent: ' + escapeHtml(agentBadge.label) + (agentScan && agentScan.harness_id ? " (" + escapeHtml(agentScan.harness_id) + ")" : "") + "</span>" +
+          (fileCount ? '<span class="m3-badge badge-primary">' + escapeHtml(fileCount) + " aux file(s)</span>" : "") +
+          '<span class="m3-badge ' + (sk.shareable ? "badge-secondary" : "badge-subtle") + '">' + (sk.shareable ? "Shareable" : "Quarantined/Private") + "</span>" +
+        "</div>" +
+        '<div class="risk-meter-track"><div class="risk-meter-fill" style="width:' + Math.min(100, Math.max(0, score)) + "%;background:" + barColor + ';"></div></div>' +
+        (report.summary ? '<div style="font-size:12px;color:var(--text-secondary);">' + escapeHtml(report.summary) + "</div>" : "") +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" data-toggle-import-findings="' + findingsPanelId + '">' +
+            (findings.length ? "Findings (" + escapeHtml(findings.length) + ")" : "Findings (0)") +
+          "</button>" +
+          (hasTranscript
+            ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-toggle-import-ghostty="' + transcriptPanelId + '">Inspect Ghostty Transcript</button>'
+            : '<span class="m3-badge badge-subtle">No Ghostty transcript</span>') +
+        "</div>" +
+        '<div id="' + findingsPanelId + '" style="display:' + (findings.length ? "flex" : "none") + ';flex-direction:column;gap:8px;">' +
+          renderFindingCardsHtml(findings) +
+        "</div>" +
+        (hasTranscript
+          ? '<div id="' + transcriptPanelId + '" style="display:none;">' + renderGhosttyTerminalCard(agentScan) + "</div>"
+          : "") +
+      "</article>"
+    );
+  }
+
+  function renderSkillImportResultsHtml(res) {
+    const isPreview = Boolean(res && res.scan_only);
+    const items = isPreview
+      ? (Array.isArray(res.scanned) ? res.scanned : [])
+      : (Array.isArray(res.imported) ? res.imported : []);
+    const rejected = Array.isArray(res && res.rejected) ? res.rejected : [];
+    const errors = Array.isArray(res && res.errors) ? res.errors : [];
+
+    const itemCards = items.map(function (sk, idx) {
+      return renderSkillImportItemCard(sk, idx);
+    }).join("");
+
+    const rejectedCards = rejected.map(function (rej) {
+      return (
+        '<div class="finding-card" style="border-color:var(--fail-border);">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong class="mono">' + escapeHtml(rej.slug || "rejected-skill") + "</strong>" +
+            '<span class="m3-badge badge-fail">' + escapeHtml(String(rej.status || "fail").toUpperCase()) + " &middot; Risk " + escapeHtml(rej.risk_score || 0) + "/100</span>" +
+          "</div>" +
+          '<div style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(rej.reason || "Blocked by security scanner") + "</div>" +
+        "</div>"
+      );
+    }).join("");
+
+    return (
+      '<div style="display:flex;flex-direction:column;gap:12px;padding-top:4px;border-top:1px solid var(--glass-border);">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:14px;">' + (isPreview ? "Scan Preview Results" : "Import Results") + "</strong>" +
+            (res.source_kind ? '<span class="m3-badge badge-primary mono">' + escapeHtml(res.source_kind) + "</span>" : "") +
+            '<span class="m3-badge ' + (isPreview ? "badge-secondary" : "badge-pass") + '">' + (isPreview ? "Preview Only (Not Saved)" : "Persisted to Catalogue") + "</span>" +
+          "</div>" +
+          (res.imported_at ? '<span style="font-size:11.5px;color:var(--text-muted);">' + escapeHtml(formatTime(res.imported_at)) + "</span>" : "") +
+        "</div>" +
+        '<div class="import-summary-grid">' +
+          '<div class="stat-card glass-surface" style="padding:12px 14px;"><span class="stat-label">Discovered</span><span class="stat-value" style="font-size:22px;">' + escapeHtml(res.discovered || 0) + "</span></div>" +
+          '<div class="stat-card glass-surface" style="padding:12px 14px;"><span class="stat-label">' + (isPreview ? "Scanned" : "Imported") + '</span><span class="stat-value" style="font-size:22px;color:var(--pass-fg);">' + escapeHtml(items.length) + "</span></div>" +
+          '<div class="stat-card glass-surface" style="padding:12px 14px;"><span class="stat-label">Rejected</span><span class="stat-value" style="font-size:22px;color:' + (rejected.length ? "var(--fail-fg)" : "var(--text-muted)") + ';">' + escapeHtml(rejected.length) + "</span></div>" +
+        "</div>" +
+        (res.resolved_url
+          ? '<div class="audit-row"><div style="min-width:0;"><span class="field-label" style="display:block;">Resolved Source URL</span><code class="mono" style="font-size:12px;word-break:break-all;">' + escapeHtml(res.resolved_url) + '</code></div><button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="import-copy-resolved">Copy URL</button></div>'
+          : "") +
+        (errors.length
+          ? '<div class="finding-card" style="border-color:var(--warn-border);"><strong style="color:var(--warn-fg);">Warnings / Errors</strong><pre class="pre-code">' + escapeHtml(errors.join("\n")) + "</pre></div>"
+          : "") +
+        (itemCards ? '<div style="display:flex;flex-direction:column;gap:10px;">' + itemCards + "</div>" : "") +
+        (rejectedCards
+          ? '<div class="field-group"><span class="field-label" style="color:var(--fail-fg);">Rejected by Security Gate (' + escapeHtml(rejected.length) + ")</span>" + rejectedCards + "</div>"
+          : "") +
+        (!itemCards && !rejectedCards
+          ? '<div class="finding-card"><strong>No skills discovered</strong><span style="font-size:12.5px;color:var(--text-secondary);">Ensure the repository or package contains a SKILL.md file or adjust the skill filter.</span></div>'
+          : "") +
+      "</div>"
+    );
+  }
+
+  function openSkillImportDialog(initialSource) {
+    const examples = [
+      "https://github.com/owner/repo",
+      "owner/repo",
+      "https://skills.sh/owner/repo",
+      "npx skills add owner/repo --skill name",
+      "npx @scope/pkg"
+    ];
+
+    const body =
+      '<div style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="field-group">' +
+          '<label class="field-label" for="import-source">Skill Source (GitHub URL, shorthand, skills.sh, or npx command) *</label>' +
+          '<input id="import-source" class="m3-input mono" placeholder="https://github.com/owner/repo, owner/repo, https://skills.sh/..., npx skills add owner/repo --skill name, or npx @scope/pkg" value="' + escapeHtml(initialSource || "") + '">' +
+          '<div class="quick-pick-chips">' +
+            examples.map(function (ex) {
+              return '<button type="button" class="quick-pick-chip" data-import-example="' + escapeHtml(ex) + '">' + escapeHtml(ex) + "</button>";
+            }).join("") +
+          "</div>" +
+          '<span class="field-hint">Zero-arbitrary-execution fetcher: clones repos with git hooks disabled and unpacks npm tarballs in-memory without running postinstall scripts.</span>' +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="import-skill-filter">Skill Filter (--skill override, optional)</label>' +
+            '<input id="import-skill-filter" class="m3-input mono" placeholder="e.g. pdf-extract">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="import-tags">Tags (comma-separated, optional)</label>' +
+            '<input id="import-tags" class="m3-input" placeholder="imported, github, security">' +
+          "</div>" +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Shareable with Network Peers</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Automatically forced off if static or agent validation returns FAIL.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="import-shareable" type="checkbox" checked><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Skip Agent Harness Scan</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Off by default — runs Dual Scan (Static Rules + local Agent CLI inside libghostty PTY).</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="import-skip-agent-scan" type="checkbox"><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Allow Unsafe Quarantine</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Import FAIL skills as quarantined (non-shareable and deployment-blocked) instead of rejecting them.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="import-allow-unsafe" type="checkbox"><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+        '<div id="import-results-box" style="display:none;"></div>' +
+      "</div>";
+
+    const footer =
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-secondary" id="import-preview-btn">Scan Preview</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="import-submit-btn">Scan &amp; Import</button>';
+
+    const root = openModal("Import from GitHub / npx", body, footer, { wide: true });
+
+    root.querySelectorAll("[data-import-example]").forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        const inp = root.querySelector("#import-source");
+        if (inp) {
+          inp.value = chip.getAttribute("data-import-example");
+          inp.focus();
+        }
+      });
+    });
+
+    async function runImport(scanOnly) {
+      const source = root.querySelector("#import-source").value.trim();
+      if (!source) {
+        showToast("Enter a GitHub URL, owner/repo, skills.sh URL, or npx command", "warn");
+        return;
+      }
+
+      const payload = {
+        source: source,
+        skill_filter: root.querySelector("#import-skill-filter").value.trim(),
+        scan_only: Boolean(scanOnly),
+        skip_agent_scan: Boolean(root.querySelector("#import-skip-agent-scan").checked),
+        allow_unsafe: Boolean(root.querySelector("#import-allow-unsafe").checked),
+        shareable: Boolean(root.querySelector("#import-shareable").checked),
+        tags: parseListInput(root.querySelector("#import-tags").value)
+      };
+
+      const previewBtn = root.querySelector("#import-preview-btn");
+      const submitBtn = root.querySelector("#import-submit-btn");
+      const resultsBox = root.querySelector("#import-results-box");
+      previewBtn.disabled = true;
+      submitBtn.disabled = true;
+      previewBtn.textContent = scanOnly ? "Scanning Preview..." : "Scan Preview";
+      submitBtn.textContent = !scanOnly ? "Scanning & Importing..." : "Scan & Import";
+      resultsBox.style.display = "block";
+      resultsBox.innerHTML =
+        '<div class="finding-card" style="align-items:center;padding:22px;">' +
+          '<div class="spinner"></div>' +
+          '<span style="font-size:13px;color:var(--text-secondary);">' +
+            (payload.skip_agent_scan ? "Fetching &amp; running static security scan..." : "Fetching &amp; running Dual Scan (Static + Agent Harness PTY)...") +
+          "</span>" +
+        "</div>";
+
+      try {
+        const res = await apiFetch("/api/v1/skills/import", {
+          method: "POST",
+          body: payload
+        });
+        resultsBox.innerHTML = renderSkillImportResultsHtml(res);
+        hydrateGhosttyViewers(resultsBox);
+
+        const copyBtn = resultsBox.querySelector("#import-copy-resolved");
+        if (copyBtn && res.resolved_url) {
+          copyBtn.addEventListener("click", function () {
+            copyText(res.resolved_url, "resolved URL");
+          });
+        }
+
+        resultsBox.querySelectorAll("[data-toggle-import-findings]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const target = resultsBox.querySelector("#" + btn.getAttribute("data-toggle-import-findings"));
+            if (!target) return;
+            const open = target.style.display !== "none";
+            target.style.display = open ? "none" : "flex";
+          });
+        });
+
+        resultsBox.querySelectorAll("[data-toggle-import-ghostty]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const target = resultsBox.querySelector("#" + btn.getAttribute("data-toggle-import-ghostty"));
+            if (!target) return;
+            const open = target.style.display !== "none";
+            target.style.display = open ? "none" : "block";
+            btn.textContent = open ? "Inspect Ghostty Transcript" : "Hide Ghostty Transcript";
+            if (!open) hydrateGhosttyViewers(target);
+          });
+        });
+
+        const importedCount = Array.isArray(res.imported) ? res.imported.length : 0;
+        const scannedCount = Array.isArray(res.scanned) ? res.scanned.length : 0;
+        const rejectedCount = Array.isArray(res.rejected) ? res.rejected.length : 0;
+
+        if (scanOnly) {
+          showToast("Scan preview complete: " + scannedCount + " skill(s) scanned (" + (res.discovered || 0) + " discovered)", "pass");
+        } else {
+          await Promise.all([loadSkills(), loadHealth()]);
+          renderActiveView();
+          showToast(
+            "Imported " + importedCount + " skill(s)" + (rejectedCount ? ", " + rejectedCount + " rejected" : ""),
+            rejectedCount && !importedCount ? "warn" : "pass"
+          );
+        }
+      } catch (err) {
+        resultsBox.innerHTML =
+          '<div class="finding-card" style="border-color:var(--fail-border);">' +
+            '<strong style="color:var(--fail-fg);">Import Failed</strong>' +
+            '<span style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(err.message) + "</span>" +
+          "</div>";
+        showToast(err.message, "fail");
+      } finally {
+        previewBtn.disabled = false;
+        submitBtn.disabled = false;
+        previewBtn.textContent = "Scan Preview";
+        submitBtn.textContent = "Scan & Import";
+      }
+    }
+
+    root.querySelector("#import-preview-btn").addEventListener("click", function () { runImport(true); });
+    root.querySelector("#import-submit-btn").addEventListener("click", function () { runImport(false); });
   }
 
   // =========================================================================
@@ -3788,7 +4169,7 @@
     return (
       '<section class="view-header glass-surface">' +
         '<div>' +
-          '<h1 class="view-title">12 Frontier Agent Harnesses</h1>' +
+          '<h1 class="view-title">' + escapeHtml(harnesses.length) + ' Frontier Agent Harnesses</h1>' +
           '<p class="view-subtitle">Inspect config targets, detect local installations, reverse-import existing servers/skills, and manage deployments.</p>' +
         "</div>" +
         '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
@@ -3928,7 +4309,613 @@
   }
 
   // =========================================================================
-  // View 5: Network & Peers
+  // View 7: Orca Workspaces
+  // =========================================================================
+
+  function mapWorkspaceAgentToHarness(agent) {
+    const a = String(agent || "").trim().toLowerCase();
+    if (!a) return "";
+    const aliases = {
+      antigravity: "antigravity",
+      claude: "claude-code",
+      "claude-code": "claude-code",
+      claude_code: "claude-code",
+      codex: "codex",
+      gemini: "gemini-cli",
+      "gemini-cli": "gemini-cli",
+      gemini_cli: "gemini-cli",
+      cursor: "cursor",
+      opencode: "opencode",
+      "open-code": "opencode",
+      windsurf: "windsurf",
+      cline: "cline",
+      roo: "roo-code",
+      "roo-code": "roo-code",
+      zed: "zed",
+      vscode: "vscode-copilot",
+      "vscode-copilot": "vscode-copilot",
+      copilot: "vscode-copilot",
+      orca: "orca"
+    };
+    return aliases[a] || a;
+  }
+
+  function renderOrcaView() {
+    const d = state.orca.discovery || {};
+    const f = state.orca.filters;
+    const projects = Array.isArray(d.projects) ? d.projects : [];
+    const workspaces = Array.isArray(d.workspaces) ? d.workspaces : [];
+    const warnings = Array.isArray(d.warnings) ? d.warnings : [];
+    const cliAvailable = Boolean(d.orca_cli_available);
+    const discoveryMode = d.discovery_mode || (cliAvailable ? "cli+fs" : "filesystem");
+
+    const projectCards = projects.map(function (p) {
+      const repoLabel = p.owner && p.repo
+        ? (p.owner + "/" + p.repo)
+        : (p.remote_url || p.id || "local");
+      const activeProj = f.project.trim().toLowerCase();
+      const isSelected = Boolean(
+        activeProj &&
+        (String(p.display_name || "").toLowerCase() === activeProj || String(p.id || "").toLowerCase() === activeProj)
+      );
+      return (
+        '<button type="button" class="orca-project-card' + (isSelected ? " active" : "") + '" data-orca-proj-pick="' + escapeHtml(p.display_name || p.id) + '">' +
+          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">' +
+            '<strong style="font-size:14px;">' + escapeHtml(p.display_name || p.id) + "</strong>" +
+            '<span class="m3-badge badge-primary">' + escapeHtml(p.workspace_count || 0) + " ws</span>" +
+          "</div>" +
+          '<div class="mono" style="font-size:11.5px;color:var(--text-secondary);word-break:break-all;">' + escapeHtml(repoLabel) + "</div>" +
+          '<div class="tags-row">' +
+            (p.provider ? '<span class="m3-badge badge-secondary">' + escapeHtml(p.provider) + "</span>" : "") +
+            (p.kind ? '<span class="m3-badge badge-subtle">' + escapeHtml(p.kind) + "</span>" : "") +
+          "</div>" +
+        "</button>"
+      );
+    }).join("");
+
+    const workspaceCards = workspaces.map(function (ws, idx) {
+      const isLocal = Boolean(ws.is_local);
+      const statusStr = String(ws.status || (ws.is_archived ? "archived" : "ready"));
+      const statusCls = statusStr.toLowerCase().includes("err") || statusStr.toLowerCase().includes("fail")
+        ? "badge-fail"
+        : (ws.is_archived ? "badge-warn" : "badge-pass");
+      const detected = Array.isArray(ws.detected_harnesses) ? ws.detected_harnesses : [];
+      const mcps = Array.isArray(ws.configured_mcps) ? ws.configured_mcps : [];
+      const skills = Array.isArray(ws.installed_skills) ? ws.installed_skills : [];
+      const remoteTooltip = "Remote SSH workspace (" + (ws.host_id || "ssh") + ") cannot be configured directly from the local host";
+
+      return (
+        '<article class="item-card glass-surface orca-workspace-card' + (isLocal ? "" : " is-remote") + '">' +
+          '<div class="card-head">' +
+            '<div style="min-width:0;">' +
+              '<h3 class="card-title">' + escapeHtml(ws.display_name || ws.id || ws.path) + "</h3>" +
+              '<div class="card-slug">' + escapeHtml(ws.project_name || ws.project_id || "Standalone") + (ws.branch ? " &middot; " + escapeHtml(ws.branch) : "") + "</div>" +
+            "</div>" +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' +
+              '<span class="m3-badge ' + statusCls + '">' + escapeHtml(statusStr) + "</span>" +
+              '<span class="m3-badge ' + (isLocal ? "badge-pass" : "badge-warn") + '">' + (isLocal ? "Local" : ("Remote" + (ws.host_id ? " · " + escapeHtml(ws.host_id) : ""))) + "</span>" +
+            "</div>" +
+          "</div>" +
+          '<div class="code-preview" title="' + escapeHtml(ws.path || "") + '">' + escapeHtml(ws.path || "—") + "</div>" +
+          '<div class="tags-row">' +
+            (ws.created_with_agent
+              ? '<span class="m3-badge badge-primary">Agent: ' + escapeHtml(ws.created_with_agent) + "</span>"
+              : '<span class="m3-badge badge-subtle">Agent: unspecified</span>') +
+            (ws.is_main_worktree ? '<span class="m3-badge badge-secondary">Main Worktree</span>' : "") +
+            (ws.is_archived ? '<span class="m3-badge badge-warn">Archived</span>' : "") +
+          "</div>" +
+          '<div class="field-group" style="gap:4px;">' +
+            '<span class="field-label" style="font-size:11px;">Detected Harnesses (' + escapeHtml(detected.length) + ")</span>" +
+            '<div class="tags-row">' +
+              (detected.length
+                ? detected.map(function (h) { return '<span class="m3-badge badge-secondary mono">' + escapeHtml(h) + "</span>"; }).join("")
+                : '<span class="m3-badge badge-subtle">None detected yet</span>') +
+            "</div>" +
+          "</div>" +
+          '<div class="tags-row">' +
+            '<span class="m3-badge ' + (mcps.length ? "badge-primary" : "badge-subtle") + '">Configured MCPs: ' + escapeHtml(mcps.length) + "</span>" +
+            mcps.slice(0, 4).map(function (m) {
+              return '<span class="m3-badge badge-subtle mono">mcp:' + escapeHtml(m) + "</span>";
+            }).join("") +
+            (mcps.length > 4 ? '<span class="m3-badge badge-subtle">+' + escapeHtml(mcps.length - 4) + " more</span>" : "") +
+            '<span class="m3-badge ' + (skills.length ? "badge-pass" : "badge-subtle") + '">Installed Skills: ' + escapeHtml(skills.length) + "</span>" +
+            skills.slice(0, 4).map(function (s) {
+              return '<span class="m3-badge badge-subtle mono">skill:' + escapeHtml(s) + "</span>";
+            }).join("") +
+            (skills.length > 4 ? '<span class="m3-badge badge-subtle">+' + escapeHtml(skills.length - 4) + " more</span>" : "") +
+          "</div>" +
+          '<div class="card-actions">' +
+            (isLocal
+              ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-filled" data-configure-ws="' + idx + '">Configure Workspace</button>'
+              : '<span title="' + escapeHtml(remoteTooltip) + '"><button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" disabled title="' + escapeHtml(remoteTooltip) + '">Configure Workspace</button></span>') +
+            (isLocal && ws.path
+              ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-orca-set-proj="' + escapeHtml(ws.path) + '">Set Active Path</button>'
+              : "") +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    return (
+      '<section class="view-header glass-surface">' +
+        '<div>' +
+          '<h1 class="view-title">Orca Workspaces</h1>' +
+          '<p class="view-subtitle">Discover Orca projects and worktrees, inspect configured MCPs &amp; skills, and provision validated toolkits into <code class="mono">.orca/mcp.json</code> + workspace agent harnesses.</p>' +
+        "</div>" +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+          '<button type="button" class="m3-btn m3-btn-filled" id="orca-refresh-btn">Refresh</button>' +
+        "</div>" +
+      "</section>" +
+
+      (state.orca.error
+        ? '<section class="finding-card" style="border-color:var(--fail-border);"><strong style="color:var(--fail-fg);">Orca Discovery Error</strong><span style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(state.orca.error) + "</span></section>"
+        : "") +
+
+      '<section class="stats-grid stats-grid-6">' +
+        '<div class="stat-card glass-surface"><span class="stat-label">Orca CLI</span><span class="stat-value" style="font-size:20px;color:' + (cliAvailable ? "var(--pass-fg)" : "var(--warn-fg)") + ';">' + (cliAvailable ? "Available" : "Filesystem Only") + '</span><span class="stat-foot mono" title="' + escapeHtml(d.orca_cli_path || "") + '">' + escapeHtml(d.orca_cli_path || "CLI binary not detected") + "</span></div>" +
+        '<div class="stat-card glass-surface"><span class="stat-label">Discovery Mode</span><span class="stat-value" style="font-size:20px;color:var(--m3-secondary);">' + escapeHtml(discoveryMode) + '</span><span class="stat-foot">' + (d.discovered_at ? escapeHtml(formatTime(d.discovered_at)) : "Live runtime") + "</span></div>" +
+        '<div class="stat-card glass-surface"><span class="stat-label">Projects</span><span class="stat-value" style="color:var(--m3-primary);">' + escapeHtml(projects.length) + '</span><span class="stat-foot">Tracked Orca repos</span></div>' +
+        '<div class="stat-card glass-surface"><span class="stat-label">Workspaces</span><span class="stat-value">' + escapeHtml(workspaces.length) + '</span><span class="stat-foot">Local &amp; remote worktrees</span></div>' +
+        '<div class="stat-card glass-surface"><span class="stat-label">Host MCPs</span><span class="stat-value" style="color:var(--m3-tertiary);">' + escapeHtml(d.host_mcp_count || 0) + '</span><span class="stat-foot">Host Orca runtime</span></div>' +
+        '<div class="stat-card glass-surface"><span class="stat-label">Installed Skills</span><span class="stat-value" style="color:var(--pass-fg);">' + escapeHtml(d.installed_skill_count || 0) + '</span><span class="stat-foot">Shared <code class="mono">.agents/skills</code></span></div>' +
+      "</section>" +
+
+      (warnings.length
+        ? '<section class="panel glass-surface" style="border-color:var(--warn-border);"><strong style="font-size:13px;color:var(--warn-fg);">Discovery Warnings</strong><ul style="margin:6px 0 0;padding-left:18px;font-size:12.5px;color:var(--text-secondary);">' +
+            warnings.map(function (w) { return "<li>" + escapeHtml(w) + "</li>"; }).join("") +
+          "</ul></section>"
+        : "") +
+
+      '<section class="panel glass-surface filter-bar">' +
+        '<div class="orca-filter-controls" style="flex:1;min-width:260px;">' +
+          '<div class="search-box" style="max-width:340px;">' +
+            '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+            '<input type="search" id="orca-project-filter" class="m3-input" placeholder="Filter by project name or ID..." value="' + escapeHtml(f.project) + '">' +
+          "</div>" +
+          '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" id="orca-filter-apply-btn">Filter</button>' +
+          (f.project ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="orca-filter-clear-btn">Clear</button>' : "") +
+        "</div>" +
+        '<div class="orca-filter-controls">' +
+          '<label class="orca-toggle-chip">' +
+            '<span>Local Only</span>' +
+            '<span class="m3-switch"><input id="orca-local-only" type="checkbox"' + (f.localOnly ? " checked" : "") + '><span class="m3-switch-track"></span></span>' +
+          "</label>" +
+          '<label class="orca-toggle-chip">' +
+            '<span>Include Archived</span>' +
+            '<span class="m3-switch"><input id="orca-include-archived" type="checkbox"' + (f.includeArchived ? " checked" : "") + '><span class="m3-switch-track"></span></span>' +
+          "</label>" +
+        "</div>" +
+      "</section>" +
+
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<h2 style="margin:0;font-size:16px;font-weight:800;">Projects (' + escapeHtml(projects.length) + ")</h2>" +
+          '<span style="font-size:12px;color:var(--text-muted);">Click a project card to filter workspaces</span>' +
+        "</div>" +
+        (projectCards
+          ? '<div class="orca-projects-strip">' + projectCards + "</div>"
+          : '<p style="margin:0;color:var(--text-secondary);font-size:13px;">No Orca projects discovered for the current filters.</p>') +
+      "</section>" +
+
+      '<section style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;padding:0 4px;">' +
+          '<h2 style="margin:0;font-size:17px;font-weight:800;">Workspaces (' + escapeHtml(workspaces.length) + ")</h2>" +
+        "</div>" +
+        (workspaceCards
+          ? '<div class="cards-grid">' + workspaceCards + "</div>"
+          : '<div class="empty-state glass-surface"><strong>No Orca workspaces found</strong><span>Ensure Orca workspaces exist under <code class="mono">~/orca/workspaces</code> or adjust Local Only / Include Archived filters.</span></div>') +
+      "</section>"
+    );
+  }
+
+  function bindOrcaEvents() {
+    async function reloadOrca() {
+      try {
+        await loadOrcaDiscovery();
+      } catch (err) {
+        showToast(err.message, "fail");
+      }
+      renderActiveView();
+    }
+
+    const refreshBtn = document.getElementById("orca-refresh-btn");
+    if (refreshBtn) refreshBtn.addEventListener("click", reloadOrca);
+
+    const projInput = document.getElementById("orca-project-filter");
+    if (projInput) {
+      projInput.addEventListener("input", function () {
+        state.orca.filters.project = this.value;
+      });
+      projInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          reloadOrca();
+        }
+      });
+    }
+
+    const applyBtn = document.getElementById("orca-filter-apply-btn");
+    if (applyBtn) applyBtn.addEventListener("click", reloadOrca);
+
+    const clearBtn = document.getElementById("orca-filter-clear-btn");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", function () {
+        state.orca.filters.project = "";
+        reloadOrca();
+      });
+    }
+
+    const localToggle = document.getElementById("orca-local-only");
+    if (localToggle) {
+      localToggle.addEventListener("change", function () {
+        state.orca.filters.localOnly = Boolean(this.checked);
+        reloadOrca();
+      });
+    }
+
+    const archToggle = document.getElementById("orca-include-archived");
+    if (archToggle) {
+      archToggle.addEventListener("change", function () {
+        state.orca.filters.includeArchived = Boolean(this.checked);
+        reloadOrca();
+      });
+    }
+
+    document.querySelectorAll("[data-orca-proj-pick]").forEach(function (card) {
+      card.addEventListener("click", function () {
+        const picked = card.getAttribute("data-orca-proj-pick") || "";
+        state.orca.filters.project =
+          state.orca.filters.project.trim().toLowerCase() === picked.toLowerCase() ? "" : picked;
+        reloadOrca();
+      });
+    });
+
+    const workspaces = (state.orca.discovery && Array.isArray(state.orca.discovery.workspaces))
+      ? state.orca.discovery.workspaces
+      : [];
+
+    document.querySelectorAll("[data-configure-ws]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const idx = Number(btn.getAttribute("data-configure-ws"));
+        const ws = workspaces[idx];
+        if (ws) openConfigureWorkspaceDialog(ws);
+      });
+    });
+
+    document.querySelectorAll("[data-orca-set-proj]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const path = btn.getAttribute("data-orca-set-proj");
+        if (!path) return;
+        state.projectDir = path;
+        localStorage.setItem("mcp-pita-project-dir", path);
+        updateTopBar();
+        showToast("Active project path set to " + path, "pass");
+      });
+    });
+  }
+
+  function renderOrcaConfigureResultsHtml(res) {
+    const targetHarnesses = Array.isArray(res && res.target_harnesses) ? res.target_harnesses : [];
+    const mcpResults = Array.isArray(res && res.mcp_results) ? res.mcp_results : [];
+    const skillResults = Array.isArray(res && res.skill_results) ? res.skill_results : [];
+    const blockedSkills = Array.isArray(res && res.blocked_skills) ? res.blocked_skills : [];
+    const errors = Array.isArray(res && res.errors) ? res.errors : [];
+
+    function renderApplyRows(list, emptyMsg) {
+      if (!list.length) {
+        return '<p style="margin:0;font-size:12px;color:var(--text-muted);">' + escapeHtml(emptyMsg) + "</p>";
+      }
+      return list.map(function (r) {
+        const isErr = Boolean(r.error) || r.action === "error";
+        const badgeCls = isErr ? "badge-fail" : (r.action === "removed" ? "badge-warn" : "badge-pass");
+        return (
+          '<div class="audit-row">' +
+            '<div style="min-width:0;">' +
+              '<strong>' + escapeHtml(r.harness_name || r.harness_id) + '</strong> ' +
+              '<span class="m3-badge ' + badgeCls + '">' + escapeHtml(r.action || "applied") + "</span>" +
+              (r.target_path ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px;word-break:break-all;">' + escapeHtml(r.target_path) + "</div>" : "") +
+              (r.error ? '<div style="font-size:11.5px;color:var(--fail-fg);margin-top:2px;">' + escapeHtml(r.error) + "</div>" : "") +
+            "</div>" +
+          "</div>"
+        );
+      }).join("");
+    }
+
+    return (
+      '<div style="display:flex;flex-direction:column;gap:12px;padding-top:8px;border-top:1px solid var(--glass-border);">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<strong style="font-size:14px;">Workspace Configuration Applied</strong>' +
+          '<div class="tags-row">' +
+            targetHarnesses.map(function (h) {
+              return '<span class="m3-badge badge-primary mono">' + escapeHtml(h) + "</span>";
+            }).join("") +
+          "</div>" +
+        "</div>" +
+        '<div class="dual-scan-grid">' +
+          '<div class="scanner-card">' +
+            '<strong style="font-size:13px;">MCP Results (' + escapeHtml(mcpResults.length) + ")</strong>" +
+            '<div class="audit-list">' + renderApplyRows(mcpResults, "No MCP changes executed.") + "</div>" +
+          "</div>" +
+          '<div class="scanner-card">' +
+            '<strong style="font-size:13px;">Skill Results (' + escapeHtml(skillResults.length) + ")</strong>" +
+            '<div class="audit-list">' + renderApplyRows(skillResults, "No skill changes executed.") + "</div>" +
+          "</div>" +
+        "</div>" +
+        (blockedSkills.length
+          ? '<div class="field-group">' +
+              '<span class="field-label" style="color:var(--fail-fg);">Blocked Skills (' + escapeHtml(blockedSkills.length) + ")</span>" +
+              blockedSkills.map(function (b) {
+                return (
+                  '<div class="finding-card" style="border-color:var(--fail-border);">' +
+                    '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                      '<strong class="mono">' + escapeHtml(b.slug) + "</strong>" +
+                      '<span class="m3-badge badge-fail">' + escapeHtml(String(b.status || "fail").toUpperCase()) + " &middot; Risk " + escapeHtml(b.risk_score || 0) + "/100</span>" +
+                    "</div>" +
+                    '<div style="font-size:12px;color:var(--text-secondary);">' + escapeHtml(b.reason || "Blocked because security validation status is FAIL") + "</div>" +
+                  "</div>"
+                );
+              }).join("") +
+            "</div>"
+          : "") +
+        (errors.length
+          ? '<div class="finding-card" style="border-color:var(--fail-border);"><strong style="color:var(--fail-fg);">Errors</strong><pre class="pre-code">' + escapeHtml(errors.join("\n")) + "</pre></div>"
+          : "") +
+      "</div>"
+    );
+  }
+
+  function openConfigureWorkspaceDialog(ws) {
+    const harnesses = (state.harnesses.length ? state.harnesses : FALLBACK_HARNESSES).filter(function (h) {
+      return h.supports_project;
+    });
+    const detectedSet = new Set(Array.isArray(ws.detected_harnesses) ? ws.detected_harnesses : []);
+    const installedMCPs = Array.isArray(ws.configured_mcps) ? ws.configured_mcps : [];
+    const installedSkills = Array.isArray(ws.installed_skills) ? ws.installed_skills : [];
+    const installedMCPSet = new Set(installedMCPs);
+    const installedSkillSet = new Set(installedSkills);
+    const agentHarnessID = mapWorkspaceAgentToHarness(ws.created_with_agent);
+
+    const harnessCheckboxes = harnesses.map(function (h) {
+      const preChecked = h.id === "orca" || detectedSet.has(h.id) || (agentHarnessID && h.id === agentHarnessID);
+      const isAgentMatch = Boolean(agentHarnessID && h.id === agentHarnessID);
+      return (
+        '<label class="harness-check-item">' +
+          '<input type="checkbox" name="orca-cfg-harness" value="' + escapeHtml(h.id) + '"' + (preChecked ? " checked" : "") + (isAgentMatch ? ' data-ws-agent-harness="1"' : "") + ">" +
+          '<div style="min-width:0;flex:1;">' +
+            '<div style="font-size:13px;font-weight:700;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              "<span>" + escapeHtml(h.name) + "</span>" +
+              (h.id === "orca" ? '<span class="m3-badge badge-primary">Orca</span>' : "") +
+              (isAgentMatch ? '<span class="m3-badge badge-secondary">Workspace Agent</span>' : "") +
+              (detectedSet.has(h.id) ? '<span class="m3-badge badge-pass">Detected</span>' : "") +
+            "</div>" +
+            '<div style="font-size:11px;color:var(--text-muted);" class="mono">' + escapeHtml(h.project_mcp_path || h.id) + "</div>" +
+          "</div>" +
+        "</label>"
+      );
+    }).join("");
+
+    const mcpRows = state.mcps.length
+      ? state.mcps.map(function (m) {
+          const valid = Boolean(m.validated);
+          const alreadyInstalled = installedMCPSet.has(m.slug);
+          return (
+            '<label class="checklist-row' + (valid ? "" : " is-disabled") + '">' +
+              '<div style="display:flex;align-items:center;gap:9px;min-width:0;">' +
+                '<input type="checkbox" name="orca-cfg-mcp" value="' + escapeHtml(m.slug) + '"' + (valid ? "" : " disabled") + ">" +
+                '<div style="min-width:0;">' +
+                  '<div style="font-size:13px;font-weight:700;">' + escapeHtml(m.name || m.slug) + ' <span class="card-slug">' + escapeHtml(m.slug) + "</span></div>" +
+                  '<div style="font-size:11px;color:var(--text-muted);">' + escapeHtml(String(m.transport || "stdio").toUpperCase()) + "</div>" +
+                "</div>" +
+              "</div>" +
+              '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                (alreadyInstalled ? '<span class="m3-badge badge-primary">Installed</span>' : "") +
+                '<span class="m3-badge ' + (valid ? "badge-pass" : "badge-warn") + '">' + (valid ? "Validated" : "Unvalidated") + "</span>" +
+              "</div>" +
+            "</label>"
+          );
+        }).join("")
+      : '<p style="margin:0;font-size:12.5px;color:var(--text-secondary);">No MCP servers in catalogue yet.</p>';
+
+    const skillRows = state.skills.length
+      ? state.skills.map(function (s) {
+          const st = String(s.validation_status || "pending").toLowerCase();
+          const allowed = st === "pass" || st === "warn";
+          const alreadyInstalled = installedSkillSet.has(s.slug);
+          return (
+            '<label class="checklist-row' + (allowed ? "" : " is-disabled") + '">' +
+              '<div style="display:flex;align-items:center;gap:9px;min-width:0;">' +
+                '<input type="checkbox" name="orca-cfg-skill" value="' + escapeHtml(s.slug) + '"' + (allowed ? "" : " disabled") + ">" +
+                '<div style="min-width:0;">' +
+                  '<div style="font-size:13px;font-weight:700;">' + escapeHtml(s.name || s.slug) + ' <span class="card-slug">' + escapeHtml(s.slug) + "</span></div>" +
+                  '<div style="font-size:11px;color:var(--text-muted);">Risk ' + escapeHtml(s.risk_score || 0) + "/100</div>" +
+                "</div>" +
+              "</div>" +
+              '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                (alreadyInstalled ? '<span class="m3-badge badge-primary">Installed</span>' : "") +
+                (allowed
+                  ? '<span class="m3-badge ' + statusBadgeClass(st) + '">' + escapeHtml(st.toUpperCase()) + "</span>"
+                  : '<span class="m3-badge badge-fail">BLOCKED (' + escapeHtml(st.toUpperCase()) + ")</span>") +
+              "</div>" +
+            "</label>"
+          );
+        }).join("")
+      : '<p style="margin:0;font-size:12.5px;color:var(--text-secondary);">No skills in catalogue yet.</p>';
+
+    const removeSectionHtml = (installedMCPs.length || installedSkills.length)
+      ? '<div class="field-group">' +
+          '<span class="field-label">Remove Already-Installed Workspace Items (Optional)</span>' +
+          '<div class="form-grid-2">' +
+            '<div class="checklist-scroll">' +
+              (installedMCPs.length
+                ? installedMCPs.map(function (slug) {
+                    return (
+                      '<label class="checklist-row">' +
+                        '<div style="display:flex;align-items:center;gap:8px;">' +
+                          '<input type="checkbox" name="orca-rm-mcp" value="' + escapeHtml(slug) + '">' +
+                          '<span class="mono" style="font-size:12.5px;">' + escapeHtml(slug) + "</span>" +
+                        "</div>" +
+                        '<span class="m3-badge badge-fail">Remove MCP</span>' +
+                      "</label>"
+                    );
+                  }).join("")
+                : '<span class="field-hint">No configured MCPs in workspace.</span>') +
+            "</div>" +
+            '<div class="checklist-scroll">' +
+              (installedSkills.length
+                ? installedSkills.map(function (slug) {
+                    return (
+                      '<label class="checklist-row">' +
+                        '<div style="display:flex;align-items:center;gap:8px;">' +
+                          '<input type="checkbox" name="orca-rm-skill" value="' + escapeHtml(slug) + '">' +
+                          '<span class="mono" style="font-size:12.5px;">' + escapeHtml(slug) + "</span>" +
+                        "</div>" +
+                        '<span class="m3-badge badge-fail">Remove Skill</span>' +
+                      "</label>"
+                    );
+                  }).join("")
+                : '<span class="field-hint">No installed skills in workspace.</span>') +
+            "</div>" +
+          "</div>" +
+        "</div>"
+      : "";
+
+    const body =
+      '<div style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="finding-card">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong>' + escapeHtml(ws.project_name || ws.project_id || "Workspace") + " / " + escapeHtml(ws.display_name || ws.id) + "</strong>" +
+            '<div class="tags-row">' +
+              (ws.branch ? '<span class="m3-badge badge-subtle mono">' + escapeHtml(ws.branch) + "</span>" : "") +
+              (ws.created_with_agent ? '<span class="m3-badge badge-primary">Created with: ' + escapeHtml(ws.created_with_agent) + "</span>" : "") +
+            "</div>" +
+          "</div>" +
+          '<div class="mono" style="font-size:11.5px;color:var(--text-muted);word-break:break-all;">' + escapeHtml(ws.path || "") + "</div>" +
+        "</div>" +
+
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Include Workspace Agent</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Automatically target the harness that created this workspace' + (agentHarnessID ? ' (<code class="mono">' + escapeHtml(agentHarnessID) + "</code>)" : "") + ".</div>" +
+          "</div>" +
+          '<label class="m3-switch"><input id="orca-cfg-include-agent" type="checkbox" checked><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+
+        '<div class="field-group">' +
+          '<span class="field-label">Target Harnesses</span>' +
+          '<div class="harness-checklist">' + harnessCheckboxes + "</div>" +
+        "</div>" +
+
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<span class="field-label">Apply Validated MCP Servers</span>' +
+            '<div class="checklist-scroll">' + mcpRows + "</div>" +
+          "</div>" +
+          '<div class="field-group">' +
+            '<span class="field-label">Apply Validated Skills (FAIL skills blocked)</span>' +
+            '<div class="checklist-scroll">' + skillRows + "</div>" +
+          "</div>" +
+        "</div>" +
+
+        removeSectionHtml +
+        '<div id="orca-configure-results" style="display:none;"></div>' +
+      "</div>";
+
+    const footer =
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="orca-cfg-submit-btn">Apply to Workspace</button>';
+
+    const root = openModal(
+      'Configure Workspace — "' + (ws.display_name || ws.id || ws.path) + '"',
+      body,
+      footer,
+      { wide: true }
+    );
+
+    const includeAgentToggle = root.querySelector("#orca-cfg-include-agent");
+    if (includeAgentToggle) {
+      includeAgentToggle.addEventListener("change", function () {
+        const checked = Boolean(this.checked);
+        root.querySelectorAll("[data-ws-agent-harness]").forEach(function (cb) {
+          if (cb.value !== "orca" && !detectedSet.has(cb.value)) {
+            cb.checked = checked;
+          }
+        });
+      });
+    }
+
+    function wireMutualExclusion(applyName, removeName) {
+      const applyBoxes = Array.from(root.querySelectorAll("input[name='" + applyName + "']"));
+      const removeBoxes = Array.from(root.querySelectorAll("input[name='" + removeName + "']"));
+      applyBoxes.forEach(function (cb) {
+        cb.addEventListener("change", function () {
+          if (cb.checked) {
+            removeBoxes.forEach(function (rb) { if (rb.value === cb.value) rb.checked = false; });
+          }
+        });
+      });
+      removeBoxes.forEach(function (rb) {
+        rb.addEventListener("change", function () {
+          if (rb.checked) {
+            applyBoxes.forEach(function (cb) { if (cb.value === rb.value) cb.checked = false; });
+          }
+        });
+      });
+    }
+    wireMutualExclusion("orca-cfg-mcp", "orca-rm-mcp");
+    wireMutualExclusion("orca-cfg-skill", "orca-rm-skill");
+
+    root.querySelector("#orca-cfg-submit-btn").addEventListener("click", async function () {
+      const btn = this;
+      const mcps = Array.from(root.querySelectorAll("input[name='orca-cfg-mcp']:checked")).map(function (cb) { return cb.value; });
+      const skills = Array.from(root.querySelectorAll("input[name='orca-cfg-skill']:checked")).map(function (cb) { return cb.value; });
+      const removeMcps = Array.from(root.querySelectorAll("input[name='orca-rm-mcp']:checked")).map(function (cb) { return cb.value; });
+      const removeSkills = Array.from(root.querySelectorAll("input[name='orca-rm-skill']:checked")).map(function (cb) { return cb.value; });
+      const harnessesSelected = Array.from(root.querySelectorAll("input[name='orca-cfg-harness']:checked")).map(function (cb) { return cb.value; });
+      const includeWorkspaceAgent = Boolean(root.querySelector("#orca-cfg-include-agent").checked);
+
+      if (!mcps.length && !skills.length && !removeMcps.length && !removeSkills.length) {
+        showToast("Select at least one MCP server or skill to apply or remove", "warn");
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = "Applying...";
+      const resBox = root.querySelector("#orca-configure-results");
+      try {
+        const res = await apiFetch("/api/v1/orca/workspaces/configure", {
+          method: "POST",
+          body: {
+            workspace: ws.id || ws.path,
+            mcps: mcps,
+            skills: skills,
+            remove_mcps: removeMcps,
+            remove_skills: removeSkills,
+            harnesses: harnessesSelected,
+            include_workspace_agent: includeWorkspaceAgent
+          }
+        });
+        resBox.style.display = "block";
+        resBox.innerHTML = renderOrcaConfigureResultsHtml(res);
+
+        const blockedCount = Array.isArray(res.blocked_skills) ? res.blocked_skills.length : 0;
+        const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
+        showToast(
+          "Configured workspace" + (blockedCount ? " (" + blockedCount + " blocked skill(s))" : "") + (errCount ? " (" + errCount + " error(s))" : ""),
+          errCount || blockedCount ? "warn" : "pass"
+        );
+        await Promise.all([loadOrcaDiscovery(), loadHealth()]);
+        renderActiveView();
+      } catch (err) {
+        showToast(err.message, "fail");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Apply to Workspace";
+      }
+    });
+  }
+
+  // =========================================================================
+  // View 8: Network & Peers
   // =========================================================================
 
   function renderNetworkView() {
@@ -4267,7 +5254,8 @@
               { id: "antigravity", label: "Antigravity" },
               { id: "claude-code", label: "Claude Code" },
               { id: "codex", label: "Codex" },
-              { id: "cursor", label: "Cursor" }
+              { id: "cursor", label: "Cursor" },
+              { id: "orca", label: "Orca" }
             ].map(function (c) {
               return '<button type="button" class="m3-filter-chip' + (state.playground.clientTarget === c.id ? " active" : "") + '" data-pg-client="' + c.id + '">' + escapeHtml(c.label) + "</button>";
             }).join("") +
@@ -4383,7 +5371,7 @@
       '<div class="field-group">' +
         '<label class="field-label" for="global-project-input">Active Project Workspace Directory</label>' +
         '<input id="global-project-input" class="m3-input mono" placeholder="/path/to/your/repo" value="' + escapeHtml(state.projectDir || "") + '">' +
-        '<span class="field-hint">Used for project-scoped deployments and detecting .agents, .claude, .codex, .cursor, .vscode, and opencode.json markers.</span>' +
+        '<span class="field-hint">Used for project-scoped deployments and detecting .agents, .claude, .codex, .cursor, .vscode, .orca, and opencode.json markers.</span>' +
       "</div>";
 
     const root = openModal(
@@ -4419,6 +5407,10 @@
           '<div><strong>Add &amp; Scan Skill</strong><div class="field-hint">Create SKILL.md + auxiliary scripts with Dual Scan (Static + Ghostty)</div></div>' +
           '<span class="m3-badge badge-secondary">Skill</span>' +
         "</button>" +
+        '<button type="button" class="harness-check-item" id="qa-import-skill" style="justify-content:space-between;">' +
+          '<div><strong>Import Skill from GitHub / npx</strong><div class="field-hint">Fetch &amp; Dual Scan skills from GitHub, skills.sh, or npm packages</div></div>' +
+          '<span class="m3-badge badge-secondary">Import</span>' +
+        "</button>" +
         '<button type="button" class="harness-check-item" id="qa-add-role" style="justify-content:space-between;">' +
           '<div><strong>Add Agent Role</strong><div class="field-hint">Define a persona with capabilities, skills, and MCP recommendations</div></div>' +
           '<span class="m3-badge badge-primary">Role</span>' +
@@ -4426,6 +5418,10 @@
         '<button type="button" class="harness-check-item" id="qa-add-memory" style="justify-content:space-between;">' +
           '<div><strong>Store Agent Memory</strong><div class="field-hint">Persist a decision, convention, gotcha, or architecture fact</div></div>' +
           '<span class="m3-badge badge-secondary">Memory</span>' +
+        "</button>" +
+        '<button type="button" class="harness-check-item" id="qa-go-orca" style="justify-content:space-between;">' +
+          '<div><strong>Orca Workspaces</strong><div class="field-hint">Discover local Orca worktrees and deploy MCPs &amp; skills</div></div>' +
+          '<span class="m3-badge badge-primary">Orca</span>' +
         "</button>" +
         '<button type="button" class="harness-check-item" id="qa-go-network" style="justify-content:space-between;">' +
           '<div><strong>Connect Network Peer</strong><div class="field-hint">Pull or sync validated bundles from a colleague node</div></div>' +
@@ -4436,8 +5432,10 @@
     const root = openModal("Quick Create", body, '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>');
     root.querySelector("#qa-add-mcp").addEventListener("click", function () { closeModal(); openMCPDialog(null); });
     root.querySelector("#qa-add-skill").addEventListener("click", function () { closeModal(); openSkillDialog(null); });
+    root.querySelector("#qa-import-skill").addEventListener("click", function () { closeModal(); openSkillImportDialog(""); });
     root.querySelector("#qa-add-role").addEventListener("click", function () { closeModal(); openRoleDialog(null); });
     root.querySelector("#qa-add-memory").addEventListener("click", function () { closeModal(); openMemoryDialog(null); });
+    root.querySelector("#qa-go-orca").addEventListener("click", function () { closeModal(); navigateTo("orca"); });
     root.querySelector("#qa-go-network").addEventListener("click", function () { closeModal(); navigateTo("network"); });
   }
 
@@ -4473,6 +5471,10 @@
       case "harnesses":
         container.innerHTML = renderHarnessesView();
         bindHarnessesEvents();
+        break;
+      case "orca":
+        container.innerHTML = renderOrcaView();
+        bindOrcaEvents();
         break;
       case "network":
         container.innerHTML = renderNetworkView();

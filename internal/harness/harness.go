@@ -11,14 +11,18 @@ import (
 )
 
 // Env injects filesystem and OS context into harness path resolution and detection.
-// Tests should provide an isolated TempDir in HomeDir so the real $HOME is never touched.
+// Tests should provide an isolated TempDir in HomeDir (and optionally AppDataDir) so
+// the real $HOME is never touched; all global detection (including Orca's ~/.orca,
+// ~/orca/workspaces, ~/orca/projects, and <AppData>/orca) stays scoped to Env.
 type Env struct {
 	HomeDir    string
 	AppDataDir string // defaults on windows/mac/linux appropriately when empty
 	GOOS       string // defaults to runtime.GOOS when empty
 }
 
-func normalizeEnv(env Env) Env {
+// NormalizeEnv returns a copy of env with empty GOOS, HomeDir, and AppDataDir fields
+// populated from OS defaults while keeping explicit overrides intact.
+func NormalizeEnv(env Env) Env {
 	if env.GOOS == "" {
 		env.GOOS = runtime.GOOS
 	}
@@ -40,6 +44,22 @@ func normalizeEnv(env Env) Env {
 	return env
 }
 
+// DefaultEnv returns a normalized Env bound to the current user's OS and home/config directories.
+func DefaultEnv() Env {
+	home, _ := os.UserHomeDir()
+	appData := ""
+	if runtime.GOOS == "windows" {
+		appData = os.Getenv("APPDATA")
+	} else if cfgDir, err := os.UserConfigDir(); err == nil {
+		appData = cfgDir
+	}
+	return NormalizeEnv(Env{
+		HomeDir:    home,
+		AppDataDir: appData,
+		GOOS:       runtime.GOOS,
+	})
+}
+
 // Registry manages all supported AI coding harness adapters for a given Env.
 type Registry struct {
 	env      Env
@@ -47,10 +67,10 @@ type Registry struct {
 	byID     map[string]*Adapter
 }
 
-// NewRegistry creates a Registry configured with all 12 frontier coding harnesses
+// NewRegistry creates a Registry configured with all 13 frontier coding harnesses
 // in deterministic order using the provided Env.
 func NewRegistry(env Env) *Registry {
-	norm := normalizeEnv(env)
+	norm := NormalizeEnv(env)
 	adapters := defaultAdapters()
 	byID := make(map[string]*Adapter, len(adapters))
 	for _, a := range adapters {
@@ -65,18 +85,7 @@ func NewRegistry(env Env) *Registry {
 
 // NewDefaultRegistry creates a Registry bound to the current user's OS and home/config directories.
 func NewDefaultRegistry() *Registry {
-	home, _ := os.UserHomeDir()
-	appData := ""
-	if runtime.GOOS == "windows" {
-		appData = os.Getenv("APPDATA")
-	} else if cfgDir, err := os.UserConfigDir(); err == nil {
-		appData = cfgDir
-	}
-	return NewRegistry(Env{
-		HomeDir:    home,
-		AppDataDir: appData,
-		GOOS:       runtime.GOOS,
-	})
+	return NewRegistry(DefaultEnv())
 }
 
 // Env returns the normalized environment used by the Registry.

@@ -17,8 +17,8 @@
 ![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white)
 ![CGO + Native Ghostty & SurrealDB v3](https://img.shields.io/badge/CGO-Native%20Ghostty%20%26%20SurrealDB%20v3-059669?style=flat-square)
 ![384-dim Vector Embeddings](https://img.shields.io/badge/Embeddings-384--dim%20Vector%20Search-4F46E5?style=flat-square)
-![12 Agent Harnesses](https://img.shields.io/badge/Agent%20Harnesses-12%20Supported-0891B2?style=flat-square)
-![16 MCP Tools](https://img.shields.io/badge/MCP-16%20Tools%20%26%206%20Resources-7C3AED?style=flat-square)
+![13 Agent Harnesses](https://img.shields.io/badge/Agent%20Harnesses-13%20Supported-0891B2?style=flat-square)
+![19 MCP Tools](https://img.shields.io/badge/MCP-19%20Tools%20%26%207%20Resources-7C3AED?style=flat-square)
 ![MIT License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
 
 </div>
@@ -34,7 +34,7 @@ Every AI coding agent stores Model Context Protocol (MCP) servers, reusable Skil
 - **Unsafe Skill Sharing & Prompt Smuggling**: Community or peer-shared `SKILL.md` packages and scripts can hide SSH/AWS key harvesting, `curl ... | sh` execution, Markdown image exfiltration, path traversal, invisible Unicode prompt smuggling (`U+202E`, `U+E0000`), or subtle behavioral traps that static regexes alone miss.
 - **Blank-Agent Amnesia**: New coding agent sessions start cold with no recall of architectural decisions, repo conventions, project gotchas, role prompts, or semantically relevant MCPs and skills.
 
-**MCP PITA v2** solves all four in one compiled binary powered by embedded **SurrealDB v3** (`surrealkv://` + `HNSW` vector search + `RELATE` graph edges) and embedded **`libghostty-vt`**.
+**MCP PITA v3** solves all four—plus external GitHub/`npx` skill onboarding and multi-worktree **Orca** provisioning—in one compiled binary powered by embedded **SurrealDB v3** (`surrealkv://` + `HNSW` vector search + `RELATE` graph edges) and embedded **`libghostty-vt`**.
 
 ---
 
@@ -42,12 +42,13 @@ Every AI coding agent stores Model Context Protocol (MCP) servers, reusable Skil
 
 - **Unified MCP, Skill, Role & Memory Control Plane**: Store stdio/HTTP/SSE MCP servers, `SKILL.md` + auxiliary scripts (`SHA-256` verified), reusable **Role Personas**, and scoped **Agent Memories** (`fact`, `decision`, `preference`, `architecture`, `convention`, `gotcha`, `context`, `session`) connected via weighted **SurrealDB `RELATE` graph edges**.
 - **Embedded SurrealDB v3 Persistence**: Zero-external-server storage via `libsurrealdb_c.a` (`surrealkv://~/.mcp-pita/surreal.db` by default, `mem://` for ephemeral runs, or remote `http://`/`https://`/`ws://`/`wss://` SurrealDB servers) with `384`-dim `HNSW` cosine indexes across all four entity tables.
+- **Zero-RCE GitHub & `npx` Skill Importing (`skillimport`)**: Import or `--scan-only` preview skills from GitHub URLs (`repo`, `/tree/<ref>/<subpath>`, `/blob/<ref>/<path>`, `raw.githubusercontent.com`, SSH), `owner/repo` shorthands, `https://skills.sh/...`, `npx skills add ...`, and `npx <pkg>` / `npm:<pkg>` with hookless non-interactive `git clone` (`core.hooksPath=/dev/null`, `GIT_TERMINAL_PROMPT=0`), zero-`postinstall` in-memory `archive/tar` npm tarball unpacking (tar-slip, symlink, and size/count limits), and mandatory Dual Security Scan before persisting.
 - **Automatic Dual Skill Scanning (Static + Ghostty PTY Agent Harness)**: Pairs **30 static skill rules** (+ **32 MCP rules**) with sandboxed behavioral reviews run by locally installed coding agent CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`) inside an isolated temp directory and embedded **`libghostty-vt`** `120x40` PTY—featuring nonce-isolated `<untrusted_skill_payload>` anti-prompt-injection framing and styled Ghostty HTML transcript capture.
 - **Semantic Vector Discovery & Blank-Agent Bootstrap**: Pure-Go `local` 384-dim embedder (`mcp-pita-hash-384-v1`) plus pluggable `ollama`, `openai`, and `gemini` providers power `mcp-pita discover`, `mcp-pita bootstrap`, `POST /api/v1/discover`, and `POST /api/v1/bootstrap`.
-- **12 Frontier Coding Harnesses & Atomic I/O**: Non-destructive JSON/JSONC/TOML config merging, atomic directory swaps for skills, global & project auto-detection, and reverse scanning (`harness scan --import`).
+- **13 Frontier Coding Harnesses (Including Orca) & Workspace Provisioning**: Non-destructive JSON/JSONC/TOML config merging, atomic directory swaps for skills, global & project auto-detection, reverse scanning (`harness scan --import`), plus **Orca** project/workspace discovery (`CLI` + `~/orca` filesystem merge) and multi-harness provisioning via `mcp-pita orca discover|projects|workspaces|configure`.
 - **LAN Peer Sync with Local Re-Embedding**: Share redacted MCPs, validated Skills, Roles, and non-expired Memories over `/share/v1/*` with Bearer auth (`--token`), mandatory consumer-side `SHA-256` verification, zero-trust local re-scanning, and automatic local re-embedding.
-- **Built-In 16-Tool / 6-Resource MCP Server**: Expose semantic discovery, memory storage/search/graph linking, role lookup, context bootstrapping, validated skills/MCPs, pre-scans, and gated deployment (`--allow-install`) over Streamable HTTP (`POST /mcp`), SSE (`GET /mcp/sse`), or `mcp-pita mcp-stdio`.
-- **8-View Glassmorphic Material Design 3 Web UI**: Embedded zero-build SPA with Dark/Light themes, live `libghostty` / Agent Scanner status badge, XSS-safe **Ghostty HTML Transcript Viewer**, **Roles** manager, and **Memory & Context Hub**.
+- **Built-In 19-Tool / 7-Resource MCP Server**: Expose semantic discovery, memory storage/search/graph linking, role lookup, context bootstrapping, validated skills/MCPs, pre-scans, safe external skill importing, Orca workspace discovery (`pita://orca/workspaces`), and gated deployment (`--allow-install`: `install_catalogue_item` + `configure_orca_workspace`) over Streamable HTTP (`POST /mcp`), SSE (`GET /mcp/sse`), or `mcp-pita mcp-stdio`.
+- **9-View Glassmorphic Material Design 3 Web UI**: Embedded zero-build SPA with Dark/Light themes, live `libghostty` / Agent Scanner status badge, **"Import from GitHub / npx"** dialog with XSS-safe **Ghostty HTML Transcript Viewer**, **Roles** manager, **Memory & Context Hub**, and dedicated **Orca Workspaces** view.
 
 ---
 
@@ -55,31 +56,34 @@ Every AI coding agent stores Model Context Protocol (MCP) servers, reusable Skil
 
 ```mermaid
 flowchart LR
-    subgraph Entrypoints["Clients & Entrypoints"]
+    subgraph Entrypoints["Clients and Entrypoints"]
         CLI["CLI (mcp-pita)"]
-        UI["Embedded Web UI<br/>(8-View M3 Glass SPA)"]
+        UI["Embedded Web UI<br/>(9-View M3 Glass SPA)"]
         AGENT["AI Agents<br/>(HTTP, SSE, mcp-stdio)"]
         PEER["LAN or Tailscale Peers"]
     end
 
-    subgraph Servers["Protocol & HTTP Layer"]
-        REST["HTTP Server<br/>(REST API & Share Endpoints)"]
-        MCPSRV["MCP JSON-RPC 2.0 Server<br/>(16 Tools & 6 Resources)"]
+    subgraph Servers["Protocol and HTTP Layer"]
+        REST["HTTP Server<br/>(REST API and Share Endpoints)"]
+        MCPSRV["MCP JSON-RPC 2.0 Server<br/>(19 Tools and 7 Resources)"]
     end
 
     subgraph Core["Core Services"]
-        STORE["SurrealDB v3 Store & Graph<br/>(HNSW 384-dim + RELATE)"]
+        STORE["SurrealDB v3 Store and Graph<br/>(HNSW 384-dim + RELATE)"]
         EMB["Vector Embeddings<br/>(local, ollama, openai, gemini)"]
-        VAL["Static Validator & Redactor<br/>(30 Skill + 32 MCP Rules)"]
-        ASCAN["Agent Scanner & Ghostty PTY<br/>(Sandbox + libghostty-vt)"]
-        REG["12-Harness Registry & Atomic I/O"]
+        VAL["Static Validator and Redactor<br/>(30 Skill + 32 MCP Rules)"]
+        ASCAN["Agent Scanner and Ghostty PTY<br/>(Sandbox + libghostty-vt)"]
+        IMP["Zero-RCE Skill Importer<br/>(GitHub, skills.sh, npx)"]
+        ORCA["Orca Discovery and Config<br/>(CLI and ~/orca Merge)"]
+        REG["13-Harness Registry and Atomic I/O"]
         SYNC["Zero-Trust Peer Sync"]
     end
 
-    subgraph Targets["Persistence, Native Libs & Harnesses"]
+    subgraph Targets["Persistence, Native Libs and Harnesses"]
         DB[("SurrealDB v3<br/>(SurrealKV, In-Memory, or Remote)")]
-        LIBVT["libghostty-vt & libsurrealdb_c.a"]
-        HARNESSES["12 Coding Agent Harnesses<br/>(Global & Project Scopes)"]
+        LIBVT["libghostty-vt and libsurrealdb_c.a"]
+        HARNESSES["13 Coding Agent Harnesses<br/>(incl. Orca Global and Workspace)"]
+        ORCAENV["Orca CLI and ~/orca Workspaces"]
     end
 
     CLI --> Core
@@ -88,13 +92,19 @@ flowchart LR
     AGENT --> MCPSRV
     REST --> Core
     MCPSRV --> Core
+    IMP --> VAL
+    IMP --> ASCAN
+    IMP --> STORE
+    ORCA --> REG
+    ORCA --> STORE
+    ORCA --> ORCAENV
     ASCAN --> LIBVT
     STORE --> EMB
     STORE --> DB
     REG --> HARNESSES
 ```
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete package breakdown, SurrealQL v3 schema & HNSW indexes, `libghostty-vt` PTY sequence, and atomic deployment guarantees.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete package breakdown, SurrealQL v3 schema & HNSW indexes, zero-RCE import & Orca flows, `libghostty-vt` PTY sequence, and atomic deployment guarantees.
 
 ---
 
@@ -102,7 +112,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete package brea
 
 ### Native Build Prerequisites
 
-MCP PITA v2 links two native static libraries (`libghostty-vt` and `libsurrealdb_c.a`) via `CGO_ENABLED=1`:
+MCP PITA v3 links two native static libraries (`libghostty-vt` and `libsurrealdb_c.a`) via `CGO_ENABLED=1`:
 
 - **Go 1.26+**
 - **Zig 0.17.1** (builds `libghostty-vt` static library from Ghostty commit `45b9942a498931ac9cb2bc638f1e0608fce4d6a6`)
@@ -174,13 +184,20 @@ mcp-pita mcp add context7 \
 # 3. Deploy to Google Antigravity, Claude Code, and OpenAI Codex CLI (global scope)
 mcp-pita mcp apply context7 --scope global --harness antigravity,claude-code,codex
 
-# 4. Dual-scan (Static + Ghostty PTY Agent Harness) and add an Agent Skill
+# 4. Dual-scan (Static + Ghostty PTY Agent Harness) and add or import Agent Skills
 mcp-pita skill validate --dir ./my-skills/go-review
 mcp-pita skill add go-review --dir ./my-skills/go-review --tag go,review
+# Or safely import from GitHub, skills.sh, or npx (zero postinstall/hooks + automatic Dual Scan):
+mcp-pita skill import "npx skills add vercel-labs/agent-skills --skill web-design-guidelines" --scan-only
+mcp-pita skill import https://github.com/vercel-labs/agent-skills --skill web-design-guidelines --tag imported
 # Or skip the agent harness pass for fast static-only validation:
 mcp-pita skill validate --dir ./my-skills/go-review --no-agent-scan
 
-# 5. Create a Role Persona, store a Project Memory, and link them in SurrealDB's graph
+# 5. Discover Orca projects/workspaces and provision validated MCPs + skills into a workspace
+mcp-pita orca discover --local-only
+mcp-pita orca configure my-project/main --mcp context7 --skill web-design-guidelines
+
+# 6. Create a Role Persona, store a Project Memory, and link them in SurrealDB's graph
 mcp-pita role add backend-go --name "Backend Go Engineer" \
   --harness claude-code --skill go-review --mcp context7 \
   --capability "go,surrealdb,security" --tag go,backend
@@ -193,14 +210,14 @@ mcp-pita memory add surreal-cgo-flags \
 
 mcp-pita memory link memory:surreal-cgo-flags applies_to role:backend-go --weight 0.9
 
-# 6. Semantic discovery & blank-agent context bootstrap
+# 7. Semantic discovery & blank-agent context bootstrap
 mcp-pita discover "cgo native build conventions"
 mcp-pita bootstrap --project . --task "Review Go backend PR" --role backend-go
 
-# 7. Launch the 8-view Glassmorphic Web UI (opens http://127.0.0.1:8420)
+# 8. Launch the 9-view Glassmorphic Web UI (opens http://127.0.0.1:8420)
 mcp-pita ui
 
-# 8. Or serve on LAN/Tailscale with Bearer auth & pull from a teammate (with local re-embedding)
+# 9. Or serve on LAN/Tailscale with Bearer auth & pull from a teammate (with local re-embedding)
 mcp-pita serve --addr :8420 --token team-shared-secret --allow-install
 mcp-pita sync pull http://192.168.1.42:8420 --token team-shared-secret
 ```
@@ -209,7 +226,7 @@ mcp-pita sync pull http://192.168.1.42:8420 --token team-shared-secret
 
 ## Complete CLI Reference
 
-Every command and flag below is verified directly against [`internal/cli/cli.go`](internal/cli/cli.go) and [`internal/cli/knowledge.go`](internal/cli/knowledge.go).
+Every command and flag below is verified directly against [`internal/cli/cli.go`](internal/cli/cli.go), [`internal/cli/orca_import.go`](internal/cli/orca_import.go), and [`internal/cli/knowledge.go`](internal/cli/knowledge.go).
 
 ### Global Flags
 
@@ -270,6 +287,26 @@ mcp-pita skill add <slug> (--file <SKILL.md> | --dir <skill-dir>) [flags]
   --allow-unsafe           Quarantine skill with status=fail & shareable=false instead of rejecting
   --no-agent-scan          Skip agent-harness Ghostty PTY scan (static rules only)
   --agent-scanner <id|cmd> Preferred agent scanner ID or custom command
+
+mcp-pita skill import <source...> [flags]
+  --skill <name>           Filter specific skill from multi-skill repository or package
+  --scan-only              Fetch and dual-scan without persisting to the catalogue
+  --no-agent-scan          Skip agent-harness Ghostty PTY scan (static rules only)
+  --agent-scanner <id|cmd> Preferred agent scanner ID or custom command
+  --allow-unsafe           Quarantine skill with status=fail & shareable=false instead of rejecting
+  --tag <tags>             Tag (repeatable or comma-separated)
+  --shareable              Shareable with network peers (default: true)
+  --no-share               Mark private
+
+  # Supported <source...> formats (zero git-hook / zero npm-postinstall execution):
+  #   https://github.com/<owner>/<repo>[.git]
+  #   https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]
+  #   https://github.com/<owner>/<repo>/blob/<ref>/<path>
+  #   https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>
+  #   git@github.com:<owner>/<repo>  |  owner/repo[/subpath]
+  #   https://skills.sh/<owner>/<repo>[/<skill>]
+  #   npx skills add <source> [--skill <name>]  (or pnpx / bunx)
+  #   npx [@scope/]<pkg>[@version]  |  npm:<pkg>
 
 mcp-pita skill list [--status pass|warn|fail|pending] [--tag <tag>] [--query <text>] [--validated]
 mcp-pita skill show <slug>
@@ -344,6 +381,21 @@ mcp-pita harness detect [--project <dir>]
 mcp-pita harness scan [--harness auto|all|<ids>] [--scope global|project] [--project <dir>] [--import]
 ```
 
+### `orca` Commands
+
+```text
+mcp-pita orca discover [--project <name>] [--local-only] [--include-archived]
+mcp-pita orca projects [--project <name>]
+mcp-pita orca workspaces [--project <name>] [--local-only] [--include-archived]
+mcp-pita orca configure <workspace> [flags]
+  --mcp <slug>             Validated MCP slug to apply (repeatable or comma-separated)
+  --skill <slug>           Validated skill slug to apply (repeatable or comma-separated)
+  --rm-mcp <slug>          MCP slug to remove (repeatable or comma-separated)
+  --rm-skill <slug>        Skill slug to remove (repeatable or comma-separated)
+  --harness <id>           Target project harness ID (repeatable or comma-separated)
+  --no-workspace-agent     Do not automatically target workspace's created_with_agent harness
+```
+
 ### `sync` Commands
 
 ```text
@@ -365,7 +417,7 @@ mcp-pita help [<command>]
 
 ---
 
-## Supported Frontier Coding Agents (12 Harnesses)
+## Supported Frontier Coding Agents (13 Harnesses)
 
 | Harness ID | Name | Format | Global MCP Path | Project MCP Path | Global Skills Dir | Project Skills Dir |
 |---|---|---|---|---|---|---|
@@ -381,8 +433,9 @@ mcp-pita help [<command>]
 | `cline` | Cline | JSON | `<AppData>/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `.cline/mcp.json` | `~/.cline/skills` | `.cline/skills` |
 | `roo-code` | Roo Code | JSON | `<AppData>/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `.roo/mcp.json` | `~/.roo/skills` | `.roo/skills` |
 | `zed` | Zed | JSON | `~/.config/zed/settings.json` | `.zed/settings.json` | `~/.config/zed/skills` | `.zed/skills` |
+| `orca` | Orca | JSON | `~/.orca/mcp.json` | `.orca/mcp.json` | `~/.agents/skills` | `.agents/skills` |
 
-> `<AppData>` resolves to `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` / `~/.config` on Linux, and `%APPDATA%` on Windows. Detected CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`) also power automatic agent-assisted skill scanning in [`internal/agentscan`](internal/agentscan/drivers.go). See [`docs/HARNESSES.md`](docs/HARNESSES.md) for full schema dialects and scanner details.
+> `<AppData>` resolves to `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` / `~/.config` on Linux, and `%APPDATA%` on Windows. Project markers for `orca` are `[".orca", "orca.yaml", ".orca/mcp.json"]`, and [`internal/orca`](internal/orca/discover.go) pairs the `orca` CLI with `~/orca` filesystem scanning to configure `.orca/mcp.json`, the workspace's `created_with_agent`, and detected project harnesses in one step. Detected CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`) also power automatic agent-assisted skill scanning in [`internal/agentscan`](internal/agentscan/drivers.go). See [`docs/HARNESSES.md`](docs/HARNESSES.md) for full schema dialects, Orca discovery/configuration details, and scanner behavior.
 
 ---
 
@@ -402,22 +455,28 @@ Every skill (`SKILL.md` + all auxiliary files) and MCP server passes through [`i
    - Wraps skill content in nonce-isolated `<untrusted_skill_payload nonce="...">` anti-prompt-injection tags.
    - Merges findings and scores via `MergeValidation` (`fail > warn > pass`), captures styled Ghostty HTML + plain text transcripts, and falls back harmlessly (`skipped_no_agent`) when no CLI is installed.
 
-See [`docs/SECURITY.md`](docs/SECURITY.md) for the complete rule table, scoring thresholds, `MergeValidation` matrix, and zero-trust peer sync verification.
+3. **Zero-Arbitrary-Execution Skill Importing (`skillimport`)**:
+   - Pure-Go quote-aware `ParseSource` rejects shell metacharacters (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `>`, `<`, `\n`, `\r`, `\x00`) without ever invoking `/bin/sh`, `npx`, `npm`, `pnpx`, or `bunx`.
+   - Clones GitHub repos with `-c core.hooksPath=/dev/null -c submodule.recurse=false` and `GIT_TERMINAL_PROMPT=0`; unpacks npm `.tgz` tarballs in-memory via `compress/gzip` + `archive/tar` with **zero `postinstall` script execution**, rejecting symlinks/hardlinks and tar-slip `..` paths while enforcing `20 MiB` tarball, `200` file, `2 MiB` per-file, and `10 MiB` total uncompressed caps.
+   - Stages and runs mandatory Dual Security Scan before writing to SurrealDB (`--scan-only` previews without persisting; `fail` skills are rejected unless `--allow-unsafe` quarantines them with `shareable=false`).
+
+See [`docs/SECURITY.md`](docs/SECURITY.md) for the complete rule table, scoring thresholds, `MergeValidation` matrix, zero-RCE import limits, and zero-trust peer sync verification.
 
 ---
 
-## Web UI Highlights (8 Views)
+## Web UI Highlights (9 Views)
 
-Run `mcp-pita ui` (or `mcp-pita serve`) to launch the embedded single-page application featuring a **Glassmorphism + Material Design 3** design system with animated aurora surfaces, responsive Navigation Rail / mobile bottom bar, persisted **Dark / Light Mode** toggle, and top-bar **SurrealDB** + **`libghostty` / Agent Scanner** badges:
+Run `mcp-pita ui` (or `mcp-pita serve`) to launch the embedded single-page application featuring a **Glassmorphism + Material Design 3** design system with animated aurora surfaces, responsive Navigation Rail / 9-item mobile bottom bar, persisted **Dark / Light Mode** toggle, and top-bar **SurrealDB** + **`libghostty` / Agent Scanner** badges:
 
-1. **Overview (`dashboard`)**: Skill security posture meter, v1 + v2 KPI cards (`Roles`, `Agent Memories`, `Graph Relations`, `Indexed Embeddings`), quick actions for **Discover Capabilities** and **Bootstrap Blank Agent**, recent audit feed, and detected harnesses.
-2. **MCPs (`mcps`)**: Search, transport filter chips, create/edit modals, copy-paste native config snippet generator for all 12 harnesses, and multi-harness deployment.
-3. **Skills Lab (`skills`)**: `SKILL.md` + auxiliary script editor, live **Dual Scan** (`Static Scanner` + `Agent Harness Scanner` with optional `Skip Agent Harness Scan` switch), XSS-safe **Ghostty PTY Terminal Transcript Viewer** (Styled HTML / Plain Text / Copy), finding inspector, and quarantine blocks.
+1. **Overview (`dashboard`)**: Skill security posture meter, v1 + v2 KPI cards (`Roles`, `Agent Memories`, `Graph Relations`, `Indexed Embeddings`), quick actions for **Discover Capabilities**, **Bootstrap Blank Agent**, and **Orca Workspaces**, recent audit feed, and detected harnesses.
+2. **MCPs (`mcps`)**: Search, transport filter chips, create/edit modals, copy-paste native config snippet generator for all 13 harnesses (including **Orca**), and multi-harness deployment.
+3. **Skills Lab (`skills`)**: **"Import from GitHub / npx"** M3 dialog (`POST /api/v1/skills/import` with example chips, `--skill` filter, **Scan Preview** / **Scan & Import**, `Skip Agent Harness Scan` and `Allow Unsafe Quarantine` switches, and inline **Inspect Ghostty Transcript** viewer), `SKILL.md` + auxiliary script editor, live **Dual Scan** (`Static Scanner` + `Agent Harness Scanner`), XSS-safe **Ghostty PTY Terminal Transcript Viewer** (Styled HTML / Plain Text / Copy), finding inspector, and quarantine blocks.
 4. **Roles (`roles`)**: Agent role persona grid (`default_harness`, `capabilities`, `recommended_skills`, `recommended_mcps`, `system_prompt`), Add/Edit modal with quick-pick chips, semantic filtering, and one-click role bootstrapping.
 5. **Memory Hub (`memories`)**: Two-tab workspace uniting **Semantic Discovery** (`POST /api/v1/discover` with similarity score pills) and **Memory Recall** (`POST /api/v1/memories/search`, Kind/Scope chips, Add/Edit modal) with **Blank-Agent Context Bootstrapper** (`POST /api/v1/bootstrap`, copyable Markdown/JSON) and **SurrealDB Graph Relations** (`GET/POST/DELETE /api/v1/relations`).
-6. **Harnesses (`harnesses`)**: Status cards for all 12 agents, global/project path diagnostics, one-click **Scan & Import**, and tracked installation uninstalls.
-7. **Network (`network`)**: Local node share URLs, peer management, quick URL pull, and zero-trust sync report modal (including synced roles/memories and rejected skills).
-8. **Playground (`playground`)**: Interactive JSON-RPC 2.0 tester against `POST /mcp` with presets (`discover_capabilities`, `bootstrap_agent_context`, `search_roles`, `memory_store`, `memory_search`, `memory_link`, etc.) plus ready-to-copy HTTP and `mcp-stdio` configs.
+6. **Harnesses (`harnesses`)**: Status cards for all 13 agents (including **Orca**), global/project path diagnostics, one-click **Scan & Import**, and tracked installation uninstalls.
+7. **Orca Workspaces (`orca`)**: Live **Orca Runtime** status (`Orca CLI` `Available`/`Filesystem Only`, `Discovery Mode`, `Projects`, `Workspaces`, `Host MCPs`, `Installed Skills`), project filter + `Local Only` / `Include Archived` switches, clickable project cards, workspace cards (`CreatedWithAgent`, `DetectedHarnesses`, `ConfiguredMCPs`, `InstalledSkills`, local vs remote SSH badges), and **"Configure Workspace"** modal (`POST /api/v1/orca/workspaces/configure`) targeting `orca`, the workspace agent, and detected harnesses.
+8. **Network (`network`)**: Local node share URLs, peer management, quick URL pull, and zero-trust sync report modal (including synced roles/memories and rejected skills).
+9. **Playground (`playground`)**: Interactive JSON-RPC 2.0 tester against `POST /mcp` with presets (`discover_capabilities`, `bootstrap_agent_context`, `search_roles`, `memory_store`, `memory_search`, `memory_link`, `import_skill_from_source`, `discover_orca_workspaces`, `configure_orca_workspace`, etc.) plus ready-to-copy HTTP and `mcp-stdio` configs (including `orca`).
 
 ---
 
@@ -444,7 +503,7 @@ make lint
 ## Documentation Suite
 
 - [Architecture, SurrealDB v3 Schema & Ghostty PTY Design](docs/ARCHITECTURE.md)
-- [12 Coding Harnesses, Config Dialects & Agent Scanners](docs/HARNESSES.md)
+- [13 Coding Harnesses, Orca Workspaces & Agent Scanners](docs/HARNESSES.md)
 - [Security Scanner, Dual Validation, Threat Model & Redaction](docs/SECURITY.md)
 - [LAN Peer Sync, Re-Embedding & Built-In MCP Server](docs/NETWORKING.md)
 - [REST API & MCP JSON-RPC 2.0 Reference](docs/API.md)

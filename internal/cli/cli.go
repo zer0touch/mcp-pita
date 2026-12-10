@@ -28,7 +28,9 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/network"
+	"github.com/zer0touch/mcp-pita/internal/orca"
 	"github.com/zer0touch/mcp-pita/internal/server"
+	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/terminal"
 	"github.com/zer0touch/mcp-pita/internal/ui"
@@ -115,6 +117,8 @@ var knownValueFlags = map[string]bool{
 	"capability":     true,
 	"skill":          true,
 	"mcp":            true,
+	"rm-mcp":         true,
+	"rm-skill":       true,
 	"slug":           true,
 	"title":          true,
 	"content":        true,
@@ -196,6 +200,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runScannerCmd(ctx, gopts, rest[1:], fmtr)
 	case "harness":
 		return runHarnessCmd(ctx, gopts, rest[1:], fmtr)
+	case "orca":
+		return runOrcaCmd(ctx, gopts, rest[1:], fmtr)
 	case "sync":
 		return runSyncCmd(ctx, gopts, rest[1:], fmtr)
 	case "serve":
@@ -961,6 +967,8 @@ func runSkillCmd(ctx context.Context, opts globalOptions, args []string, f *form
 	switch sub {
 	case "add":
 		return runSkillAdd(ctx, opts, args[1:], f)
+	case "import":
+		return runSkillImport(ctx, opts, args[1:], f)
 	case "list":
 		return runSkillList(ctx, opts, args[1:], f)
 	case "show":
@@ -2008,7 +2016,7 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	)
 	fs.StringVar(&addr, "addr", defaultAddr, "HTTP listen address")
 	fs.StringVar(&token, "token", "", "Optional Bearer token protecting /share/v1/*")
-	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item MCP tool")
+	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item and configure_orca_workspace MCP tools")
 	fs.StringVar(&nodeName, "node-name", "", "Node display name")
 	if isUI {
 		fs.BoolVar(&noOpen, "no-open", false, "Do not auto-open the web browser")
@@ -2041,11 +2049,15 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	defer st.Close()
 
 	reg := harness.NewDefaultRegistry()
+	orcaClient := orca.NewClient(reg.Env())
+	imp := skillimport.NewImporter(st, emb, scanner)
 	mcpSrv := mcpserver.New(mcpserver.Config{
 		Store:             st,
 		Registry:          reg,
 		Embedder:          emb,
 		AgentScanner:      scanner,
+		Orca:              orcaClient,
+		Importer:          imp,
 		Version:           Version,
 		AllowInstall:      allowInstall,
 		DefaultProjectDir: opts.ProjectDir,
@@ -2065,6 +2077,8 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 		UIHandler:    ui.Handler(),
 		Embedder:     emb,
 		AgentScanner: scanner,
+		Orca:         orcaClient,
+		Importer:     imp,
 		Version:      Version,
 		NodeName:     nodeName,
 		BindAddr:     actualAddr,
@@ -2135,7 +2149,7 @@ func runMCPStdioCmd(ctx context.Context, opts globalOptions, args []string, stdi
 		allowInstall bool
 		projectDir   = opts.ProjectDir
 	)
-	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item tool")
+	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item and configure_orca_workspace MCP tools")
 	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Default project directory")
 
 	if err := fs.Parse(reorderFlags(args)); err != nil {
@@ -2162,6 +2176,8 @@ func runMCPStdioCmd(ctx context.Context, opts globalOptions, args []string, stdi
 		Registry:          reg,
 		Embedder:          emb,
 		AgentScanner:      scanner,
+		Orca:              orca.NewClient(reg.Env()),
+		Importer:          skillimport.NewImporter(st, emb, scanner),
 		Version:           Version,
 		AllowInstall:      allowInstall,
 		DefaultProjectDir: projectDir,
@@ -2364,14 +2380,15 @@ Global Flags:
 
 Commands:
   mcp add|list|show|remove|apply|unapply      Manage MCP servers
-  skill add|list|show|validate|remove|apply|unapply
-                                              Manage & dual-scan agent skills (Static + Ghostty PTY)
+  skill add|import|list|show|validate|remove|apply|unapply
+                                              Manage, import (GitHub/npx) & dual-scan agent skills
   role add|list|show|remove                   Manage agent role personas
   memory add|search|list|show|link|remove     Manage memories & SurrealDB graph relations
   discover <query>                            Semantic discovery across MCPs, skills, roles, memories
   bootstrap                                   Assemble blank-agent context bundle for a project/task
   scanner status                              Inspect embedded libghostty-vt & detected agent CLIs
-  harness list|detect|scan                    Inspect & reverse-import coding harnesses
+  harness list|detect|scan                    Inspect & reverse-import across 13 coding harnesses (incl. orca)
+  orca discover|projects|workspaces|configure Discover & configure Orca projects & workspaces
   sync peer add|list|remove | sync pull       Share & pull catalogues over LAN/peers
   serve                                       Start REST API, peer share server, /mcp, and Web UI
   ui                                          Launch Web UI server and open browser
@@ -2399,6 +2416,7 @@ Subcommands:
 
 Subcommands:
   add <slug> (--file path/to/SKILL.md | --dir path/to/skill-dir) [--name ...] [--desc ...] [--version ...] [--author ...] [--tag ...] [--shareable=true] [--no-share] [--allow-unsafe] [--no-agent-scan] [--agent-scanner <id-or-cmd>]
+  import <source...> [--skill <name>] [--scan-only] [--no-agent-scan] [--agent-scanner <id|cmd>] [--allow-unsafe] [--tag <tags>] [--shareable=true] [--no-share]
   list [--status ...] [--tag ...] [--query ...] [--validated]
   show <slug>
   validate [<slug> | --file path | --dir path] [--no-agent-scan] [--agent-scanner <id-or-cmd>]
@@ -2443,6 +2461,15 @@ Subcommands:
   list [--project dir]
   detect [--project dir]
   scan [--harness auto|all|<id>] [--scope global|project] [--project dir] [--import]
+`)
+	case "orca":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita orca <subcommand> [flags]
+
+Subcommands:
+  discover [--project <name>] [--local-only] [--include-archived]
+  projects [--project <name>]
+  workspaces [--project <name>] [--local-only] [--include-archived]
+  configure <workspace> [--mcp <slug>...] [--skill <slug>...] [--rm-mcp <slug>...] [--rm-skill <slug>...] [--harness <id>...] [--no-workspace-agent]
 `)
 	case "sync":
 		_, _ = fmt.Fprint(w, `Usage: mcp-pita sync <subcommand> [flags]

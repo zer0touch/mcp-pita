@@ -20,6 +20,8 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/orca"
+	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
 )
@@ -46,8 +48,10 @@ const (
 type Config struct {
 	Store             *store.Store
 	Registry          *harness.Registry
-	Embedder          embeddings.Embedder // defaults to LocalEmbedder if nil in New(cfg)
-	AgentScanner      *agentscan.Scanner  // optional; used by validate_skill_content if requested
+	Embedder          embeddings.Embedder   // defaults to LocalEmbedder if nil in New(cfg)
+	AgentScanner      *agentscan.Scanner    // optional; used by validate_skill_content & skill import if requested
+	Orca              *orca.Client          // optional; defaults to orca.NewClient(env) if nil in New(cfg)
+	Importer          *skillimport.Importer // optional; defaults to skillimport.NewImporter if nil in New(cfg)
 	Version           string
 	AllowInstall      bool
 	DefaultProjectDir string
@@ -68,6 +72,12 @@ func New(cfg Config) *Server {
 	if cfg.Embedder == nil {
 		cfg.Embedder = embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
 	}
+	if cfg.Orca == nil {
+		cfg.Orca = orca.NewClient(cfg.Registry.Env())
+	}
+	if cfg.Importer == nil {
+		cfg.Importer = skillimport.NewImporter(cfg.Store, cfg.Embedder, cfg.AgentScanner)
+	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
 	}
@@ -82,6 +92,23 @@ func (s *Server) embedder() embeddings.Embedder {
 		return s.cfg.Embedder
 	}
 	return embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
+}
+
+func (s *Server) orcaClient() *orca.Client {
+	if s.cfg.Orca != nil {
+		return s.cfg.Orca
+	}
+	if s.cfg.Registry != nil {
+		return orca.NewClient(s.cfg.Registry.Env())
+	}
+	return orca.NewClient(harness.DefaultEnv())
+}
+
+func (s *Server) skillImporter() *skillimport.Importer {
+	if s.cfg.Importer != nil {
+		return s.cfg.Importer
+	}
+	return skillimport.NewImporter(s.cfg.Store, s.embedder(), s.cfg.AgentScanner)
 }
 
 type rpcRequest struct {
@@ -549,6 +576,12 @@ func (s *Server) resourceDefinitions() []ResourceDefinition {
 			Description: "Supported AI coding harnesses and detected configuration paths.",
 			MimeType:    "application/json",
 		},
+		{
+			URI:         "pita://orca/workspaces",
+			Name:        "Orca Projects & Workspaces",
+			Description: "Discovered Orca projects, repositories, local/remote workspaces, and configured MCPs/skills.",
+			MimeType:    "application/json",
+		},
 	}
 }
 
@@ -619,6 +652,13 @@ func (s *Server) handleResourcesRead(ctx context.Context, rawParams json.RawMess
 
 	case "pita://harnesses":
 		payload = s.cfg.Registry.List(s.cfg.DefaultProjectDir)
+
+	case "pita://orca/workspaces":
+		disc, err := s.orcaClient().Discover(ctx, orca.DiscoverOptions{LocalOnly: false})
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = disc
 
 	default:
 		return nil, &rpcError{Code: errCodeResourceNotFnd, Message: fmt.Sprintf("resource not found: %s", uri)}
@@ -841,24 +881,73 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 				},
 			},
 		},
+		{
+			Name:        "import_skill_from_source",
+			Description: "Safely import or preview-scan skills from a GitHub repo/URL, owner/repo shorthand, skills.sh URL, npx skills add command, raw SKILL.md URL, or npm package without executing postinstall scripts or git hooks, with automatic Static + Ghostty PTY Dual Security Scanning.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"source"},
+				"properties": map[string]any{
+					"source":          map[string]any{"type": "string", "description": "GitHub URL/shorthand, skills.sh URL, raw SKILL.md URL, npx skills add command, or npm:<pkg>."},
+					"skill_filter":    map[string]any{"type": "string", "description": "Optional skill name/slug filter when source contains multiple skills."},
+					"scan_only":       map[string]any{"type": "boolean", "description": "When true, fetch and dual-scan skills without persisting to the catalogue."},
+					"skip_agent_scan": map[string]any{"type": "boolean", "description": "Skip Ghostty PTY agent-harness scan and run static rules only."},
+					"agent_scanner":   map[string]any{"type": "string", "description": "Optional preferred agent scanner ID or custom command."},
+					"allow_unsafe":    map[string]any{"type": "boolean", "description": "When true, persist FAIL skills as quarantined (shareable=false, deployment-blocked) instead of rejecting."},
+					"shareable":       map[string]any{"type": "boolean", "default": true, "description": "Whether imported safe skills can be shared with peers (default true; forced false on FAIL)."},
+					"tags":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Additional tags to attach to imported skills."},
+				},
+			},
+		},
+		{
+			Name:        "discover_orca_workspaces",
+			Description: "Discover Orca projects, repositories, and local/remote workspaces along with detected harnesses, configured MCPs, and installed skills.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_filter":   map[string]any{"type": "string", "description": "Case-insensitive substring filter on project ID or display name."},
+					"local_only":       map[string]any{"type": "boolean", "description": "When true, include only local workspaces and repositories."},
+					"include_archived": map[string]any{"type": "boolean", "description": "When true, include archived Orca workspaces."},
+				},
+			},
+		},
 	}
 
 	if s.cfg.AllowInstall {
-		tools = append(tools, ToolDefinition{
-			Name:        "install_catalogue_item",
-			Description: "Deploy a validated MCP server or skill to one or more target coding harnesses.",
-			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"item_type", "slug", "scope", "harnesses"},
-				"properties": map[string]any{
-					"item_type":   map[string]any{"type": "string", "enum": []string{"mcp", "skill"}, "description": "Catalogue item type ('mcp' or 'skill')."},
-					"slug":        map[string]any{"type": "string", "description": "Item slug."},
-					"scope":       map[string]any{"type": "string", "enum": []string{"global", "project"}, "description": "Target scope."},
-					"harnesses":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target harness IDs, 'auto', or 'all'."},
-					"project_dir": map[string]any{"type": "string", "description": "Project directory (required for project scope if server has no default)."},
+		tools = append(tools,
+			ToolDefinition{
+				Name:        "install_catalogue_item",
+				Description: "Deploy a validated MCP server or skill to one or more target coding harnesses.",
+				InputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"item_type", "slug", "scope", "harnesses"},
+					"properties": map[string]any{
+						"item_type":   map[string]any{"type": "string", "enum": []string{"mcp", "skill"}, "description": "Catalogue item type ('mcp' or 'skill')."},
+						"slug":        map[string]any{"type": "string", "description": "Item slug."},
+						"scope":       map[string]any{"type": "string", "enum": []string{"global", "project"}, "description": "Target scope."},
+						"harnesses":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target harness IDs, 'auto', or 'all'."},
+						"project_dir": map[string]any{"type": "string", "description": "Project directory (required for project scope if server has no default)."},
+					},
 				},
 			},
-		})
+			ToolDefinition{
+				Name:        "configure_orca_workspace",
+				Description: "Deploy or remove validated MCP servers and pass/warn skills inside a local Orca workspace across .orca/mcp.json, .agents/skills, the workspace agent harness, and detected project harnesses.",
+				InputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"workspace"},
+					"properties": map[string]any{
+						"workspace":               map[string]any{"type": "string", "description": "Orca workspace ID, path, project/workspace, or display name."},
+						"mcps":                    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Validated MCP server slugs to apply."},
+						"skills":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Validated skill slugs to apply (FAIL skills are strictly blocked)."},
+						"remove_mcps":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "MCP server slugs to remove from target workspace harnesses."},
+						"remove_skills":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Skill slugs to remove from target workspace harnesses."},
+						"harnesses":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Explicit target project-scoped harness IDs (defaults to orca, workspace agent, and detected harnesses)."},
+						"include_workspace_agent": map[string]any{"type": "boolean", "description": "When harnesses is empty, also target the harness matching the workspace's created_with_agent."},
+					},
+				},
+			},
+		)
 	}
 
 	return tools
@@ -916,11 +1005,20 @@ func (s *Server) handleToolsCall(ctx context.Context, rawParams json.RawMessage)
 		return s.toolMemoryDelete(ctx, args), nil
 	case "bootstrap_agent_context":
 		return s.toolBootstrapAgentContext(ctx, args), nil
+	case "import_skill_from_source":
+		return s.toolImportSkillFromSource(ctx, args), nil
+	case "discover_orca_workspaces":
+		return s.toolDiscoverOrcaWorkspaces(ctx, args), nil
 	case "install_catalogue_item":
 		if !s.cfg.AllowInstall {
 			return toolErrorResult("install_catalogue_item is disabled (AllowInstall is false)"), nil
 		}
 		return s.toolInstallCatalogueItem(ctx, args), nil
+	case "configure_orca_workspace":
+		if !s.cfg.AllowInstall {
+			return toolErrorResult("configure_orca_workspace is disabled (AllowInstall is false)"), nil
+		}
+		return s.toolConfigureOrcaWorkspace(ctx, args), nil
 	default:
 		return nil, &rpcError{
 			Code:    errCodeInvalidParams,
@@ -1737,6 +1835,92 @@ func (s *Server) toolBootstrapAgentContext(ctx context.Context, rawArgs json.Raw
 		return toolErrorResult(err.Error())
 	}
 	return toolJSONResult(boot, false)
+}
+
+func (s *Server) toolImportSkillFromSource(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		Source        string   `json:"source"`
+		SkillFilter   string   `json:"skill_filter"`
+		ScanOnly      bool     `json:"scan_only"`
+		SkipAgentScan bool     `json:"skip_agent_scan"`
+		AgentScanner  string   `json:"agent_scanner"`
+		AllowUnsafe   bool     `json:"allow_unsafe"`
+		Shareable     *bool    `json:"shareable"`
+		Tags          []string `json:"tags"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	source := strings.TrimSpace(args.Source)
+	if source == "" {
+		return toolErrorResult("source is required")
+	}
+
+	shareable := true
+	if args.Shareable != nil {
+		shareable = *args.Shareable
+	}
+
+	imp := s.skillImporter()
+	if !args.ScanOnly && imp.Store == nil && s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+
+	res, err := imp.Import(ctx, skillimport.ImportOptions{
+		Source:        source,
+		SkillFilter:   args.SkillFilter,
+		ScanOnly:      args.ScanOnly,
+		SkipAgentScan: args.SkipAgentScan,
+		AgentScanner:  args.AgentScanner,
+		AllowUnsafe:   args.AllowUnsafe,
+		Shareable:     &shareable,
+		Tags:          args.Tags,
+	})
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(res, len(res.Errors) > 0)
+}
+
+func (s *Server) toolDiscoverOrcaWorkspaces(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		ProjectFilter   string `json:"project_filter"`
+		LocalOnly       bool   `json:"local_only"`
+		IncludeArchived bool   `json:"include_archived"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	disc, err := s.orcaClient().Discover(ctx, orca.DiscoverOptions{
+		ProjectFilter:   args.ProjectFilter,
+		LocalOnly:       args.LocalOnly,
+		IncludeArchived: args.IncludeArchived,
+	})
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(disc, false)
+}
+
+func (s *Server) toolConfigureOrcaWorkspace(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var req models.OrcaConfigureRequest
+	if err := json.Unmarshal(rawArgs, &req); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	if strings.TrimSpace(req.Workspace) == "" {
+		return toolErrorResult("workspace is required")
+	}
+
+	res, err := orca.ConfigureWorkspace(ctx, s.cfg.Store, s.cfg.Registry, s.orcaClient(), req)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(res, len(res.Errors) > 0)
 }
 
 func (s *Server) buildBootstrapContext(ctx context.Context, rawProjectPath, rawTask, rawRoleSlug string, limit int) (models.BootstrapContext, error) {

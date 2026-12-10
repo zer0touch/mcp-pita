@@ -38,6 +38,7 @@ func TestRegistryRegistrationsAndOrder(t *testing.T) {
 		"cline",
 		"roo-code",
 		"zed",
+		"orca",
 	}
 
 	gotIDs := r.IDs()
@@ -46,8 +47,8 @@ func TestRegistryRegistrationsAndOrder(t *testing.T) {
 	}
 
 	infos := r.List("")
-	if len(infos) != 12 {
-		t.Fatalf("List(\"\") returned %d harnesses, want 12", len(infos))
+	if len(infos) != 13 {
+		t.Fatalf("List(\"\") returned %d harnesses, want 13", len(infos))
 	}
 	for i, info := range infos {
 		if info.ID != wantOrder[i] {
@@ -89,6 +90,11 @@ func TestRegistryRegistrationsAndOrder(t *testing.T) {
 	}
 	if a, ok := r.Get("zed"); !ok || a.Name() != "Zed" || a.Vendor() != "Zed Industries" {
 		t.Fatalf("unexpected zed adapter: ok=%v, adapter=%+v", ok, a)
+	}
+	if a, ok := r.Get("orca"); !ok || a.Name() != "Orca" || a.Vendor() != "Orca" {
+		t.Fatalf("unexpected orca adapter: ok=%v, adapter=%+v", ok, a)
+	} else if markers := a.ProjectMarkers(); !reflect.DeepEqual(markers, []string{".orca", "orca.yaml", ".orca/mcp.json"}) {
+		t.Fatalf("unexpected orca project markers: %v", markers)
 	}
 }
 
@@ -247,6 +253,24 @@ func TestOSSpecificPaths(t *testing.T) {
 			wantGlobalSk:   filepath.Join(home, ".config", "zed", "skills"),
 			wantProjectSk:  filepath.Join(proj, ".zed", "skills"),
 		},
+		{
+			name:           "orca darwin",
+			env:            Env{HomeDir: home, GOOS: "darwin"},
+			harnessID:      "orca",
+			wantGlobalMCP:  filepath.Join(home, ".orca", "mcp.json"),
+			wantProjectMCP: filepath.Join(proj, ".orca", "mcp.json"),
+			wantGlobalSk:   filepath.Join(home, ".agents", "skills"),
+			wantProjectSk:  filepath.Join(proj, ".agents", "skills"),
+		},
+		{
+			name:           "orca linux",
+			env:            Env{HomeDir: home, GOOS: "linux"},
+			harnessID:      "orca",
+			wantGlobalMCP:  filepath.Join(home, ".orca", "mcp.json"),
+			wantProjectMCP: filepath.Join(proj, ".orca", "mcp.json"),
+			wantGlobalSk:   filepath.Join(home, ".agents", "skills"),
+			wantProjectSk:  filepath.Join(proj, ".agents", "skills"),
+		},
 	}
 
 	for _, tc := range tests {
@@ -322,7 +346,7 @@ func TestDetectionAndResolveTargets(t *testing.T) {
 	// Auto resolution with nothing detected should return descriptive error listing supported IDs.
 	if _, err := r.ResolveTargets([]string{"auto"}, models.ScopeProject, emptyProj); err == nil {
 		t.Fatal("expected error for auto project resolve when nothing detected")
-	} else if !strings.Contains(err.Error(), "antigravity") || !strings.Contains(err.Error(), "zed") {
+	} else if !strings.Contains(err.Error(), "antigravity") || !strings.Contains(err.Error(), "zed") || !strings.Contains(err.Error(), "orca") {
 		t.Fatalf("expected error to list supported harness IDs, got: %v", err)
 	}
 	if _, err := r.ResolveTargets([]string{"auto"}, models.ScopeGlobal, ""); err == nil {
@@ -392,14 +416,14 @@ func TestDetectionAndResolveTargets(t *testing.T) {
 		t.Fatalf("DetectGlobal = %v, want %v", got, wantGlobal)
 	}
 
-	// ResolveTargets "all": 12 for global, 11 for project.
+	// ResolveTargets "all": 13 for global, 12 for project.
 	allGlobal, err := r.ResolveTargets([]string{"all"}, models.ScopeGlobal, "")
-	if err != nil || len(allGlobal) != 12 {
-		t.Fatalf("ResolveTargets(all, global) = (%d, %v), want 12", len(allGlobal), err)
+	if err != nil || len(allGlobal) != 13 {
+		t.Fatalf("ResolveTargets(all, global) = (%d, %v), want 13", len(allGlobal), err)
 	}
 	allProject, err := r.ResolveTargets([]string{"all"}, models.ScopeProject, proj)
-	if err != nil || len(allProject) != 11 {
-		t.Fatalf("ResolveTargets(all, project) = (%d, %v), want 11", len(allProject), err)
+	if err != nil || len(allProject) != 12 {
+		t.Fatalf("ResolveTargets(all, project) = (%d, %v), want 12", len(allProject), err)
 	}
 
 	// Unsupported scope & unknown ID errors.
@@ -1080,9 +1104,361 @@ func TestRemainingHarnessesAndListDetectionFlags(t *testing.T) {
 
 	// Smoke-check NewDefaultRegistry without writing anything.
 	def := NewDefaultRegistry()
-	if len(def.IDs()) != 12 {
-		t.Fatalf("NewDefaultRegistry IDs = %d, want 12", len(def.IDs()))
+	if len(def.IDs()) != 13 {
+		t.Fatalf("NewDefaultRegistry IDs = %d, want 13", len(def.IDs()))
 	}
+}
+
+func TestOrcaHarness(t *testing.T) {
+	t.Run("global and workspace MCP apply/remove preserving keys", func(t *testing.T) {
+		env, home := newTestEnv(t, "darwin")
+		r := NewRegistry(env)
+		ws := t.TempDir()
+
+		stdioMCP := models.MCPServer{
+			Slug:      "filesystem",
+			Name:      "Filesystem",
+			Transport: models.TransportStdio,
+			Command:   "npx",
+			Args:      []string{"-y", "@modelcontextprotocol/server-filesystem", ws},
+			Env:       map[string]string{"ROOT": ws},
+		}
+		httpMCP := models.MCPServer{
+			Slug:      "orca-remote",
+			Name:      "Orca Remote",
+			Transport: models.TransportHTTP,
+			URL:       "https://mcp.example.com/v1?a=1&b=2",
+			Headers:   map[string]string{"Authorization": "Bearer ${TOKEN}"},
+		}
+
+		globalCfg := filepath.Join(home, ".orca", "mcp.json")
+		if err := os.MkdirAll(filepath.Dir(globalCfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(globalCfg, []byte(`{
+  "workspaceDefaults": {"agent": "claude-code"},
+  "mcpServers": {
+    "existing": {"command": "uvx", "args": ["mcp-existing"]}
+  }
+}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := r.ApplyMCP("orca", stdioMCP, models.ScopeGlobal, "")
+		if err != nil || res.Action != "applied" || res.TargetPath != globalCfg {
+			t.Fatalf("ApplyMCP(orca global) = (%+v, %v)", res, err)
+		}
+		if st, err := os.Stat(globalCfg); err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 file mode preserved, got %v (err=%v)", st.Mode().Perm(), err)
+		}
+		globalRoot := mustReadJSONMap(t, globalCfg)
+		if globalRoot["workspaceDefaults"] == nil {
+			t.Fatalf("lost unrelated key workspaceDefaults: %+v", globalRoot)
+		}
+		globalServers := globalRoot["mcpServers"].(map[string]any)
+		if _, ok := globalServers["existing"]; !ok {
+			t.Fatalf("lost existing server in ~/.orca/mcp.json: %+v", globalServers)
+		}
+		if _, ok := globalServers["filesystem"]; !ok {
+			t.Fatalf("missing applied filesystem server in ~/.orca/mcp.json: %+v", globalServers)
+		}
+
+		wsCfg := filepath.Join(ws, ".orca", "mcp.json")
+		if err := os.MkdirAll(filepath.Dir(wsCfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wsCfg, []byte(`{"customKey":"keep","mcpServers":{"ws-keep":{"command":"node","args":["s.js"]}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := r.ApplyMCP("orca", stdioMCP, models.ScopeProject, ws); err != nil || res.Action != "applied" || res.TargetPath != wsCfg {
+			t.Fatalf("ApplyMCP(orca project stdio) = (%+v, %v)", res, err)
+		}
+		if res, err := r.ApplyMCP("orca", httpMCP, models.ScopeProject, ws); err != nil || res.Action != "applied" {
+			t.Fatalf("ApplyMCP(orca project http) = (%+v, %v)", res, err)
+		}
+		wsRoot := mustReadJSONMap(t, wsCfg)
+		if wsRoot["customKey"] != "keep" {
+			t.Fatalf("lost unrelated key customKey in .orca/mcp.json: %+v", wsRoot)
+		}
+		wsServers := wsRoot["mcpServers"].(map[string]any)
+		if _, ok := wsServers["ws-keep"]; !ok {
+			t.Fatalf("lost existing ws-keep in .orca/mcp.json: %+v", wsServers)
+		}
+		if _, ok := wsServers["filesystem"]; !ok {
+			t.Fatalf("missing filesystem in .orca/mcp.json: %+v", wsServers)
+		}
+		if _, ok := wsServers["orca-remote"]; !ok {
+			t.Fatalf("missing orca-remote in .orca/mcp.json: %+v", wsServers)
+		}
+
+		// RenderMCPConfig produces standard mcpServers JSON snippet.
+		format, snippet, err := r.RenderMCPConfig("orca", httpMCP)
+		if err != nil || format != "json" || !strings.Contains(snippet, `"mcpServers"`) || !strings.Contains(snippet, `"orca-remote"`) {
+			t.Fatalf("RenderMCPConfig(orca) = (%q, %q, %v)", format, snippet, err)
+		}
+
+		// RemoveMCP removes target server and preserves remaining keys/servers.
+		if res, err := r.RemoveMCP("orca", "filesystem", models.ScopeGlobal, ""); err != nil || res.Action != "removed" {
+			t.Fatalf("RemoveMCP(orca global) = (%+v, %v)", res, err)
+		}
+		globalAfter := mustReadJSONMap(t, globalCfg)
+		if globalAfter["workspaceDefaults"] == nil {
+			t.Fatalf("RemoveMCP global clobbered workspaceDefaults: %+v", globalAfter)
+		}
+		if _, ok := globalAfter["mcpServers"].(map[string]any)["filesystem"]; ok {
+			t.Fatalf("filesystem should have been removed from ~/.orca/mcp.json")
+		}
+		if _, ok := globalAfter["mcpServers"].(map[string]any)["existing"]; !ok {
+			t.Fatalf("RemoveMCP global clobbered existing server")
+		}
+
+		if res, err := r.RemoveMCP("orca", "orca-remote", models.ScopeProject, ws); err != nil || res.Action != "removed" {
+			t.Fatalf("RemoveMCP(orca project) = (%+v, %v)", res, err)
+		}
+		wsAfter := mustReadJSONMap(t, wsCfg)
+		if wsAfter["customKey"] != "keep" {
+			t.Fatalf("RemoveMCP project clobbered customKey")
+		}
+		if _, ok := wsAfter["mcpServers"].(map[string]any)["orca-remote"]; ok {
+			t.Fatalf("orca-remote should have been removed from .orca/mcp.json")
+		}
+		if _, ok := wsAfter["mcpServers"].(map[string]any)["ws-keep"]; !ok {
+			t.Fatalf("RemoveMCP project clobbered ws-keep")
+		}
+	})
+
+	t.Run("global and workspace skill apply/remove and ScanHarness", func(t *testing.T) {
+		env, home := newTestEnv(t, "darwin")
+		r := NewRegistry(env)
+		ws := t.TempDir()
+
+		skill := models.Skill{
+			Slug:        "orca-helper",
+			Name:        "Orca Helper",
+			Description: "Manages Orca workspace conventions",
+			Version:     "1.0.0",
+			Author:      "zer0touch",
+			Content:     "---\nname: Orca Helper\ndescription: Manages Orca workspace conventions\nversion: 1.0.0\nauthor: zer0touch\n---\n\n# Orca Helper\nFollow workspace rules.\n",
+			Files: map[string]string{
+				"references/notes.md": "# Notes\n",
+			},
+		}
+
+		// Apply globally and into workspace.
+		gRes, err := r.ApplySkill("orca", skill, models.ScopeGlobal, "")
+		if err != nil || gRes.Action != "applied" {
+			t.Fatalf("ApplySkill(orca global) = (%+v, %v)", gRes, err)
+		}
+		wantGlobalDir := filepath.Join(home, ".agents", "skills", "orca-helper")
+		if gRes.TargetPath != wantGlobalDir {
+			t.Fatalf("global TargetPath = %q, want %q", gRes.TargetPath, wantGlobalDir)
+		}
+		if b, err := os.ReadFile(filepath.Join(wantGlobalDir, "SKILL.md")); err != nil || string(b) != skill.Content {
+			t.Fatalf("global SKILL.md mismatch: err=%v", err)
+		}
+
+		pRes, err := r.ApplySkill("orca", skill, models.ScopeProject, ws)
+		if err != nil || pRes.Action != "applied" {
+			t.Fatalf("ApplySkill(orca project) = (%+v, %v)", pRes, err)
+		}
+		wantProjDir := filepath.Join(ws, ".agents", "skills", "orca-helper")
+		if pRes.TargetPath != wantProjDir {
+			t.Fatalf("project TargetPath = %q, want %q", pRes.TargetPath, wantProjDir)
+		}
+		if b, err := os.ReadFile(filepath.Join(wantProjDir, "SKILL.md")); err != nil || string(b) != skill.Content {
+			t.Fatalf("project SKILL.md mismatch: err=%v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(wantProjDir, "references", "notes.md")); err != nil || string(b) != "# Notes\n" {
+			t.Fatalf("project auxiliary file mismatch: err=%v", err)
+		}
+
+		// Seed MCPs in both scopes and ScanHarness both scopes.
+		mcpSrv := models.MCPServer{
+			Slug:      "git-mcp",
+			Transport: models.TransportStdio,
+			Command:   "uvx",
+			Args:      []string{"mcp-server-git"},
+		}
+		if _, err := r.ApplyMCP("orca", mcpSrv, models.ScopeGlobal, ""); err != nil {
+			t.Fatalf("ApplyMCP(orca global): %v", err)
+		}
+		if _, err := r.ApplyMCP("orca", mcpSrv, models.ScopeProject, ws); err != nil {
+			t.Fatalf("ApplyMCP(orca project): %v", err)
+		}
+
+		for _, tc := range []struct {
+			name  string
+			scope models.Scope
+			dir   string
+		}{
+			{name: "global", scope: models.ScopeGlobal, dir: ""},
+			{name: "project", scope: models.ScopeProject, dir: ws},
+		} {
+			mcps, skills, err := r.ScanHarness("orca", tc.scope, tc.dir)
+			if err != nil {
+				t.Fatalf("ScanHarness(orca %s): %v", tc.name, err)
+			}
+			if len(mcps) != 1 || mcps[0].Slug != "git-mcp" || mcps[0].Source != "orca" || mcps[0].Command != "uvx" {
+				t.Fatalf("ScanHarness(orca %s) MCPs = %+v", tc.name, mcps)
+			}
+			if len(skills) != 1 || skills[0].Slug != "orca-helper" || skills[0].Source != "orca" || skills[0].Name != "Orca Helper" {
+				t.Fatalf("ScanHarness(orca %s) Skills = %+v", tc.name, skills)
+			}
+			wantSHA := models.ComputeSkillSHA256(skill.Content, skill.Files)
+			if skills[0].SHA256 != wantSHA {
+				t.Fatalf("ScanHarness(orca %s) SHA256 = %q, want %q", tc.name, skills[0].SHA256, wantSHA)
+			}
+		}
+
+		// RemoveSkill in both scopes.
+		if res, err := r.RemoveSkill("orca", "orca-helper", models.ScopeProject, ws); err != nil || res.Action != "removed" {
+			t.Fatalf("RemoveSkill(orca project) = (%+v, %v)", res, err)
+		}
+		if _, err := os.Stat(wantProjDir); !os.IsNotExist(err) {
+			t.Fatalf("expected project skill dir removed, got err=%v", err)
+		}
+		if res, err := r.RemoveSkill("orca", "orca-helper", models.ScopeGlobal, ""); err != nil || res.Action != "removed" {
+			t.Fatalf("RemoveSkill(orca global) = (%+v, %v)", res, err)
+		}
+		if _, err := os.Stat(wantGlobalDir); !os.IsNotExist(err) {
+			t.Fatalf("expected global skill dir removed, got err=%v", err)
+		}
+	})
+
+	t.Run("project marker detection", func(t *testing.T) {
+		env, _ := newTestEnv(t, "darwin")
+		r := NewRegistry(env)
+		adapter, ok := r.Get("orca")
+		if !ok {
+			t.Fatal("missing orca adapter")
+		}
+
+		empty := t.TempDir()
+		if adapter.DetectProject(empty) {
+			t.Fatal("expected empty dir not to detect orca")
+		}
+		// .agents alone belongs to antigravity, not orca project markers.
+		onlyAgents := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(onlyAgents, ".agents", "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if adapter.DetectProject(onlyAgents) {
+			t.Fatal("expected .agents alone not to trigger orca project detection")
+		}
+
+		for _, marker := range []string{".orca", "orca.yaml", ".orca/mcp.json"} {
+			t.Run(marker, func(t *testing.T) {
+				dir := t.TempDir()
+				full := filepath.Join(dir, filepath.FromSlash(marker))
+				if marker == ".orca" {
+					if err := os.MkdirAll(full, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte("{}"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !adapter.DetectProject(dir) {
+					t.Fatalf("expected DetectProject to detect marker %q", marker)
+				}
+				detected := r.DetectProject(dir)
+				if !containsString(detected, "orca") {
+					t.Fatalf("Registry.DetectProject = %v, expected to include orca", detected)
+				}
+			})
+		}
+	})
+
+	t.Run("hermetic global detection inside TempDir", func(t *testing.T) {
+		// Even on hosts where ~/.orca or /Applications/Orca.app exist, an empty TempDir
+		// must report DetectedGlobal=false for orca.
+		cleanEnv, cleanHome := newTestEnv(t, "darwin")
+		cleanReg := NewRegistry(cleanEnv)
+		if got := cleanReg.DetectGlobal(); len(got) != 0 {
+			t.Fatalf("expected empty DetectGlobal in clean TempDir, got %v", got)
+		}
+		// Creating ~/.agents alone must detect antigravity, NOT orca.
+		if err := os.MkdirAll(filepath.Join(cleanHome, ".agents", "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := cleanReg.DetectGlobal(); containsString(got, "orca") {
+			t.Fatalf("expected ~/.agents alone not to detect orca, got %v", got)
+		}
+
+		cases := []struct {
+			name   string
+			goos   string
+			create func(t *testing.T, env Env)
+		}{
+			{
+				name: "dot-orca directory",
+				goos: "darwin",
+				create: func(t *testing.T, env Env) {
+					if err := os.MkdirAll(filepath.Join(env.HomeDir, ".orca"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "orca workspaces directory",
+				goos: "darwin",
+				create: func(t *testing.T, env Env) {
+					if err := os.MkdirAll(filepath.Join(env.HomeDir, "orca", "workspaces"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "orca projects directory",
+				goos: "linux",
+				create: func(t *testing.T, env Env) {
+					if err := os.MkdirAll(filepath.Join(env.HomeDir, "orca", "projects"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "appdata orca directory",
+				goos: "linux",
+				create: func(t *testing.T, env Env) {
+					norm := NormalizeEnv(env)
+					if err := os.MkdirAll(filepath.Join(norm.AppDataDir, "orca"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env, _ := newTestEnv(t, tc.goos)
+				r := NewRegistry(env)
+				if containsString(r.DetectGlobal(), "orca") {
+					t.Fatal("expected clean TempDir not to detect orca")
+				}
+				tc.create(t, env)
+				if !containsString(r.DetectGlobal(), "orca") {
+					t.Fatalf("expected DetectGlobal to detect orca for %s, got %v", tc.name, r.DetectGlobal())
+				}
+				if !OrcaGlobalDetected(env) {
+					t.Fatalf("expected OrcaGlobalDetected(env) = true for %s", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
 
 func mustReadJSONMap(t *testing.T, path string) map[string]any {

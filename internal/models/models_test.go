@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -658,4 +659,253 @@ func TestV2KnowledgeModelsJSONRoundTrip(t *testing.T) {
 	if gotMemFilter != memFilter {
 		t.Fatalf("MemoryFilter round-trip = %+v, want %+v", gotMemFilter, memFilter)
 	}
+}
+
+func TestV3ImportAndOrcaModelsJSONRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 10, 18, 30, 0, 0, time.UTC)
+
+	roundTrip := func(name string, src, dst any) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatalf("json.Marshal(%s) error = %v", name, err)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("json.Unmarshal(%s) error = %v", name, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("json.Unmarshal(%s map) error = %v", name, err)
+		}
+		return m
+	}
+
+	importedSkill := Skill{
+		ID:               "skill-imp-1",
+		Slug:             "repo-audit",
+		Name:             "Repo Audit",
+		Description:      "Audits repositories",
+		Content:          "# Repo Audit",
+		SHA256:           ComputeSkillSHA256("# Repo Audit", nil),
+		ValidationStatus: StatusPass,
+		RiskScore:        0,
+		Shareable:        true,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	scannedSkill := Skill{
+		ID:               "skill-scan-1",
+		Slug:             "preview-skill",
+		Name:             "Preview Skill",
+		Content:          "# Preview",
+		SHA256:           ComputeSkillSHA256("# Preview", nil),
+		ValidationStatus: StatusWarn,
+		RiskScore:        25,
+		Shareable:        false,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	rejectedSkill := RejectedSkill{
+		Slug:      "evil-skill",
+		Reason:    "failed static security check",
+		RiskScore: 95,
+		Status:    StatusFail,
+	}
+
+	importRes := SkillImportResult{
+		Source:      "zer0touch/skills",
+		SourceKind:  "github",
+		ResolvedURL: "https://github.com/zer0touch/skills",
+		SkillFilter: "repo-audit",
+		ScanOnly:    false,
+		Discovered:  3,
+		Imported:    []Skill{importedSkill},
+		Scanned:     []Skill{scannedSkill},
+		Rejected:    []RejectedSkill{rejectedSkill},
+		Errors:      []string{"optional warning"},
+		ImportedAt:  now,
+	}
+	var gotImportRes SkillImportResult
+	importMap := roundTrip("SkillImportResult", importRes, &gotImportRes)
+	if !reflect.DeepEqual(gotImportRes, importRes) {
+		t.Fatalf("SkillImportResult round-trip mismatch:\ngot:  %+v\nwant: %+v", gotImportRes, importRes)
+	}
+	for _, k := range []string{"source", "source_kind", "resolved_url", "skill_filter", "scan_only", "discovered", "imported", "scanned", "rejected", "errors", "imported_at"} {
+		if _, ok := importMap[k]; !ok {
+			t.Fatalf("SkillImportResult missing JSON key %q", k)
+		}
+	}
+
+	minimalImport := SkillImportResult{
+		Source:     "https://example.com/SKILL.md",
+		SourceKind: "raw_url",
+		ScanOnly:   true,
+		Discovered: 1,
+		ImportedAt: now,
+	}
+	var gotMinimalImport SkillImportResult
+	minimalImportMap := roundTrip("SkillImportResult minimal", minimalImport, &gotMinimalImport)
+	for _, omitted := range []string{"resolved_url", "skill_filter", "imported", "scanned", "rejected", "errors"} {
+		if _, ok := minimalImportMap[omitted]; ok {
+			t.Fatalf("SkillImportResult minimal should omit %q", omitted)
+		}
+	}
+	for _, required := range []string{"source", "source_kind", "scan_only", "discovered", "imported_at"} {
+		if _, ok := minimalImportMap[required]; !ok {
+			t.Fatalf("SkillImportResult minimal missing required key %q", required)
+		}
+	}
+
+	proj := OrcaProject{
+		ID:             "proj-1",
+		DisplayName:    "mcp-pita",
+		Kind:           "git",
+		Provider:       "github",
+		Owner:          "zer0touch",
+		Repo:           "mcp-pita",
+		RemoteURL:      "https://github.com/zer0touch/mcp-pita.git",
+		SourceRepoIDs:  []string{"repo-1"},
+		WorkspaceCount: 2,
+	}
+	var gotProj OrcaProject
+	projMap := roundTrip("OrcaProject", proj, &gotProj)
+	if !reflect.DeepEqual(gotProj, proj) {
+		t.Fatalf("OrcaProject round-trip mismatch: %+v != %+v", gotProj, proj)
+	}
+	for _, k := range []string{"id", "display_name", "kind", "provider", "owner", "repo", "remote_url", "source_repo_ids", "workspace_count"} {
+		if _, ok := projMap[k]; !ok {
+			t.Fatalf("OrcaProject missing JSON key %q", k)
+		}
+	}
+
+	repo := OrcaRepo{
+		ID:          "repo-1",
+		Path:        "/Users/dev/src/mcp-pita",
+		DisplayName: "mcp-pita",
+		Kind:        "git",
+		HostID:      "local",
+		IsLocal:     true,
+		RemoteURL:   "https://github.com/zer0touch/mcp-pita.git",
+	}
+	var gotRepo OrcaRepo
+	repoMap := roundTrip("OrcaRepo", repo, &gotRepo)
+	if !reflect.DeepEqual(gotRepo, repo) {
+		t.Fatalf("OrcaRepo round-trip mismatch: %+v != %+v", gotRepo, repo)
+	}
+	for _, k := range []string{"id", "path", "display_name", "kind", "host_id", "is_local", "remote_url"} {
+		if _, ok := repoMap[k]; !ok {
+			t.Fatalf("OrcaRepo missing JSON key %q", k)
+		}
+	}
+
+	ws := OrcaWorkspace{
+		ID:                "ws-1",
+		ProjectID:         "proj-1",
+		ProjectName:       "mcp-pita",
+		RepoID:            "repo-1",
+		HostID:            "local",
+		IsLocal:           true,
+		Path:              "/Users/dev/orca/workspaces/mcp-pita/dace",
+		Branch:            "feat/orca",
+		DisplayName:       "dace",
+		Status:            "active",
+		CreatedWithAgent:  "claude-code",
+		IsMainWorktree:    false,
+		IsArchived:        false,
+		DetectedHarnesses: []string{"claude-code", "orca"},
+		ConfiguredMCPs:    []string{"github"},
+		InstalledSkills:   []string{"repo-audit"},
+	}
+	var gotWS OrcaWorkspace
+	wsMap := roundTrip("OrcaWorkspace", ws, &gotWS)
+	if !reflect.DeepEqual(gotWS, ws) {
+		t.Fatalf("OrcaWorkspace round-trip mismatch: %+v != %+v", gotWS, ws)
+	}
+	for _, k := range []string{"id", "project_id", "project_name", "repo_id", "host_id", "is_local", "path", "branch", "display_name", "status", "created_with_agent", "is_main_worktree", "is_archived", "detected_harnesses", "configured_mcps", "installed_skills"} {
+		if _, ok := wsMap[k]; !ok {
+			t.Fatalf("OrcaWorkspace missing JSON key %q", k)
+		}
+	}
+
+	discovery := OrcaDiscovery{
+		OrcaCLIAvailable:    true,
+		OrcaCLIPath:         "/usr/local/bin/orca",
+		DiscoveryMode:       "cli+fs",
+		Projects:            []OrcaProject{proj},
+		Repos:               []OrcaRepo{repo},
+		Workspaces:          []OrcaWorkspace{ws},
+		HostMCPCount:        4,
+		InstalledSkillCount: 2,
+		Warnings:            []string{"archived workspace skipped"},
+		DiscoveredAt:        now,
+	}
+	var gotDiscovery OrcaDiscovery
+	discMap := roundTrip("OrcaDiscovery", discovery, &gotDiscovery)
+	if !reflect.DeepEqual(gotDiscovery, discovery) {
+		t.Fatalf("OrcaDiscovery round-trip mismatch: %+v != %+v", gotDiscovery, discovery)
+	}
+	for _, k := range []string{"orca_cli_available", "orca_cli_path", "discovery_mode", "projects", "repos", "workspaces", "host_mcp_count", "installed_skill_count", "warnings", "discovered_at"} {
+		if _, ok := discMap[k]; !ok {
+			t.Fatalf("OrcaDiscovery missing JSON key %q", k)
+		}
+	}
+
+	cfgReq := OrcaConfigureRequest{
+		Workspace:             "ws-1",
+		MCPs:                  []string{"github"},
+		Skills:                []string{"repo-audit"},
+		RemoveMCPs:            []string{"legacy-mcp"},
+		RemoveSkills:          []string{"old-skill"},
+		Harnesses:             []string{"orca", "claude-code"},
+		IncludeWorkspaceAgent: true,
+	}
+	var gotCfgReq OrcaConfigureRequest
+	cfgReqMap := roundTrip("OrcaConfigureRequest", cfgReq, &gotCfgReq)
+	if !reflect.DeepEqual(gotCfgReq, cfgReq) {
+		t.Fatalf("OrcaConfigureRequest round-trip mismatch: %+v != %+v", gotCfgReq, cfgReq)
+	}
+	for _, k := range []string{"workspace", "mcps", "skills", "remove_mcps", "remove_skills", "harnesses", "include_workspace_agent"} {
+		if _, ok := cfgReqMap[k]; !ok {
+			t.Fatalf("OrcaConfigureRequest missing JSON key %q", k)
+		}
+	}
+
+	cfgRes := OrcaConfigureResult{
+		Workspace:       ws,
+		TargetHarnesses: []string{"orca", "claude-code"},
+		MCPResults: []ApplyResult{
+			{
+				HarnessID:   "orca",
+				HarnessName: "Orca",
+				Scope:       ScopeProject,
+				TargetPath:  filepathJoinLike(ws.Path, ".orca/mcp.json"),
+				Action:      "applied",
+			},
+		},
+		SkillResults: []ApplyResult{
+			{
+				HarnessID:   "orca",
+				HarnessName: "Orca",
+				Scope:       ScopeProject,
+				TargetPath:  filepathJoinLike(ws.Path, ".agents/skills/repo-audit"),
+				Action:      "applied",
+			},
+		},
+		BlockedSkills: []RejectedSkill{rejectedSkill},
+		Errors:        []string{"partial warning"},
+	}
+	var gotCfgRes OrcaConfigureResult
+	cfgResMap := roundTrip("OrcaConfigureResult", cfgRes, &gotCfgRes)
+	if !reflect.DeepEqual(gotCfgRes, cfgRes) {
+		t.Fatalf("OrcaConfigureResult round-trip mismatch: %+v != %+v", gotCfgRes, cfgRes)
+	}
+	for _, k := range []string{"workspace", "target_harnesses", "mcp_results", "skill_results", "blocked_skills", "errors"} {
+		if _, ok := cfgResMap[k]; !ok {
+			t.Fatalf("OrcaConfigureResult missing JSON key %q", k)
+		}
+	}
+}
+
+func filepathJoinLike(base, rel string) string {
+	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(rel, "/")
 }

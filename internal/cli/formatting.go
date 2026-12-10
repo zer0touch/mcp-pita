@@ -716,6 +716,241 @@ func (f *formatter) printScannerStatus(ghosttyVer string, agents []agentscan.Det
 	writeTable(f.out, []string{"ID", "NAME", "SOURCE", "BINARY / COMMAND"}, rows)
 }
 
+func (f *formatter) printSkillImportResult(res models.SkillImportResult, verbose bool) {
+	mode := "import"
+	if res.ScanOnly {
+		mode = "scan-only"
+	}
+	_, _ = fmt.Fprintf(f.out, "Skill Import (%s, kind=%s)\n", mode, res.SourceKind)
+	_, _ = fmt.Fprintf(f.out, "  Source:     %s\n", res.Source)
+	if res.ResolvedURL != "" {
+		_, _ = fmt.Fprintf(f.out, "  Resolved:   %s\n", res.ResolvedURL)
+	}
+	if res.SkillFilter != "" {
+		_, _ = fmt.Fprintf(f.out, "  Filter:     %s\n", res.SkillFilter)
+	}
+
+	items := res.Imported
+	itemLabel := "Imported"
+	if res.ScanOnly {
+		items = res.Scanned
+		itemLabel = "Scanned"
+	}
+	_, _ = fmt.Fprintf(f.out, "  Discovered: %d  %s: %d  Rejected: %d\n",
+		res.Discovered, itemLabel, len(items), len(res.Rejected))
+
+	if len(items) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\n%s Skills (%d):\n", itemLabel, len(items))
+		rows := make([][]string, 0, len(items))
+		for _, sk := range items {
+			agentCol := "skipped"
+			if sk.Validation != nil && sk.Validation.AgentScan != nil {
+				as := sk.Validation.AgentScan
+				agentCol = strings.ToUpper(as.Status)
+				if as.HarnessID != "" {
+					agentCol += " (" + as.HarnessID + ")"
+				}
+			}
+			shareable := "no"
+			if sk.Shareable {
+				shareable = "yes"
+			}
+			rows = append(rows, []string{
+				sk.Slug,
+				strings.ToUpper(string(sk.ValidationStatus)),
+				fmt.Sprintf("%d/100", sk.RiskScore),
+				agentCol,
+				shareable,
+				truncateCol(sk.Name, 32),
+			})
+		}
+		writeTable(f.out, []string{"SLUG", "STATUS", "RISK", "AGENT SCAN", "SHAREABLE", "NAME"}, rows)
+
+		for _, sk := range items {
+			if sk.Validation == nil {
+				continue
+			}
+			hasAgentDetails := sk.Validation.AgentScan != nil &&
+				(len(sk.Validation.AgentScan.Findings) > 0 ||
+					sk.Validation.AgentScan.Status == "fail" ||
+					sk.Validation.AgentScan.Status == "warn")
+			if verbose || len(sk.Validation.Findings) > 0 || hasAgentDetails {
+				_, _ = fmt.Fprintf(f.out, "\nValidation Details (%s):\n", sk.Slug)
+				f.printValidationReportTo(f.out, *sk.Validation)
+			}
+		}
+	}
+
+	if len(res.Rejected) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nRejected Skills (%d):\n", len(res.Rejected))
+		rows := make([][]string, 0, len(res.Rejected))
+		for _, rej := range res.Rejected {
+			rows = append(rows, []string{
+				rej.Slug,
+				strings.ToUpper(string(rej.Status)),
+				fmt.Sprintf("%d/100", rej.RiskScore),
+				truncateCol(rej.Reason, 64),
+			})
+		}
+		writeTable(f.out, []string{"SLUG", "STATUS", "RISK", "REASON"}, rows)
+	}
+
+	for _, e := range res.Errors {
+		_, _ = fmt.Fprintf(f.err, "error: %s\n", e)
+	}
+}
+
+func (f *formatter) printOrcaDiscovery(d models.OrcaDiscovery) {
+	cliLabel := "unavailable (filesystem fallback)"
+	if d.OrcaCLIAvailable {
+		cliLabel = "available"
+		if d.OrcaCLIPath != "" {
+			cliLabel += " (" + d.OrcaCLIPath + ")"
+		}
+	}
+	_, _ = fmt.Fprintf(f.out, "Orca CLI:        %s\n", cliLabel)
+	_, _ = fmt.Fprintf(f.out, "Discovery Mode:  %s\n", d.DiscoveryMode)
+	_, _ = fmt.Fprintf(f.out, "Summary:         projects=%d  workspaces=%d  host_mcps=%d  installed_skills=%d\n",
+		len(d.Projects), len(d.Workspaces), d.HostMCPCount, d.InstalledSkillCount)
+
+	_, _ = fmt.Fprintln(f.out, "\nProjects:")
+	f.printOrcaProjects(d.Projects)
+
+	_, _ = fmt.Fprintln(f.out, "\nWorkspaces:")
+	f.printOrcaWorkspaces(d.Workspaces)
+
+	for _, w := range d.Warnings {
+		_, _ = fmt.Fprintf(f.err, "warning: %s\n", w)
+	}
+}
+
+func (f *formatter) printOrcaProjects(projects []models.OrcaProject) {
+	if len(projects) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No Orca projects found.")
+		return
+	}
+	rows := make([][]string, 0, len(projects))
+	for _, p := range projects {
+		repoStr := p.RemoteURL
+		if p.Owner != "" && p.Repo != "" {
+			repoStr = p.Owner + "/" + p.Repo
+		}
+		if repoStr == "" {
+			repoStr = "-"
+		}
+		prov := p.Provider
+		if prov == "" {
+			prov = p.Kind
+		}
+		if prov == "" {
+			prov = "-"
+		}
+		rows = append(rows, []string{
+			p.ID,
+			p.DisplayName,
+			prov,
+			truncateCol(repoStr, 44),
+			fmt.Sprintf("%d", p.WorkspaceCount),
+		})
+	}
+	writeTable(f.out, []string{"ID", "NAME", "PROVIDER", "REPO / REMOTE", "WORKSPACES"}, rows)
+}
+
+func (f *formatter) printOrcaWorkspaces(workspaces []models.OrcaWorkspace) {
+	if len(workspaces) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No Orca workspaces found.")
+		return
+	}
+	rows := make([][]string, 0, len(workspaces))
+	for _, ws := range workspaces {
+		host := "local"
+		if !ws.IsLocal {
+			host = ws.HostID
+			if host == "" {
+				host = "remote"
+			}
+		}
+		agent := ws.CreatedWithAgent
+		if agent == "" {
+			agent = "-"
+		}
+		status := ws.Status
+		if ws.IsArchived {
+			if status == "" {
+				status = "archived"
+			} else {
+				status += " (archived)"
+			}
+		}
+		if status == "" {
+			status = "-"
+		}
+		proj := ws.ProjectName
+		if proj == "" {
+			proj = ws.ProjectID
+		}
+		if proj == "" {
+			proj = "-"
+		}
+		harnesses := "-"
+		if len(ws.DetectedHarnesses) > 0 {
+			harnesses = strings.Join(ws.DetectedHarnesses, ",")
+		}
+		rows = append(rows, []string{
+			proj,
+			ws.DisplayName,
+			agent,
+			host,
+			status,
+			truncateCol(harnesses, 28),
+			fmt.Sprintf("%d", len(ws.ConfiguredMCPs)),
+			fmt.Sprintf("%d", len(ws.InstalledSkills)),
+			truncateCol(ws.Path, 44),
+		})
+	}
+	writeTable(f.out, []string{"PROJECT", "WORKSPACE", "AGENT", "HOST", "STATUS", "HARNESSES", "MCPS", "SKILLS", "PATH"}, rows)
+}
+
+func (f *formatter) printOrcaConfigureResult(res models.OrcaConfigureResult) {
+	wsName := res.Workspace.DisplayName
+	if wsName == "" {
+		wsName = res.Workspace.ID
+	}
+	if res.Workspace.ProjectName != "" {
+		wsName = res.Workspace.ProjectName + "/" + wsName
+	}
+	_, _ = fmt.Fprintf(f.out, "Workspace:        %s (%s)\n", wsName, res.Workspace.Path)
+	_, _ = fmt.Fprintf(f.out, "Target Harnesses: %s\n", strings.Join(res.TargetHarnesses, ", "))
+
+	if len(res.MCPResults) > 0 {
+		_, _ = fmt.Fprintln(f.out, "\nMCP Results:")
+		f.printApplyResults(res.MCPResults)
+	}
+	if len(res.SkillResults) > 0 {
+		_, _ = fmt.Fprintln(f.out, "\nSkill Results:")
+		f.printApplyResults(res.SkillResults)
+	}
+	if len(res.BlockedSkills) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nBlocked Skills (%d):\n", len(res.BlockedSkills))
+		rows := make([][]string, 0, len(res.BlockedSkills))
+		for _, b := range res.BlockedSkills {
+			rows = append(rows, []string{
+				b.Slug,
+				strings.ToUpper(string(b.Status)),
+				fmt.Sprintf("%d/100", b.RiskScore),
+				truncateCol(b.Reason, 64),
+			})
+		}
+		writeTable(f.out, []string{"SLUG", "STATUS", "RISK", "REASON"}, rows)
+	}
+
+	_, _ = fmt.Fprintf(f.out, "\nWorkspace Capabilities: %d MCP(s), %d skill(s)\n",
+		len(res.Workspace.ConfiguredMCPs), len(res.Workspace.InstalledSkills))
+	for _, e := range res.Errors {
+		_, _ = fmt.Fprintf(f.err, "error: %s\n", e)
+	}
+}
+
 func sortedMapKeys(m map[string]string) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

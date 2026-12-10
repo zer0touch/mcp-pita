@@ -2,9 +2,9 @@
 
 MCP PITA serves two HTTP APIs and a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server from the same HTTP multiplexer ([`internal/server`](../internal/server/server.go) and [`internal/mcpserver`](../internal/mcpserver/server.go)):
 
-1. **Management REST API** (`/api/v1/*`) — Used by the embedded 8-view Web UI and automation scripts (`8 MiB` max JSON body).
+1. **Management REST API** (`/api/v1/*`) — Used by the embedded 9-view Web UI and automation scripts (`8 MiB` max JSON body).
 2. **Peer Sharing API** (`/share/v1/*`) — Read-only catalogue & knowledge distribution endpoints optionally protected by Bearer token authentication.
-3. **MCP JSON-RPC 2.0 Server** (`/mcp`, `/mcp/sse`, and `mcp-pita mcp-stdio`) — Agent-facing tool and resource protocol (`4 MiB` max JSON-RPC payload, up to `128` requests per batch), exposing up to **16 tools** and **6 resources**.
+3. **MCP JSON-RPC 2.0 Server** (`/mcp`, `/mcp/sse`, and `mcp-pita mcp-stdio`) — Agent-facing tool and resource protocol (`4 MiB` max JSON-RPC payload, up to `128` requests per batch), exposing up to **19 tools** and **7 resources**.
 
 All endpoints include CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, Accept`).
 
@@ -128,7 +128,7 @@ Updates an existing MCP server (`slug` stays locked to the existing record), re-
 Deletes an MCP server from the catalogue (`200 OK`: `{"deleted": true, "slug": "..."}`, or `404 Not Found`).
 
 #### `GET /api/v1/mcps/{slug}/snippets`
-Renders copy-pasteable configuration snippets for all 12 supported harnesses in their native format (`json` or `toml`) and dialect.
+Renders copy-pasteable configuration snippets for all 13 supported harnesses in their native format (`json` or `toml`) and dialect.
 
 **Response (`200 OK`)**:
 ```json
@@ -248,6 +248,59 @@ Runs a live **Dual Security Pre-Scan** (`ValidateSkill` + optional Ghostty PTY `
 }
 ```
 *(When no local agent CLI is installed, `agent_scan.status` is `"skipped_no_agent"` and static validation remains authoritative. When `skip_agent_scan` is `true`, `agent_scan` is omitted.)*
+
+#### `POST /api/v1/skills/import`
+Safely parses, fetches, discovers (`SKILL.md` + auxiliary files), Dual-Scans (`ValidateSkill` + Ghostty PTY `ScanSkill`), embeds, and optionally persists external skills from GitHub, `skills.sh`, raw markdown URLs, `npx skills add`, or `npm` packages without executing shell pipelines, git hooks (`core.hooksPath=/dev/null`), or npm `postinstall` scripts (`handleImportSkills` in [`internal/server/handlers_skills.go`](../internal/server/handlers_skills.go)).
+
+**Request Body (`skillimport.ImportOptions`)**:
+```json
+{
+  "source": "https://github.com/owner/repo",
+  "skill_filter": "",
+  "scan_only": false,
+  "skip_agent_scan": false,
+  "agent_scanner": "",
+  "allow_unsafe": false,
+  "shareable": true,
+  "tags": ["imported", "github"]
+}
+```
+- `source` *(required `string`)*: GitHub repo/URL (`.git`, `/tree/<ref>[/<subpath>]`, `/blob/<ref>/<path>`, `raw.githubusercontent.com`, `git@github.com:...`, `ssh://git@github.com/...`), `owner/repo[/subpath]` shorthand, `https://skills.sh/<owner>/<repo>[/<skill>]`, `npx`/`pnpx`/`bunx` `skills add <source> [--skill <name>]`, `npx <npm-pkg>`, `npm:<pkg>`, or direct `.md` URL.
+- `skill_filter` *(optional `string`)*: Overrides `--skill` filter when the source contains multiple skills.
+- `scan_only` *(optional `bool`, default `false`)*: Runs fetch + Dual Security Scan and returns results in `scanned` without writing to SurrealDB.
+- `skip_agent_scan` *(optional `bool`, default `false`)*: When `true`, skips the Ghostty PTY agent-harness scan and runs the 30 static rules only.
+- `agent_scanner` *(optional `string`)*: Preferred scanner harness ID (`antigravity` / `agy`, `claude-code`, `codex`, `opencode`, `cursor`, `custom`) or custom command.
+- `allow_unsafe` *(optional `bool`, default `false`)*: Quarantines `fail` skills with `shareable: false` (deployment-blocked) instead of moving them to `rejected`.
+- `shareable` *(optional `bool`, default `true`)*: Shareable flag for safe imported skills (forced `false` on `fail`).
+- `tags` *(optional `string[]`)*: Additional tags merged with YAML frontmatter tags.
+
+**Response (`200 OK`, `models.SkillImportResult`)**:
+```json
+{
+  "source": "https://github.com/owner/repo",
+  "source_kind": "github",
+  "resolved_url": "https://github.com/owner/repo",
+  "skill_filter": "",
+  "scan_only": false,
+  "discovered": 1,
+  "imported": [
+    {
+      "id": "skill:go-review",
+      "slug": "go-review",
+      "name": "Go Review",
+      "sha256": "...",
+      "validation_status": "pass",
+      "risk_score": 0,
+      "shareable": true,
+      "source": "https://github.com/owner/repo"
+    }
+  ],
+  "rejected": [],
+  "imported_at": "2026-12-10T18:50:00Z"
+}
+```
+- `source_kind`: `"github"`, `"npx_skills"`, `"npm_package"`, or `"raw_url"`.
+- Returns `400 Bad Request` on missing/invalid `source` or shell-injection rejection (`ParseSource`), `502 Bad Gateway` on upstream git/HTTP/npm fetch errors, and `422 Unprocessable Entity` on discovery/subpath/filter failures.
 
 #### `GET /api/v1/skills/{slug}`
 Fetches a single skill including `content`, `files`, `sha256`, `embedding_model`, and `validation` (with `agent_scan` if executed) (`200 OK` or `404 Not Found`).
@@ -496,7 +549,7 @@ Assembles a curated `models.BootstrapContext` for onboarding a brand-new blank a
 ### Harnesses & Installations
 
 #### `GET /api/v1/harnesses`
-Returns metadata, config paths, skills directories, project markers, and global/project detection status for all 12 supported harnesses.
+Returns metadata, config paths, skills directories, project markers, and global/project detection status for all 13 supported harnesses (including `orca`).
 
 **Query Parameters**:
 - `project` — Optional project directory path (defaults to server `ProjectDir`).
@@ -553,6 +606,135 @@ Lists tracked harness deployments.
   "items": [ ... ]
 }
 ```
+
+---
+
+### Orca Projects & Workspaces
+
+#### `GET /api/v1/orca/discover`
+Discovers Orca projects, repositories, and local/remote workspaces via the Orca CLI (`orca ... --json`) merged with `~/orca/projects` and `~/orca/workspaces`, and inspects each local workspace for `detected_harnesses`, `configured_mcps`, and `installed_skills` (`handleOrcaDiscover` in [`internal/server/handlers_orca.go`](../internal/server/handlers_orca.go)).
+
+**Query Parameters**:
+- `project` *(alias `project_filter`)* — Case-insensitive substring filter on project ID or display name.
+- `local_only` — Truthy (`1`, `true`, `yes`, `on`) returns only local workspaces and repositories.
+- `include_archived` — Truthy includes archived Orca workspaces.
+
+**Response (`200 OK`, `models.OrcaDiscovery`)**:
+```json
+{
+  "orca_cli_available": true,
+  "orca_cli_path": "/Applications/Orca.app/Contents/Resources/bin/orca",
+  "discovery_mode": "cli+fs",
+  "projects": [
+    {
+      "id": "proj-1",
+      "display_name": "mcp-pita",
+      "kind": "git",
+      "provider": "github",
+      "owner": "zer0touch",
+      "repo": "mcp-pita",
+      "remote_url": "https://github.com/zer0touch/mcp-pita",
+      "source_repo_ids": ["repo-1"],
+      "workspace_count": 1
+    }
+  ],
+  "repos": [
+    {
+      "id": "repo-1",
+      "path": "/Users/dev/orca/projects/mcp-pita",
+      "display_name": "mcp-pita",
+      "kind": "git",
+      "host_id": "local",
+      "is_local": true,
+      "remote_url": "https://github.com/zer0touch/mcp-pita"
+    }
+  ],
+  "workspaces": [
+    {
+      "id": "ws-1",
+      "project_id": "proj-1",
+      "project_name": "mcp-pita",
+      "repo_id": "repo-1",
+      "host_id": "local",
+      "is_local": true,
+      "path": "/Users/dev/orca/workspaces/mcp-pita/main",
+      "branch": "main",
+      "display_name": "main",
+      "status": "ready",
+      "created_with_agent": "claude",
+      "is_main_worktree": true,
+      "is_archived": false,
+      "detected_harnesses": ["orca", "claude-code"],
+      "configured_mcps": ["context7"],
+      "installed_skills": ["go-review"]
+    }
+  ],
+  "host_mcp_count": 2,
+  "installed_skill_count": 3,
+  "discovered_at": "2026-12-10T18:50:00Z"
+}
+```
+- `discovery_mode`: `"cli+fs"`, `"cli"`, or `"filesystem"`.
+
+#### `POST /api/v1/orca/workspaces/configure`
+Deploys or removes validated MCP servers and `pass`/`warn` skills in a local Orca workspace across `.orca/mcp.json`, `.agents/skills`, the workspace's `created_with_agent` harness, and project-detected harnesses (`handleOrcaConfigure` in [`internal/server/handlers_orca.go`](../internal/server/handlers_orca.go)).
+
+**Request Body (`models.OrcaConfigureRequest`)**:
+```json
+{
+  "workspace": "mcp-pita/main",
+  "mcps": ["context7"],
+  "skills": ["go-review"],
+  "remove_mcps": [],
+  "remove_skills": [],
+  "harnesses": [],
+  "include_workspace_agent": true
+}
+```
+- `workspace` *(required `string`)*: Workspace ID, filesystem path, `project/workspace`, or display name (must resolve to a local workspace).
+- `mcps` *(optional `string[]`)*: Validated MCP server slugs (`validated == true`) to apply.
+- `skills` *(optional `string[]`)*: Validated skill slugs (`pass`/`warn`) to apply; `fail` skills are strictly blocked into `blocked_skills`.
+- `remove_mcps` / `remove_skills` *(optional `string[]`)*: Slugs to remove from target harnesses.
+- `harnesses` *(optional `string[]`)*: Explicit project-scoped target harness IDs. When omitted, targets `["orca"]` + mapped `created_with_agent` (when `include_workspace_agent` is `true`) + `detected_harnesses`.
+- `include_workspace_agent` *(optional `bool`)*: When `harnesses` is omitted and `true`, maps `created_with_agent` (`antigravity`, `claude` -> `claude-code`, `codex`, `gemini` -> `gemini-cli`, `cursor`, `opencode`, etc.) into `target_harnesses`.
+
+**Response (`200 OK`, `models.OrcaConfigureResult`)**:
+```json
+{
+  "workspace": {
+    "id": "ws-1",
+    "project_name": "mcp-pita",
+    "is_local": true,
+    "path": "/Users/dev/orca/workspaces/mcp-pita/main",
+    "display_name": "main",
+    "created_with_agent": "claude",
+    "detected_harnesses": ["orca", "claude-code"],
+    "configured_mcps": ["context7"],
+    "installed_skills": ["go-review"]
+  },
+  "target_harnesses": ["orca", "claude-code"],
+  "mcp_results": [
+    {
+      "harness_id": "orca",
+      "harness_name": "Orca",
+      "scope": "project",
+      "target_path": "/Users/dev/orca/workspaces/mcp-pita/main/.orca/mcp.json",
+      "action": "applied"
+    }
+  ],
+  "skill_results": [
+    {
+      "harness_id": "orca",
+      "harness_name": "Orca",
+      "scope": "project",
+      "target_path": "/Users/dev/orca/workspaces/mcp-pita/main/.agents/skills/go-review",
+      "action": "applied"
+    }
+  ],
+  "blocked_skills": []
+}
+```
+- Returns `400 Bad Request` on invalid JSON or empty `workspace`, and `422 Unprocessable Entity` if the workspace is remote (`!is_local`), missing/ambiguous, or any requested harness does not support `project` scope.
 
 ---
 
@@ -671,12 +853,12 @@ Served over:
 | `initialize` | `{"protocolVersion": "2025-03-26"}` | Negotiates `"2025-03-26"` or `"2024-11-05"` (default `"2024-11-05"`). Returns `protocolVersion`, `capabilities: {"tools": {}, "resources": {}}`, `serverInfo: {"name": "mcp-pita", "version": "..."}`. |
 | `notifications/initialized` (or any `notifications/*` without `id`) | Optional | Returns `202 Accepted` with empty body over HTTP; emits no output over stdio. |
 | `ping` | `{}` | Returns `{}`. |
-| `tools/list` | `{}` | Returns `{"tools": [...]}` (**15** tools by default, **16** when `--allow-install` is enabled). |
+| `tools/list` | `{}` | Returns `{"tools": [...]}` (**17** tools by default, **19** when `--allow-install` is enabled). |
 | `tools/call` | `{"name": "...", "arguments": {...}}` | Invokes tool and returns `{"content": [{"type": "text", "text": "..."}], "isError": bool}`. |
-| `resources/list` | `{}` | Returns `{"resources": [...]}` (**6** `pita://` JSON resources). |
+| `resources/list` | `{}` | Returns `{"resources": [...]}` (**7** `pita://` JSON resources). |
 | `resources/read` | `{"uri": "pita://..."}` | Returns `{"contents": [{"uri": "...", "mimeType": "application/json", "text": "..."}]}`. |
 
-### MCP Resources (`resources/list` & `resources/read` — 6 Resources)
+### MCP Resources (`resources/list` & `resources/read` — 7 Resources)
 
 | URI | Name | MIME Type | Description |
 |---|---|---|---|
@@ -685,9 +867,10 @@ Served over:
 | `pita://catalogue/roles` | Agent Role Personas | `application/json` | Configured agent role personas and recommended skills/MCPs. |
 | `pita://memory/global` | Global Agent Memories | `application/json` | Non-expired global-scope memories shared across projects. |
 | `pita://bootstrap` | Default Project Bootstrap Context | `application/json` | Curated `BootstrapContext` (memories, relations, roles, validated skills, and redacted MCPs) for the server's default project directory. |
-| `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 12 `models.HarnessInfo` entries with paths and detection states. |
+| `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 13 `models.HarnessInfo` entries with paths and detection states. |
+| `pita://orca/workspaces` | Orca Projects & Workspaces | `application/json` | Discovered Orca projects, repositories, local/remote workspaces, and configured MCPs/skills. |
 
-### MCP Tools (`tools/list` & `tools/call` — 16 Tools)
+### MCP Tools (`tools/list` & `tools/call` — 19 Tools)
 
 #### 1. `search_validated_mcps`
 Search validated MCP servers with secret values automatically redacted (`${KEY_NAME}`).
@@ -767,7 +950,7 @@ Run the 30-rule static security & data-harvesting scanner on candidate `SKILL.md
   ```
 
 #### 6. `list_supported_harnesses`
-List all 12 supported AI coding harnesses and their config/skills paths and detection state.
+List all 13 supported AI coding harnesses (including `orca`) and their config/skills paths and detection state.
 - **Input Schema**:
   ```json
   {
@@ -925,7 +1108,45 @@ Assemble relevant memories, graph relations, recommended roles, validated skills
   }
   ```
 
-#### 16. `install_catalogue_item` *(Only advertised & enabled when `--allow-install` is set)*
+#### 16. `import_skill_from_source`
+Safely import or preview-scan skills from a GitHub repo/URL, `owner/repo` shorthand, `skills.sh` URL, `npx skills add` command, raw `SKILL.md` URL, or `npm` package without executing `postinstall` scripts or git hooks, with automatic Static + Ghostty PTY Dual Security Scanning.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["source"],
+    "properties": {
+      "source": { "type": "string", "description": "GitHub URL/shorthand, skills.sh URL, raw SKILL.md URL, npx skills add command, or npm:<pkg>." },
+      "skill_filter": { "type": "string", "description": "Optional skill name/slug filter when source contains multiple skills." },
+      "scan_only": { "type": "boolean", "description": "When true, fetch and dual-scan skills without persisting to the catalogue." },
+      "skip_agent_scan": { "type": "boolean", "description": "Skip Ghostty PTY agent-harness scan and run static rules only." },
+      "agent_scanner": { "type": "string", "description": "Optional preferred agent scanner ID or custom command." },
+      "allow_unsafe": { "type": "boolean", "description": "When true, persist FAIL skills as quarantined (shareable=false, deployment-blocked) instead of rejecting." },
+      "shareable": { "type": "boolean", "default": true, "description": "Whether imported safe skills can be shared with peers (default true; forced false on FAIL)." },
+      "tags": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Additional tags to attach to imported skills."
+      }
+    }
+  }
+  ```
+
+#### 17. `discover_orca_workspaces`
+Discover Orca projects, repositories, and local/remote workspaces along with detected harnesses, configured MCPs, and installed skills.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "project_filter": { "type": "string", "description": "Case-insensitive substring filter on project ID or display name." },
+      "local_only": { "type": "boolean", "description": "When true, include only local workspaces and repositories." },
+      "include_archived": { "type": "boolean", "description": "When true, include archived Orca workspaces." }
+    }
+  }
+  ```
+
+#### 18. `install_catalogue_item` *(Only advertised & enabled when `--allow-install` is set)*
 Deploy a validated MCP server or validated skill (`pass` or `warn`) to one or more target coding harnesses, recording installations and an `mcp_install` audit entry.
 - **Input Schema**:
   ```json
@@ -938,6 +1159,48 @@ Deploy a validated MCP server or validated skill (`pass` or `warn`) to one or mo
       "scope": { "type": "string", "enum": ["global", "project"], "description": "Target scope." },
       "harnesses": { "type": "array", "items": { "type": "string" }, "description": "Target harness IDs, 'auto', or 'all'." },
       "project_dir": { "type": "string", "description": "Project directory (required for project scope if server has no default)." }
+    }
+  }
+  ```
+
+#### 19. `configure_orca_workspace` *(Only advertised & enabled when `--allow-install` is set)*
+Deploy or remove validated MCP servers and `pass`/`warn` skills inside a local Orca workspace across `.orca/mcp.json`, `.agents/skills`, the workspace agent harness, and detected project harnesses.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "required": ["workspace"],
+    "properties": {
+      "workspace": { "type": "string", "description": "Orca workspace ID, path, project/workspace, or display name." },
+      "mcps": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Validated MCP server slugs to apply."
+      },
+      "skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Validated skill slugs to apply (FAIL skills are strictly blocked)."
+      },
+      "remove_mcps": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "MCP server slugs to remove from target workspace harnesses."
+      },
+      "remove_skills": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Skill slugs to remove from target workspace harnesses."
+      },
+      "harnesses": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Explicit target project-scoped harness IDs (defaults to orca, workspace agent, and detected harnesses)."
+      },
+      "include_workspace_agent": {
+        "type": "boolean",
+        "description": "When harnesses is empty, also target the harness matching the workspace's created_with_agent."
+      }
     }
   }
   ```

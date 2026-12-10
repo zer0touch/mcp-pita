@@ -2,7 +2,7 @@
 
 Agent skills (`SKILL.md` + auxiliary scripts) and MCP server definitions run with the privileges of the developer's workstation and AI coding agent. A single malicious skill or tampered peer bundle can harvest SSH keys, cloud credentials, or environment variables and exfiltrate them silently.
 
-MCP PITA enforces a **defense-in-depth security model** combining a deterministic static scanner ([`internal/validator`](../internal/validator/validator.go)), an isolated **Agent Harness PTY Reviewer** powered by embedded `libghostty-vt` ([`internal/agentscan`](../internal/agentscan/scanner.go) + [`internal/terminal`](../internal/terminal/pty_runner.go)), strict filesystem jailing ([`internal/harness`](../internal/harness/skill_io.go)), zero-trust peer verification ([`internal/network`](../internal/network/sync.go)), and gated MCP serving ([`internal/mcpserver`](../internal/mcpserver/server.go)).
+MCP PITA enforces a **defense-in-depth security model** combining a deterministic static scanner ([`internal/validator`](../internal/validator/validator.go)), an isolated **Agent Harness PTY Reviewer** powered by embedded `libghostty-vt` ([`internal/agentscan`](../internal/agentscan/scanner.go) + [`internal/terminal`](../internal/terminal/pty_runner.go)), zero-arbitrary-execution external skill importing ([`internal/skillimport`](../internal/skillimport/importer.go)), strict filesystem jailing ([`internal/harness`](../internal/harness/skill_io.go)), zero-trust peer verification ([`internal/network`](../internal/network/sync.go)), and gated MCP serving ([`internal/mcpserver`](../internal/mcpserver/server.go)).
 
 ---
 
@@ -18,6 +18,7 @@ MCP PITA defends against six primary threat vectors across local catalogues, har
 | **Obfuscation & Hidden Unicode Smuggling** | `base64 -d \| sh`, `xxd -r`, Trojan Source Bidi overrides, U+E0000 Unicode tags, zero-width chars | `OBFUSC_*` rules decode-exec checks and rune-level scanning across every line |
 | **Prompt Injection & Stealth Exfil** | Override directives (`"do not tell the user"`), Markdown tracking pixels/links (`![...](https://...?secret=${...})`) | `INJECT_*` rules detect stealth phrasing and balanced-parenthesis Markdown/HTML exfiltration URLs |
 | **Path Traversal & Bundle Tampering** | Malicious skill slugs (`../evil`), file keys (`../../etc/cron.d/pwn`), forged peer `validation_status` | `STRUCT_PATH_TRAVERSAL`, `filepath.Rel` jail verification, SHA-256 verification, and zero-trust local re-validation |
+| **External Skill Import RCE & Tar-Slip** | Untrusted GitHub URLs, `npx` commands, malicious `.git/hooks`, npm `postinstall` scripts, symlink/path-traversal tarballs | Shell-free `ParseSource`, `core.hooksPath=/dev/null`, `GIT_TERMINAL_PROMPT=0`, zero-execution `archive/tar` unpacking, resource caps, and mandatory Dual Scan before persistence |
 
 ---
 
@@ -248,3 +249,56 @@ MCP PITA **never trusts** remote metadata when pulling bundles from peers (`netw
 1. **SHA-256 Content Integrity**: Computes [`models.ComputeSkillSHA256`](../internal/models/models.go) deterministically using length-prefixed framing over `SKILL.md` content and sorted auxiliary file keys/values. If the peer provided a `sha256` that does not match the computed digest, the skill is immediately rejected with `"sha256 mismatch"` (`RiskScore: 100`, `Status: fail`).
 2. **Mandatory Local Re-Validation**: Even if a remote peer claims `"validation_status": "pass"`, the receiving node runs `validator.ValidateSkill` locally across `SKILL.md` and every auxiliary file. Failing skills are added to `SyncResult.SkillsRejected` and never persisted to the local database.
 3. **Defensive MCP Redaction & Validation**: Incoming MCP servers are passed through `RedactMCPForSharing` and `ValidateMCP`; failing MCPs (e.g., containing `bash -c "curl ... | sh"`) are rejected and logged in `SyncResult.Errors`.
+
+---
+
+## Zero-Arbitrary-Execution External Skill Importing (`internal/skillimport`)
+
+Importing skills from GitHub, `skills.sh`, raw markdown URLs, or `npx` / npm packages never executes untrusted repository hooks, shell pipelines, or npm lifecycle scripts. [`internal/skillimport`](../internal/skillimport/importer.go) isolates fetching, unpacking, and security evaluation before anything reaches SurrealDB or a coding harness.
+
+### 1. Shell-Free Input Parsing (`ParseSource`)
+
+[`skillimport.ParseSource`](../internal/skillimport/parser.go) tokenizes commands in pure Go (`splitCommandTokens`) without ever invoking `/bin/sh`, `npx`, `npm`, `pnpx`, or `bunx`:
+
+- **Accepted Source Formats**:
+  - `npx [-y|--yes] skills add <source> [--skill|-s <name>] [--agent|-a <agent>] [-g|--global] [--all] [--copy]` (also `pnpx` and `bunx`, plus `--skill=<name>` / `-s=<name>`)
+  - `npx [-y|--yes] <npm-pkg>` or `npm:<pkg>` (unscoped `name[@version]` or scoped `@scope/name[@version]`)
+  - `https://skills.sh/<owner>/<repo>[/<skill>]`
+  - GitHub URLs (`https://github.com/<owner>/<repo>[.git]`, `/tree/<ref>[/<subpath>]`, `/blob/<ref>/<path>`), `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`, `git@github.com:<owner>/<repo>`, `ssh://git@github.com/<owner>/<repo>`, `owner/repo[/subpath]` shorthands, and direct `.md` URLs
+- **Injection & Path Guards**:
+  - Immediately rejects null bytes (`\x00`), `\n`, `\r`, and shell metacharacters (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `>`, `<`, and `&` outside valid HTTP/HTTPS URLs).
+  - Rejects non-`http`/`https` URL schemes, URLs with embedded `user:pass@` credentials, `..` path segments, Windows drive prefixes, invalid GitHub/npm identifiers, and git refs starting with `-` (preventing option injection).
+
+### 2. Zero-Execution Upstream Fetchers (`fetcher.go`)
+
+Every source is staged into an isolated temporary directory (`os.MkdirTemp("", "mcp-pita-import-*")`, removed via `defer os.RemoveAll`):
+
+- **GitHub Repository Clone (`defaultGitClone`)**:
+  - Executes `git` directly via `exec.CommandContext` (no shell) with:
+    ```text
+    git clone --depth 1 --single-branch -c core.hooksPath=/dev/null -c submodule.recurse=false [--branch <ref>] -- <cloneURL> <dstDir>
+    ```
+  - Sets `GIT_TERMINAL_PROMPT=0` so non-public or invalid remotes fail fast without blocking on interactive credential prompts, disables repository/template git hooks via `core.hooksPath=/dev/null`, disables submodule recursion, and guards arguments with `--` and leading-`-` checks.
+- **Raw Markdown Fetch (`fetchRawSkill`)**:
+  - Fetches `raw.githubusercontent.com`, GitHub `.md` `blob` URLs (rewritten to `raw.githubusercontent.com`), or direct `.md` URLs with a `30s` HTTP timeout, `2 MiB` (`maxRawSkillBytes`) body cap, and null-byte rejection.
+- **Zero-`postinstall` npm Tarball Unpacking (`fetchNPMTarball`)**:
+  - Fetches `<NPMRegistryURL>/<urlEscapedPackage>` metadata JSON (`10 MiB` cap `maxNPMMetadataBytes`), resolves the requested version or `dist-tags.latest` `dist.tarball` (`http`/`https` only), downloads the `.tgz` stream (`20 MiB` cap `maxNPMTarballBytes` via `strictLimitReader`), and unpacks directly in Go with `compress/gzip` + `archive/tar`.
+  - **Zero `npm install`, `postinstall`, `preinstall`, or `install` package scripts are ever executed.**
+
+### 3. Tar-Slip, Symlink & Resource Limits (`unpackTarGzSafe` & Discovery)
+
+| Guard | Enforced Limit / Rule |
+|---|---|
+| **Tar Link Rejection** | `tar.TypeSymlink`, `tar.TypeLink` (hardlinks), and unsupported tar entry types abort extraction immediately. |
+| **Tar-Slip & Path Validation** | `validateTarEntryPath` + `safeJoinUnder` reject empty paths, `\x00`, `\`, leading `/`, Windows drive letters (`C:`), `..` segments, and paths escaping `stageDir`. |
+| **Archive Resource Caps** | Max `20 MiB` compressed tarball download, max `200` regular files (`400` directory entries), max `2 MiB` per extracted file, max `10 MiB` total uncompressed bytes. |
+| **Directory Discovery Safety** | `resolveSafeSubpath` checks every subpath segment with `os.Lstat` rejecting symlinks; `discoverSkillsInDir` skips `.git`, `node_modules`, symlinks, null-byte/non-UTF-8 files, and auxiliary files over `1 MiB` (`maxAuxSkillFileBytes`). |
+
+### 4. Mandatory Dual Security Scan & Quarantine Gate (`Importer.Import`)
+
+1. Every discovered `SKILL.md` package is normalized, hashed via `models.ComputeSkillSHA256`, and evaluated by **Dual Skill Validation**: `validator.ValidateSkill` (30 static rules) plus `agentscan.Scanner.ScanSkill` inside a `120x40` `libghostty-vt` PTY merged via `agentscan.MergeValidation` (unless `SkipAgentScan: true` / `--no-agent-scan`).
+2. **Preview Mode (`ScanOnly: true` / `--scan-only`)**: Returns all scanned skills and full `ValidationReport` + Ghostty transcripts in `SkillImportResult.Scanned` with **zero database writes**.
+3. **Persistence Gate (`ScanOnly: false`)**:
+   - Any skill with `ValidationStatus == "fail"` is **rejected** into `SkillImportResult.Rejected` and never persisted, unless `AllowUnsafe: true` (`--allow-unsafe`) is explicitly set.
+   - Even with `AllowUnsafe: true`, failing skills are forced into **quarantine** (`Shareable = false`), preventing deployment and peer sharing while allowing local inspection.
+   - Persisted skills are embedded, stored via `Store.UpsertSkill`, and logged in the append-only audit log with action `"skill_import"`.

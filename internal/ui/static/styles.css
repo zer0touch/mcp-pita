@@ -924,6 +924,10 @@ button.m3-assist-chip:hover {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.stats-grid-6 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
 .stat-card-clickable {
   cursor: pointer;
 }
@@ -1690,9 +1694,123 @@ button.m3-assist-chip:hover {
   display: none;
 }
 
+/* ==========================================================================
+   V3: GitHub / npx Skill Importer & Orca Workspaces
+   ========================================================================== */
+
+.import-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.import-result-card {
+  border-radius: var(--radius-md);
+  padding: 15px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.orca-projects-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
+  gap: 12px;
+}
+
+.orca-project-card {
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  width: 100%;
+  transition: transform 0.16s var(--ease-standard), border-color 0.16s var(--ease-standard), background 0.16s var(--ease-standard);
+}
+
+.orca-project-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--glass-border-strong);
+  background: var(--glass-bg-hover);
+}
+
+.orca-project-card.active {
+  border-color: rgba(129, 140, 248, 0.55);
+  background: var(--m3-primary-container);
+}
+
+.orca-workspace-card.is-remote {
+  border-style: dashed;
+}
+
+.orca-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.orca-toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-subtle);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.checklist-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 230px;
+  overflow-y: auto;
+  padding: 4px 2px;
+}
+
+.checklist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-subtle);
+  cursor: pointer;
+  transition: border-color 0.15s var(--ease-standard), background 0.15s var(--ease-standard);
+}
+
+.checklist-row:hover:not(.is-disabled) {
+  border-color: var(--glass-border-strong);
+  background: var(--glass-bg-hover);
+}
+
+.checklist-row.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.checklist-row input[type="checkbox"] {
+  accent-color: var(--m3-primary-strong);
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
 @media (max-width: 1120px) {
   .stats-grid,
-  .stats-grid-4 {
+  .stats-grid-4,
+  .stats-grid-6 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .hero-panel {
@@ -1712,7 +1830,9 @@ button.m3-assist-chip:hover {
     display: none;
   }
   .stats-grid,
-  .stats-grid-4 {
+  .stats-grid-4,
+  .stats-grid-6,
+  .import-summary-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .form-grid-2 {
@@ -1730,7 +1850,7 @@ button.m3-assist-chip:hover {
     border-radius: 22px;
     padding: 6px;
     display: grid;
-    grid-template-columns: repeat(8, minmax(46px, 1fr));
+    grid-template-columns: repeat(9, minmax(44px, 1fr));
     gap: 2px;
     overflow-x: auto;
     scrollbar-width: none;

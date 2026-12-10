@@ -10,6 +10,7 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
 )
@@ -129,6 +130,50 @@ func (s *Server) handleValidateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	report := s.validateSkillDual(r.Context(), &sk, req.SkipAgentScan, req.AgentScanner)
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleImportSkills(w http.ResponseWriter, r *http.Request) {
+	var req skillimport.ImportOptions
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Source = strings.TrimSpace(req.Source)
+	if req.Source == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "source is required")
+		return
+	}
+	if !req.ScanOnly && !s.requireStore(w) {
+		return
+	}
+
+	if _, parseErr := skillimport.ParseSource(req.Source); parseErr != nil {
+		writeErrorJSON(w, http.StatusBadRequest, parseErr.Error())
+		return
+	}
+
+	res, err := s.skillImporter().Import(r.Context(), req)
+	if err != nil {
+		status := http.StatusUnprocessableEntity
+		if isUpstreamImportError(err) {
+			status = http.StatusBadGateway
+		}
+		writeErrorJSON(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func isUpstreamImportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "git clone ") ||
+		strings.Contains(msg, "fetch raw skill ") ||
+		strings.Contains(msg, "fetch npm package metadata ") ||
+		strings.Contains(msg, "npm registry returned HTTP ") ||
+		strings.Contains(msg, "download npm tarball ")
 }
 
 func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {

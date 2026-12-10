@@ -1,6 +1,6 @@
 # Supported AI Coding Harnesses
 
-MCP PITA supports **12 frontier AI coding harnesses** out of the box via [`internal/harness`](../internal/harness/adapters.go). Each harness adapter knows its exact global and project-scoped configuration paths across macOS, Linux, and Windows, its native config format (`json` or `toml`), its schema dialect, its Agent Skills directories, and its project auto-detection markers.
+MCP PITA supports **13 frontier AI coding harnesses** out of the box via [`internal/harness`](../internal/harness/adapters.go), plus deep project/workspace discovery and configuration for **Orca** via [`internal/orca`](../internal/orca/discover.go). Each harness adapter knows its exact global and project-scoped configuration paths across macOS, Linux, and Windows, its native config format (`json` or `toml`), its schema dialect, its Agent Skills directories, and its project auto-detection markers.
 
 ---
 
@@ -20,6 +20,7 @@ MCP PITA supports **12 frontier AI coding harnesses** out of the box via [`inter
 | 10 | `cline` | Cline | Cline | JSON | `mcpServers` | `<AppData>/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `.cline/mcp.json` | `~/.cline/skills` | `.cline/skills` | `.cline`, `.clinerules` |
 | 11 | `roo-code` | Roo Code | Roo Code | JSON | `mcpServers` | `<AppData>/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `.roo/mcp.json` | `~/.roo/skills` | `.roo/skills` | `.roo`, `.roorules` |
 | 12 | `zed` | Zed | Zed Industries | JSON | `context_servers` | `~/.config/zed/settings.json` | `.zed/settings.json` | `~/.config/zed/skills` | `.zed/skills` | `.zed` |
+| 13 | `orca` | Orca | Orca | JSON | `mcpServers` | `~/.orca/mcp.json` | `.orca/mcp.json` | `~/.agents/skills` | `.agents/skills` | `.orca`, `orca.yaml`, `.orca/mcp.json` |
 
 ---
 
@@ -47,9 +48,10 @@ MCP PITA detects active harnesses without modifying any files:
   - **`gemini-cli`**: Checks `~/.gemini/settings.json`, `~/.gemini/skills`, or other entries in `~/.gemini/`, **explicitly ignoring** `~/.gemini` when its only subdirectory is `antigravity/` so Antigravity installations do not falsely trigger `gemini-cli`.
   - **`antigravity`**: Checks `~/.gemini/antigravity`, `~/.gemini/antigravity/mcp_config.json`, `~/.agents`, or `~/.agents/skills`.
   - **`vscode-copilot` / `cline` / `roo-code`**: Checks both the VS Code user/extension `globalStorage` path and the harness's global skills folder (`~/.copilot`, `~/.cline`, `~/.roo`).
+  - **`orca`** (`OrcaGlobalDetected`): Checks strictly inside the injected `Env` (`~/.orca`, `~/.orca/mcp.json`, `~/orca/workspaces`, `~/orca/projects`, or `<AppData>/orca`) and never inspects host-level app bundles such as `/Applications/Orca.app`, keeping `DetectGlobal()` hermetic in isolated test environments.
 - **Target Resolution (`--harness auto` / `all` / explicit IDs)**:
-  - `auto` resolves to `DetectProject(projectDir)` in `project` scope or `DetectGlobal()` in `global` scope. If none are detected, MCP PITA returns a clear error listing all 12 supported IDs.
-  - `all` resolves to every harness supporting the requested scope (12 harnesses for `global`, 11 for `project` since `claude-desktop` is global-only).
+  - `auto` resolves to `DetectProject(projectDir)` in `project` scope or `DetectGlobal()` in `global` scope. If none are detected, MCP PITA returns a clear error listing all 13 supported IDs.
+  - `all` resolves to every harness supporting the requested scope (13 harnesses for `global`, 12 for `project` since `claude-desktop` is global-only).
 
 ---
 
@@ -71,7 +73,7 @@ Consider this canonical stdio + HTTP example in MCP PITA:
 - `headers`: `{"Authorization": "Bearer tok-123"}`
 
 ### 1. Standard Schema (`schemaStandard`)
-Used by: `antigravity`, `claude-code`, `claude-desktop`, `gemini-cli`, `cursor`, `windsurf`, `cline`, `roo-code` (root key: `"mcpServers"`).
+Used by: `antigravity`, `claude-code`, `claude-desktop`, `gemini-cli`, `cursor`, `windsurf`, `cline`, `roo-code`, `orca` (root key: `"mcpServers"`).
 
 ```json
 {
@@ -267,6 +269,45 @@ During reverse scanning (`Registry.ScanHarness`):
 - **MCP Servers**: Parses `mcpServers`, VS Code `servers`, OpenCode `mcp` (normalizing `environment` and `command` slice), Zed `context_servers` (handling nested `command.path` and flat strings), and Codex TOML `mcp_servers` (reading `http_headers` or `headers`). Also recognizes `serverUrl` / `httpUrl` and `streamablehttp` / `streamable-http` aliases.
 - **Skills**: Walks `<skillsDir>/<slug>/`, reads `SKILL.md` (extracting YAML frontmatter `name`, `description`, `version`, `author` including `metadata.*`), loads auxiliary files while skipping hidden directories (`.git`), `.DS_Store`, and symlinks, and computes `SHA256`.
 - **Automatic Validation on `--import`**: Every imported MCP server and skill passes through `validator.ValidateMCP` / `validator.ValidateSkill` before being stored. Any skill failing static security checks is quarantined (`validation_status = "fail"`, `shareable = false`) and blocked from re-deployment or peer sharing.
+
+---
+
+## Orca Project & Workspace Discovery and Configuration (`internal/orca`)
+
+In addition to treating `orca` as the 13th harness adapter (`.orca/mcp.json`, `~/.orca/mcp.json`, `.agents/skills`, `~/.agents/skills`), MCP PITA integrates directly with **Orca** projects, repositories, and worktree workspaces via [`internal/orca/discover.go`](../internal/orca/discover.go) and [`internal/orca/configure.go`](../internal/orca/configure.go).
+
+### 1. Hybrid Discovery (`CLI` + `~/orca` Filesystem Merge)
+
+[`orca.NewClient`](../internal/orca/discover.go) normalizes `harness.Env` via `harness.NormalizeEnv`, searches `PATH` for `orca`, and falls back to `/Applications/Orca.app/Contents/Resources/bin/orca` only when `env.HomeDir` matches `os.UserHomeDir()` (keeping test environments isolated from any live host Orca runtime).
+
+`Client.Discover(ctx, DiscoverOptions{ProjectFilter, IncludeArchived, LocalOnly})` combines two sources:
+
+1. **Orca CLI JSON Queries** (when `OrcaBin` or a custom `Runner` is available):
+   - Executes `orca project list --json`, `orca repo list --json`, `orca worktree list --json`, `orca mcp list --json`, and `orca skills installed --json`, decoding Orca's `{"ok": true, "result": ...}` envelope.
+   - Populates `Projects` (`OrcaProject`), `Repos` (`OrcaRepo`), `Workspaces` (`OrcaWorkspace`, including `CreatedWithAgent`, `Branch`, `Status`, `IsLocal`, `IsMainWorktree`, `IsArchived`), `HostMCPCount`, and `InstalledSkillCount`.
+   - CLI failures are non-fatal: errors are recorded in `OrcaDiscovery.Warnings` and discovery seamlessly falls back to filesystem scanning.
+2. **Filesystem Enrichment & Fallback**:
+   - Scans `~/orca/projects` and `~/orca/workspaces/<project>/<workspace>` inside `env.HomeDir` (ignoring hidden entries starting with `.`, such as `.orca-preparing` or `.DS_Store`).
+   - Adds any local projects, repos, or workspace directories missing from CLI output (`IsLocal = true`), resolves `ProjectName`, counts `WorkspaceCount` per project, applies `ProjectFilter` / `IncludeArchived` / `LocalOnly` filters, sorts deterministically, and sets `DiscoveryMode` to `"cli+fs"`, `"cli"`, or `"filesystem"`.
+3. **Workspace Capability Inspection**:
+   - For every local workspace whose `Path` exists on disk, runs `reg.DetectProject(ws.Path)` (`DetectedHarnesses`) and calls `reg.ScanHarness(..., ScopeProject, ws.Path)` across `"orca"` (`.orca/mcp.json`, `.agents/skills`) plus any project-scoped detected harnesses to populate deduplicated, sorted `ConfiguredMCPs` and `InstalledSkills`.
+
+### 2. Workspace Configuration (`ConfigureWorkspace`)
+
+[`orca.ConfigureWorkspace`](../internal/orca/configure.go) provisions validated MCP servers and skills into a local Orca workspace across both Orca's native layout and the workspace's agent harnesses:
+
+1. **Workspace Selector Matching**:
+   - Resolves `req.Workspace` against local discovered workspaces in order: exact `ID` -> cleaned `Path` -> `<project>/<workspace>` (`ProjectName/DisplayName` or directory basename, exact then case-insensitive) -> `DisplayName` / directory basename (exact then case-insensitive), falling back to any existing local directory path.
+   - Remote SSH workspaces (`!ws.IsLocal`) and non-existent paths are rejected with a descriptive error.
+2. **Target Harness Resolution**:
+   - When `req.Harnesses` is explicitly specified, validates each harness ID and verifies `SupportsScope(ScopeProject)`.
+   - Otherwise automatically targets:
+     1. **`orca`** (`.orca/mcp.json` and `.agents/skills`)
+     2. **`ws.CreatedWithAgent`** (when `req.IncludeWorkspaceAgent` is `true`, mapped via `mapAgentToHarness`: `antigravity` -> `antigravity`, `claude`/`claude-code`/`claude code` -> `claude-code`, `codex` -> `codex`, `gemini`/`gemini-cli`/`gemini cli` -> `gemini-cli`, `cursor` -> `cursor`, `opencode` -> `opencode`, or matching project-scoped harness ID)
+     3. **`ws.DetectedHarnesses`** (all project-scoped harnesses detected in the workspace directory, deduplicated in deterministic order)
+3. **Security Gate, Removal & Store Tracking**:
+   - Enforces `m.Validated == true` for MCP servers in `req.MCPs` and strictly refuses `StatusFail` skills in `req.Skills` (recording them in `OrcaConfigureResult.BlockedSkills`; `StatusPending` skills are statically validated first via `validator.ValidateSkill`).
+   - Applies `MCPs`/`Skills` and removes `RemoveMCPs`/`RemoveSkills` across every target harness, updates `Store` installation records (`ScopeProject`, `ProjectPath = ws.Path`), logs an `"orca_configure"` audit entry, and refreshes `res.Workspace` capabilities.
 
 ---
 
