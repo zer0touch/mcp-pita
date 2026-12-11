@@ -135,28 +135,38 @@ $(SURREAL_AMD64_LIB): $(SURREAL_CARGO_AMD64_LIB)
 
 build: native-libs
 	@mkdir -p $(dir $(BINARY))
+	rm -f $(BINARY)
 	$(GO) build $(GO_LDFLAGS) -o $(BINARY) $(CMD)
+ifeq ($(UNAME_S),Darwin)
+	@if command -v codesign >/dev/null 2>&1; then codesign --force --sign - --identifier com.zer0touch.mcp-pita $(BINARY); fi
+endif
 
 build-darwin-arm64: native-ghostty-darwin-arm64 native-surreal-darwin-arm64
 	@mkdir -p bin
+	rm -f bin/mcp-pita-darwin-arm64
 	GOOS=darwin GOARCH=arm64 \
 	CC="$(APPLE_CC) -arch arm64" \
 	CXX="$(APPLE_CXX) -arch arm64" \
 	PKG_CONFIG_PATH="$(CURDIR)/$(GHOSTTY_ARM64_DIR)/lib/pkgconfig" \
 	CGO_LDFLAGS="-L$(CURDIR)/$(SURREAL_STATIC_ARM64_DIR) $(DARWIN_SURREAL_LIBS)" \
 	$(GO) build $(GO_LDFLAGS) -o bin/mcp-pita-darwin-arm64 $(CMD)
+	@if command -v codesign >/dev/null 2>&1; then codesign --force --sign - --identifier com.zer0touch.mcp-pita bin/mcp-pita-darwin-arm64; fi
 
 build-darwin-amd64: native-ghostty-darwin-amd64 native-surreal-darwin-amd64
 	@mkdir -p bin
+	rm -f bin/mcp-pita-darwin-amd64
 	GOOS=darwin GOARCH=amd64 \
 	CC="$(APPLE_CC) -arch x86_64" \
 	CXX="$(APPLE_CXX) -arch x86_64" \
 	PKG_CONFIG_PATH="$(CURDIR)/$(GHOSTTY_AMD64_DIR)/lib/pkgconfig" \
 	CGO_LDFLAGS="-L$(CURDIR)/$(SURREAL_STATIC_AMD64_DIR) $(DARWIN_SURREAL_LIBS)" \
 	$(GO) build $(GO_LDFLAGS) -o bin/mcp-pita-darwin-amd64 $(CMD)
+	@if command -v codesign >/dev/null 2>&1; then codesign --force --sign - --identifier com.zer0touch.mcp-pita bin/mcp-pita-darwin-amd64; fi
 
 build-darwin-universal: build-darwin-arm64 build-darwin-amd64
+	rm -f bin/mcp-pita-darwin-universal
 	lipo -create -output bin/mcp-pita-darwin-universal bin/mcp-pita-darwin-arm64 bin/mcp-pita-darwin-amd64
+	@if command -v codesign >/dev/null 2>&1; then codesign --force --sign - --identifier com.zer0touch.mcp-pita bin/mcp-pita-darwin-universal; fi
 
 test: native-libs
 	$(GO) test $(GO_LDFLAGS) -v ./...

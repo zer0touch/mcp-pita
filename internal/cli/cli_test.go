@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1241,5 +1242,93 @@ esac
 	}
 	if fsDisc.OrcaCLIAvailable || fsDisc.DiscoveryMode != "filesystem" || len(fsDisc.Workspaces) < 2 {
 		t.Fatalf("unexpected fs fallback discovery: %+v", fsDisc)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestCLIAddrNormalizationHoistingAndSyncDiscover(t *testing.T) {
+	setupIsolatedEnv(t)
+
+	// 1. Help outputs reflect updated serve/ui/sync commands.
+	for _, tc := range []struct {
+		args     []string
+		contains string
+	}{
+		{[]string{"serve", "--help"}, "--auto-sync"},
+		{[]string{"ui", "--help"}, "--discover"},
+		{[]string{"sync", "--help"}, "discover [--timeout"},
+	} {
+		code, out, errOut := runCLI(t, tc.args...)
+		if code != 0 || !strings.Contains(out, tc.contains) {
+			t.Fatalf("help %v failed: code=%d out=%q err=%q", tc.args, code, out, errOut)
+		}
+	}
+
+	// 2. Leading --addr before subcommand (`mcp-pita --addr 127.0.0.1:0 serve`) works cleanly.
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	doneCh := make(chan int, 1)
+	var outBuf, errBuf syncBuffer
+	go func() {
+		doneCh <- cli.Run(serveCtx, []string{"--addr", "127.0.0.1:0", "serve", "--no-discover"}, strings.NewReader(""), &outBuf, &errBuf)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(outBuf.String(), "listening on 127.0.0.1:") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancelServe()
+	exitCode := <-doneCh
+	if exitCode != 0 || !strings.Contains(outBuf.String(), "listening on 127.0.0.1:") {
+		t.Fatalf("serve with leading --addr failed: code=%d out=%q err=%q", exitCode, outBuf.String(), errBuf.String())
+	}
+
+	// 3. --host and --port flags bind cleanly as well.
+	serveCtx2, cancelServe2 := context.WithCancel(context.Background())
+	doneCh2 := make(chan int, 1)
+	var outBuf2, errBuf2 syncBuffer
+	go func() {
+		doneCh2 <- cli.Run(serveCtx2, []string{"serve", "--host", "127.0.0.1", "--port", "0", "--no-discover"}, strings.NewReader(""), &outBuf2, &errBuf2)
+	}()
+
+	deadline2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline2) {
+		if strings.Contains(outBuf2.String(), "listening on 127.0.0.1:") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancelServe2()
+	exitCode2 := <-doneCh2
+	if exitCode2 != 0 || !strings.Contains(outBuf2.String(), "listening on 127.0.0.1:") {
+		t.Fatalf("serve with --host/--port failed: code=%d out=%q err=%q", exitCode2, outBuf2.String(), errBuf2.String())
+	}
+
+	// 4. `sync discover` JSON output returns clean empty slice on isolated ephemeral port.
+	code, out, errOut := runCLI(t, "sync", "discover", "--timeout", "120ms", "--discover-port", "19421", "--no-mdns", "--json")
+	if code != 0 {
+		t.Fatalf("sync discover failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	var discovered []models.DiscoveredPeer
+	if err := json.Unmarshal([]byte(out), &discovered); err != nil {
+		t.Fatalf("decode sync discover json: %v\n%s", err, out)
 	}
 }

@@ -10,14 +10,61 @@ Share curated, validated MCP servers, safe Skills, Role personas, and non-expire
 
 ### Starting the Share & Web Server
 
-Run `mcp-pita serve` on the host node:
+Run `mcp-pita serve` on each host node:
 
 ```bash
-# Listen on all interfaces on port 8420 with Bearer token authentication
+# Listen on all interfaces (default :8420); enables LAN Auto-Discovery & Mesh Auto-Sync automatically
 mcp-pita serve --addr :8420 --token my-team-secret-token --node-name studio-mac
+
+# Bind directly to a specific LAN IPv4 address (bare IP defaults port to 8420)
+mcp-pita serve --addr 192.168.1.42 --token my-team-secret-token
+
+# Leading --addr or --host / --port flags also work cleanly
+mcp-pita --addr 192.168.1.42:8420 serve --sync-interval 30s
+mcp-pita serve --host 192.168.1.42 --port 8420 --discover --auto-sync
 ```
 
-When listening on a wildcard address (`""`, `0.0.0.0`, `::`, `[::]`), [`network.LocalShareURLs`](../internal/network/sync.go) automatically discovers active non-loopback IPv4 interfaces and prints reachable peer URLs (for example `http://localhost:8420` and `http://192.168.1.42:8420`).
+Supported `--addr` (and `MCP_PITA_ADDR`) forms normalized via [`network.NormalizeListenAddr`](../internal/network/addr.go):
+- Wildcard: `""`, `:8420`, `0.0.0.0:8420`, `8420` (note: explicit IPv4 such as `0.0.0.0` or `192.168.1.42` binds `tcp4` explicitly).
+- Bare IP (default port `8420`): `192.168.1.42`, `[::1]`, `::1`, `localhost`.
+- URL or `host:port`: `http://192.168.1.42:8420`, `192.168.1.42:9000`.
+
+When listening on a wildcard address (`""`, `0.0.0.0`, `::`, `[::]`), [`network.LocalShareURLs`](../internal/network/sync.go) automatically discovers active non-loopback IPv4 interfaces and prints reachable peer URLs (for example `http://localhost:8420` and `http://192.168.1.42:8420`). At startup, non-loopback binds also run an asynchronous direct self-reachability check (`CheckURLReachable`) and print an actionable firewall hint (`socketfilterfw` on macOS, `ufw`/`firewall-cmd` on Linux) if incoming LAN connections are reset.
+
+---
+
+## 1b. Zero-Config LAN Auto-Discovery & Multi-Host Auto-Sync
+
+When `mcp-pita serve` binds to a non-loopback address (or whenever `--discover` / `--auto-sync` is passed), hosts on the same LAN automatically discover one another and keep their **validated MCP servers (redacted), safe skills, roles, and shareable memories** synchronized without manual IP exchange.
+
+### Discovery Protocols ([`internal/network/discovery.go`](../internal/network/discovery.go), [`internal/network/mdns.go`](../internal/network/mdns.go))
+
+| Protocol | Endpoint | Behavior |
+|---|---|---|
+| **UDP Multicast + Directed Broadcast** | `239.255.74.82:8421` (`mcp-pita-lan/1`) + interface subnet broadcasts | Sends `announce`, active `probe`, and graceful `bye` beacons with `SO_REUSEADDR`/`SO_REUSEPORT`. Peers filter out their own ephemeral `node_id` and validate sender IPs before advertising `http://<srcIP>:<http_port>`. |
+| **mDNS / DNS-SD Responder** | `224.0.0.251:5353` (`_mcp-pita._tcp.local.`) | Pure-Go RFC 6762/6763 `PTR`/`SRV`/`TXT`/`A` responder & browser coexisting with macOS `mDNSResponder` / Linux `avahi-daemon` via `SO_REUSEPORT`. Disable with `--no-mdns`. |
+
+### Multi-Host Convergence Rules ([`internal/network/autosync.go`](../internal/network/autosync.go))
+
+1. **Immediate Join & Periodic Sweep**: Joining peers wake `AutoSyncManager` immediately, and background sweeps run every `--sync-interval` (default `60s`) across both discovered LAN peers and saved `auto_sync: true` peers.
+2. **Conflict-Safe Freshness & Zero Ping-Pong (`PreserveNewer`)**: Equal redacted content skips re-embedding and database writes completely; newer local edits (`local.UpdatedAt > remote.UpdatedAt`) are never overwritten by older peers.
+3. **Local Secret Preservation**: Pulling from peers preserves non-placeholder local `Env` / `Headers` credentials when a peer serves redacted `${KEY_NAME}` placeholders.
+4. **Zero-Trust Validation Preserved**: Every incoming skill still undergoes local `SHA-256` verification and 30-rule `validator.ValidateSkill` re-scanning regardless of remote verdicts.
+
+### CLI Discovery & Mesh Flags
+
+```bash
+# Discover active LAN mcp-pita hosts without starting a server
+mcp-pita sync discover --timeout 3s
+
+# Discover LAN hosts, pin them as auto-sync peers, and pull immediately
+mcp-pita sync discover --add --pull --token my-team-secret-token
+
+# Fine-tune mesh settings on serve or ui
+mcp-pita serve --addr :8420 --token shared-secret --mesh-token shared-secret --sync-interval 30s
+mcp-pita serve --addr 192.168.1.42 --no-discover     # disable LAN discovery
+mcp-pita ui --addr 192.168.1.42 --discover --auto-sync
+```
 
 ### Bearer Token Authentication on `/share/v1/*`
 
@@ -118,9 +165,9 @@ MCP PITA exposes its own **Model Context Protocol (JSON-RPC 2.0)** server ([`int
 | **SSE Endpoint** | `GET http://127.0.0.1:8420/mcp/sse` (or `GET /mcp`) | Emits `event: endpoint\ndata: /mcp\n\n` immediately and sends `: keepalive` comments every 15 seconds. |
 | **Stdio** | `mcp-pita mcp-stdio` | Line-delimited JSON-RPC 2.0 over stdin/stdout; silent on notifications; cleanly exits on EOF or `SIGINT`/`SIGTERM`. |
 
-### Exposed MCP Tools (19 Tools)
+### Exposed MCP Tools (20 Tools)
 
-17 tools are enabled by default (`AllowInstall == false`); 2 deployment tools (`install_catalogue_item` and `configure_orca_workspace`) are advertised and enabled when `--allow-install` is passed:
+18 tools are enabled by default (`AllowInstall == false`); 2 deployment tools (`install_catalogue_item` and `configure_orca_workspace`) are advertised and enabled when `--allow-install` is passed:
 
 | # | Tool Name | Purpose |
 |---|---|---|
@@ -141,8 +188,9 @@ MCP PITA exposes its own **Model Context Protocol (JSON-RPC 2.0)** server ([`int
 | 15 | `bootstrap_agent_context` | Assemble a curated `BootstrapContext` (memories, graph relations, recommended roles, validated skills, redacted MCPs, detected harnesses) for a blank agent. |
 | 16 | `import_skill_from_source` | Safely import or preview-scan skills from GitHub, `skills.sh`, raw URLs, `npx skills add`, or npm packages (zero hooks / zero `postinstall`) with automatic Dual Security Scanning. |
 | 17 | `discover_orca_workspaces` | Discover Orca projects, repositories, and local/remote workspaces along with detected harnesses, configured MCPs, and installed skills. |
-| 18 | `install_catalogue_item` | *(Requires `--allow-install`)* Deploy a validated MCP server or `pass`/`warn` skill to target harnesses. |
-| 19 | `configure_orca_workspace` | *(Requires `--allow-install`)* Deploy or remove validated MCP servers and `pass`/`warn` skills inside a local Orca workspace across `.orca/mcp.json`, `.agents/skills`, the workspace agent harness, and detected project harnesses. |
+| 18 | `discover_lan_peers` | Discover sibling `mcp-pita` hosts on the LAN via UDP multicast/broadcast & mDNS, and optionally trigger a zero-trust mesh sync. |
+| 19 | `install_catalogue_item` | *(Requires `--allow-install`)* Deploy a validated MCP server or `pass`/`warn` skill to target harnesses. |
+| 20 | `configure_orca_workspace` | *(Requires `--allow-install`)* Deploy or remove validated MCP servers and `pass`/`warn` skills inside a local Orca workspace across `.orca/mcp.json`, `.agents/skills`, the workspace agent harness, and detected project harnesses. |
 
 ### Exposed MCP Resources (7 Resources)
 
@@ -156,7 +204,7 @@ MCP PITA exposes its own **Model Context Protocol (JSON-RPC 2.0)** server ([`int
 | `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 13 `models.HarnessInfo` entries with paths and detection states. |
 | `pita://orca/workspaces` | Orca Projects & Workspaces | `application/json` | Discovered Orca projects, repositories, local/remote workspaces, and configured MCPs/skills. |
 
-*(Full JSON schemas for all 19 tools and 7 resources are documented in [`docs/API.md`](API.md).)*
+*(Full JSON schemas for all 20 tools and 7 resources are documented in [`docs/API.md`](API.md).)*
 
 ### Optional Self-Installation (`--allow-install`)
 

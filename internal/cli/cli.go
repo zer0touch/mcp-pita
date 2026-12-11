@@ -19,7 +19,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
@@ -111,6 +113,12 @@ var knownValueFlags = map[string]bool{
 	"query":          true,
 	"token":          true,
 	"addr":           true,
+	"host":           true,
+	"port":           true,
+	"discover-port":  true,
+	"sync-interval":  true,
+	"mesh-token":     true,
+	"timeout":        true,
 	"node-name":      true,
 	"prompt":         true,
 	"system-prompt":  true,
@@ -155,6 +163,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
+	rest = hoistSubcommand(rest)
 
 	fmtr := newFormatter(stdout, stderr)
 
@@ -393,6 +402,42 @@ func parseGlobalOptions(args []string) (globalOptions, []string, bool, error) {
 	}
 
 	return opts, rest, helpRequested, nil
+}
+
+func hoistSubcommand(args []string) []string {
+	if len(args) == 0 || !strings.HasPrefix(args[0], "-") {
+		return args
+	}
+	knownCmds := map[string]bool{
+		"mcp": true, "skill": true, "role": true, "memory": true,
+		"discover": true, "bootstrap": true, "scanner": true, "harness": true,
+		"orca": true, "sync": true, "serve": true, "ui": true,
+		"mcp-stdio": true, "version": true, "help": true,
+	}
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			break
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			if !strings.Contains(tok, "=") {
+				name := strings.TrimLeft(tok, "-")
+				if knownValueFlags[name] && i+1 < len(args) {
+					i++
+				}
+			}
+			continue
+		}
+		if knownCmds[strings.ToLower(tok)] {
+			reordered := make([]string, 0, len(args))
+			reordered = append(reordered, tok)
+			reordered = append(reordered, args[:i]...)
+			reordered = append(reordered, args[i+1:]...)
+			return reordered
+		}
+		break
+	}
+	return args
 }
 
 func parseBoolFlagVal(v string) (bool, error) {
@@ -1774,6 +1819,8 @@ func runSyncCmd(ctx context.Context, opts globalOptions, args []string, f *forma
 		return runSyncPeerCmd(ctx, opts, args[1:], f)
 	case "pull":
 		return runSyncPullCmd(ctx, opts, args[1:], f)
+	case "discover":
+		return runSyncDiscoverCmd(ctx, opts, args[1:], f)
 	default:
 		_, _ = fmt.Fprintf(f.err, "unknown sync subcommand %q\n", args[0])
 		printCommandHelp(f.err, "sync")
@@ -1994,30 +2041,191 @@ func runSyncPullCmd(ctx context.Context, opts globalOptions, args []string, f *f
 	return 0
 }
 
+func runSyncDiscoverCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("sync discover", f.err)
+	var (
+		timeout      time.Duration
+		discoverPort int
+		noMDNS       bool
+		addPeers     bool
+		pullPeers    bool
+		token        string
+	)
+	fs.DurationVar(&timeout, "timeout", 3*time.Second, "LAN discovery listen duration")
+	fs.IntVar(&discoverPort, "discover-port", defaultDiscoverPortFromEnv(), "UDP discovery port")
+	fs.BoolVar(&noMDNS, "no-mdns", false, "Disable mDNS (_mcp-pita._tcp.local.) probing")
+	fs.BoolVar(&addPeers, "add", false, "Save discovered LAN peers with auto-sync enabled")
+	fs.BoolVar(&pullPeers, "pull", false, "Immediately pull catalogues from discovered LAN peers")
+	fs.StringVar(&token, "token", "", "Optional Bearer API token for --add / --pull")
+
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	peers, err := network.DiscoverOnce(ctx, network.DiscoveryConfig{
+		DiscoveryPort: discoverPort,
+		DisableMDNS:   noMDNS,
+	}, timeout)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error discovering LAN peers: %v\n", err)
+		return 1
+	}
+
+	var (
+		st          *store.Store
+		emb         embeddings.Embedder
+		syncResults []models.SyncResult
+	)
+	if len(peers) > 0 || addPeers || pullPeers {
+		openedSt, openErr := openStore(opts)
+		if openErr == nil {
+			st = openedSt
+			defer st.Close()
+		} else if addPeers || pullPeers {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", openErr)
+			return 1
+		}
+	}
+
+	if st != nil {
+		meshSt := models.MeshStatus{DiscoveredPeers: peers}
+		network.AnnotateSavedPeers(ctx, st, &meshSt)
+		peers = meshSt.DiscoveredPeers
+
+		if addPeers {
+			for i := range peers {
+				dp := &peers[i]
+				if dp.SavedPeer || dp.URL == "" {
+					continue
+				}
+				name := dp.NodeName
+				if strings.TrimSpace(name) == "" {
+					name = dp.IP
+				}
+				peerRec := models.SyncPeer{
+					Name:     name,
+					URL:      dp.URL,
+					APIToken: strings.TrimSpace(token),
+					AutoSync: true,
+				}
+				if addErr := st.AddPeer(ctx, &peerRec); addErr != nil {
+					if !strings.Contains(strings.ToLower(addErr.Error()), "unique") {
+						_, _ = fmt.Fprintf(f.err, "warning: save peer %q (%s): %v\n", name, dp.URL, addErr)
+					}
+				} else {
+					dp.SavedPeer = true
+					_ = st.AppendAudit(ctx, "peer_add", peerRec.Name, peerRec.URL)
+				}
+			}
+		}
+
+		if pullPeers && len(peers) > 0 {
+			var embErr error
+			emb, embErr = buildEmbedder(opts)
+			if embErr != nil {
+				_, _ = fmt.Fprintf(f.err, "error configuring embedder: %v\n", embErr)
+				return 1
+			}
+			for i := range peers {
+				dp := &peers[i]
+				if dp.URL == "" {
+					continue
+				}
+				useTok := strings.TrimSpace(token)
+				var savedPeer *models.SyncPeer
+				if useTok == "" {
+					if p, err := st.GetPeerByNameOrURL(ctx, dp.URL); err == nil {
+						savedPeer = p
+						useTok = p.APIToken
+					}
+				}
+				res, pullErr := network.PullFromPeerWithOptions(ctx, st, dp.URL, useTok, network.PullOptions{
+					Embedder:      emb,
+					PreserveNewer: true,
+				})
+				if pullErr != nil {
+					res.PeerURL = dp.URL
+					res.Errors = append(res.Errors, pullErr.Error())
+				}
+				if savedPeer != nil {
+					stStr := "ok"
+					if pullErr != nil {
+						stStr = "error: " + pullErr.Error()
+					}
+					_ = st.UpdatePeerSyncStatus(ctx, savedPeer.ID, res.SyncedAt, stStr)
+				}
+				syncResults = append(syncResults, res)
+			}
+		}
+	}
+
+	if opts.JSON {
+		if pullPeers {
+			return writeJSONOut(f.out, map[string]any{
+				"discovered_peers": peers,
+				"sync_results":     syncResults,
+			})
+		}
+		return writeJSONOut(f.out, peers)
+	}
+
+	f.printDiscoveredPeers(peers)
+	if len(syncResults) > 0 {
+		_, _ = fmt.Fprintln(f.out, "")
+		for _, res := range syncResults {
+			f.printSyncResult(res)
+		}
+	}
+	return 0
+}
+
 // =========================================================================
 // `serve`, `ui`, and `mcp-stdio` Commands
 // =========================================================================
 
 func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout, stderr io.Writer, isUI bool) int {
 	cmdName := "serve"
-	defaultAddr := ":8420"
+	defaultAddr := ":" + network.DefaultHTTPPort
 	if isUI {
 		cmdName = "ui"
-		defaultAddr = "127.0.0.1:8420"
+		defaultAddr = "127.0.0.1:" + network.DefaultHTTPPort
+	}
+	if envAddr := strings.TrimSpace(os.Getenv("MCP_PITA_ADDR")); envAddr != "" {
+		defaultAddr = envAddr
 	}
 
 	fs := newSubFlagSet(cmdName, stderr)
 	var (
 		addr         = defaultAddr
+		host         string
+		port         string
 		token        string
+		meshToken    string
 		allowInstall bool
 		nodeName     string
 		noOpen       bool
+		discover     bool
+		noDiscover   bool
+		discoverPort = defaultDiscoverPortFromEnv()
+		noMDNS       bool
+		autoSync     bool
+		noAutoSync   bool
+		syncInterval = network.DefaultAutoSyncInterval
 	)
-	fs.StringVar(&addr, "addr", defaultAddr, "HTTP listen address")
+	fs.StringVar(&addr, "addr", defaultAddr, "HTTP listen address (ip, ip:port, :port, or port)")
+	fs.StringVar(&host, "host", "", "HTTP listen host/IP (alternative to --addr)")
+	fs.StringVar(&port, "port", "", "HTTP listen port (default 8420)")
 	fs.StringVar(&token, "token", "", "Optional Bearer token protecting /share/v1/*")
+	fs.StringVar(&meshToken, "mesh-token", "", "Bearer token used to pull from discovered LAN peers (defaults to --token)")
 	fs.BoolVar(&allowInstall, "allow-install", false, "Enable install_catalogue_item and configure_orca_workspace MCP tools")
 	fs.StringVar(&nodeName, "node-name", "", "Node display name")
+	fs.BoolVar(&discover, "discover", false, "Enable LAN auto-discovery (UDP + mDNS; default on for non-loopback serve)")
+	fs.BoolVar(&noDiscover, "no-discover", false, "Disable LAN auto-discovery")
+	fs.IntVar(&discoverPort, "discover-port", discoverPort, "UDP port for LAN discovery beacons")
+	fs.BoolVar(&noMDNS, "no-mdns", false, "Disable mDNS (_mcp-pita._tcp.local.) responder")
+	fs.BoolVar(&autoSync, "auto-sync", false, "Automatically sync catalogues from discovered LAN peers & auto-sync peers")
+	fs.BoolVar(&noAutoSync, "no-auto-sync", false, "Disable background mesh auto-sync")
+	fs.DurationVar(&syncInterval, "sync-interval", network.DefaultAutoSyncInterval, "Interval between mesh auto-sync sweeps")
 	if isUI {
 		fs.BoolVar(&noOpen, "no-open", false, "Do not auto-open the web browser")
 	}
@@ -2025,6 +2233,19 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	if err := fs.Parse(reorderFlags(args)); err != nil {
 		return 2
 	}
+
+	var addrSet, discoverSet, autoSyncSet bool
+	fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "addr":
+			addrSet = true
+		case "discover":
+			discoverSet = true
+		case "auto-sync":
+			autoSyncSet = true
+		}
+	})
+	effectiveBindSpec := resolveServeBindAddr(defaultAddr, addr, host, port, addrSet)
 
 	if strings.TrimSpace(nodeName) == "" {
 		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
@@ -2048,6 +2269,98 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	}
 	defer st.Close()
 
+	ln, actualAddr, err := network.ListenTCP(ctx, effectiveBindSpec, network.DefaultHTTPPort)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error listening on %s: %v\n", effectiveBindSpec, err)
+		return 1
+	}
+
+	isLoopback := network.IsLoopbackListenAddr(actualAddr)
+	enableDiscover := !noDiscover && (discover || (!discoverSet && !isUI && !isLoopback))
+	enableAutoSync := !noAutoSync && (autoSync || (!autoSyncSet && enableDiscover))
+
+	shareURLs := network.LocalShareURLs(actualAddr)
+	primaryURL := "http://" + actualAddr
+	if len(shareURLs) > 0 {
+		primaryURL = shareURLs[0]
+	}
+
+	_, boundPortStr, _ := net.SplitHostPort(actualAddr)
+	boundPort, _ := strconv.Atoi(boundPortStr)
+
+	effectiveMeshToken := strings.TrimSpace(meshToken)
+	if effectiveMeshToken == "" {
+		effectiveMeshToken = strings.TrimSpace(token)
+	}
+
+	var (
+		discSvc     *network.DiscoveryService
+		autoSyncMgr *network.AutoSyncManager
+	)
+	if enableDiscover {
+		discSvc = network.NewDiscoveryService(network.DiscoveryConfig{
+			NodeName:      nodeName,
+			Version:       Version,
+			BindAddr:      actualAddr,
+			HTTPPort:      boundPort,
+			ShareURLs:     shareURLs,
+			AuthRequired:  strings.TrimSpace(token) != "",
+			DiscoveryPort: discoverPort,
+			DisableMDNS:   noMDNS,
+			Logger: func(format string, a ...any) {
+				_, _ = fmt.Fprintf(stderr, format+"\n", a...)
+			},
+			StatsFunc: func(sCtx context.Context) (int, int, int, int) {
+				qCtx, cancel := context.WithTimeout(sCtx, 2*time.Second)
+				defer cancel()
+				stats, statsErr := st.Stats(qCtx)
+				if statsErr != nil {
+					return 0, 0, 0, 0
+				}
+				return stats.ShareableMCPs, stats.ShareableSkills, stats.TotalRoles, stats.TotalMemories
+			},
+		})
+		if discErr := discSvc.Start(ctx); discErr != nil {
+			_, _ = fmt.Fprintf(stderr, "warning: LAN discovery disabled (%v)\n", discErr)
+			discSvc = nil
+			enableDiscover = false
+			if !autoSyncSet {
+				enableAutoSync = false
+			}
+		} else {
+			defer func() { _ = discSvc.Stop() }()
+		}
+	}
+
+	if enableAutoSync {
+		autoSyncMgr = network.NewAutoSyncManager(network.AutoSyncConfig{
+			Store:          st,
+			Embedder:       emb,
+			Discovery:      discSvc,
+			Interval:       syncInterval,
+			MeshToken:      effectiveMeshToken,
+			SyncDiscovered: discSvc != nil,
+			SyncSavedAuto:  true,
+			SelfURLs:       shareURLs,
+			Logger: func(format string, a ...any) {
+				_, _ = fmt.Fprintf(stdout, "  [mesh] "+format+"\n", a...)
+			},
+		})
+		if err := autoSyncMgr.Start(ctx); err != nil {
+			_, _ = fmt.Fprintf(stderr, "warning: auto-sync disabled (%v)\n", err)
+		} else {
+			defer autoSyncMgr.Stop()
+		}
+	}
+
+	var lanCheck struct {
+		mu        sync.RWMutex
+		checked   bool
+		reachable bool
+		warning   string
+	}
+	lanProbeURL := firstNonLoopbackURL(shareURLs)
+
 	reg := harness.NewDefaultRegistry()
 	orcaClient := orca.NewClient(reg.Env())
 	imp := skillimport.NewImporter(st, emb, scanner)
@@ -2058,17 +2371,12 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 		AgentScanner:      scanner,
 		Orca:              orcaClient,
 		Importer:          imp,
+		Discovery:         discSvc,
+		AutoSync:          autoSyncMgr,
 		Version:           Version,
 		AllowInstall:      allowInstall,
 		DefaultProjectDir: opts.ProjectDir,
 	})
-
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "error listening on %s: %v\n", addr, err)
-		return 1
-	}
-	actualAddr := ln.Addr().String()
 
 	srv := server.New(server.Config{
 		Store:        st,
@@ -2079,18 +2387,19 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 		AgentScanner: scanner,
 		Orca:         orcaClient,
 		Importer:     imp,
-		Version:      Version,
-		NodeName:     nodeName,
-		BindAddr:     actualAddr,
-		ShareToken:   strings.TrimSpace(token),
-		ProjectDir:   opts.ProjectDir,
+		Discovery:    discSvc,
+		AutoSync:     autoSyncMgr,
+		LANReachability: func() (bool, bool, string) {
+			lanCheck.mu.RLock()
+			defer lanCheck.mu.RUnlock()
+			return lanCheck.checked, lanCheck.reachable, lanCheck.warning
+		},
+		Version:    Version,
+		NodeName:   nodeName,
+		BindAddr:   actualAddr,
+		ShareToken: strings.TrimSpace(token),
+		ProjectDir: opts.ProjectDir,
 	})
-
-	shareURLs := network.LocalShareURLs(actualAddr)
-	primaryURL := "http://" + actualAddr
-	if len(shareURLs) > 0 {
-		primaryURL = shareURLs[0]
-	}
 
 	_, _ = fmt.Fprintf(stdout, "mcp-pita %s listening on %s\n", Version, actualAddr)
 	_, _ = fmt.Fprintf(stdout, "  Node:        %s\n", nodeName)
@@ -2101,6 +2410,22 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 	_, _ = fmt.Fprintf(stdout, "  MCP HTTP:    %s/mcp\n", primaryURL)
 	for _, u := range shareURLs {
 		_, _ = fmt.Fprintf(stdout, "  Share URL:   %s\n", u)
+	}
+	if discSvc != nil {
+		stMesh := discSvc.Status()
+		mdnsLabel := "off"
+		if stMesh.MDNSEnabled {
+			mdnsLabel = "_mcp-pita._tcp.local."
+		}
+		_, _ = fmt.Fprintf(stdout, "  LAN Mesh:    udp:%d multicast=%s mDNS=%s node_id=%s\n",
+			stMesh.DiscoveryPort, stMesh.MulticastGroup, mdnsLabel, discSvc.NodeID())
+	} else {
+		_, _ = fmt.Fprintln(stdout, "  LAN Mesh:    disabled (use --discover to enable)")
+	}
+	if enableAutoSync {
+		_, _ = fmt.Fprintf(stdout, "  Auto-Sync:   enabled (every %s)\n", syncInterval)
+	} else {
+		_, _ = fmt.Fprintln(stdout, "  Auto-Sync:   off (use --auto-sync to enable)")
 	}
 	if strings.TrimSpace(token) != "" {
 		_, _ = fmt.Fprintln(stdout, "  Share Auth:  Bearer token required")
@@ -2123,6 +2448,27 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 		errCh <- nil
 	}()
 
+	if lanProbeURL != "" {
+		go func(targetURL string) {
+			t := time.NewTimer(150 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			ok, warn := network.CheckURLReachable(ctx, targetURL, 1500*time.Millisecond)
+			lanCheck.mu.Lock()
+			lanCheck.checked = true
+			lanCheck.reachable = ok
+			lanCheck.warning = warn
+			lanCheck.mu.Unlock()
+			if !ok && warn != "" {
+				_, _ = fmt.Fprintf(stderr, "WARNING: %s\n", warn)
+			}
+		}(lanProbeURL)
+	}
+
 	if isUI && !noOpen {
 		go openBrowser(primaryURL)
 	}
@@ -2141,6 +2487,58 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 		}
 		return 0
 	}
+}
+
+func defaultDiscoverPortFromEnv() int {
+	if raw := strings.TrimSpace(os.Getenv("MCP_PITA_DISCOVER_PORT")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 65535 {
+			return n
+		}
+	}
+	return network.DefaultDiscoveryPort
+}
+
+func resolveServeBindAddr(defaultAddr, addrFlag, hostFlag, portFlag string, addrSet bool) string {
+	h := strings.TrimSpace(hostFlag)
+	p := strings.TrimSpace(portFlag)
+	if h == "" && p == "" {
+		return addrFlag
+	}
+	base := defaultAddr
+	if addrSet {
+		base = addrFlag
+	}
+	if _, baseNormalized, err := network.NormalizeListenAddr(base, network.DefaultHTTPPort); err == nil {
+		base = baseNormalized
+	}
+	baseHost, basePort, err := net.SplitHostPort(base)
+	if err != nil {
+		baseHost = ""
+		basePort = network.DefaultHTTPPort
+	}
+	if h != "" {
+		baseHost = h
+	}
+	if p != "" {
+		basePort = strings.TrimPrefix(p, ":")
+	}
+	if baseHost == "" {
+		return ":" + basePort
+	}
+	return net.JoinHostPort(strings.Trim(baseHost, "[]"), basePort)
+}
+
+func firstNonLoopbackURL(shareURLs []string) string {
+	for _, raw := range shareURLs {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		if !network.IsLoopbackListenAddr(u.Host) {
+			return raw
+		}
+	}
+	return ""
 }
 
 func runMCPStdioCmd(ctx context.Context, opts globalOptions, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -2389,7 +2787,7 @@ Commands:
   scanner status                              Inspect embedded libghostty-vt & detected agent CLIs
   harness list|detect|scan                    Inspect & reverse-import across 13 coding harnesses (incl. orca)
   orca discover|projects|workspaces|configure Discover & configure Orca projects & workspaces
-  sync peer add|list|remove | sync pull       Share & pull catalogues over LAN/peers
+  sync peer add|list|remove | pull | discover Share & auto-sync catalogues over LAN peers
   serve                                       Start REST API, peer share server, /mcp, and Web UI
   ui                                          Launch Web UI server and open browser
   mcp-stdio                                   Run MCP JSON-RPC 2.0 server over stdio
@@ -2479,11 +2877,12 @@ Subcommands:
   peer list
   peer remove <name-or-id>
   pull [<peer-name-or-url>] [--token ...]
+  discover [--timeout 3s] [--discover-port 8421] [--no-mdns] [--add] [--pull] [--token ...]
 `)
 	case "serve":
-		_, _ = fmt.Fprint(w, "Usage: mcp-pita serve [--addr :8420] [--token ...] [--allow-install] [--node-name ...]\n")
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita serve [--addr :8420|ip[:port]] [--host ...] [--port ...] [--token ...] [--allow-install] [--node-name ...] [--discover|--no-discover] [--discover-port 8421] [--no-mdns] [--auto-sync|--no-auto-sync] [--sync-interval 60s] [--mesh-token ...]\n")
 	case "ui":
-		_, _ = fmt.Fprint(w, "Usage: mcp-pita ui [--addr 127.0.0.1:8420] [--no-open] [--allow-install] [--token ...] [--node-name ...]\n")
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita ui [--addr 127.0.0.1:8420|ip[:port]] [--host ...] [--port ...] [--no-open] [--allow-install] [--token ...] [--node-name ...] [--discover] [--discover-port 8421] [--no-mdns] [--auto-sync] [--sync-interval 60s] [--mesh-token ...]\n")
 	case "mcp-stdio":
 		_, _ = fmt.Fprint(w, "Usage: mcp-pita mcp-stdio [--allow-install] [--project dir]\n")
 	default:

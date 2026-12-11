@@ -342,15 +342,63 @@ type SyncResult struct {
 	PeerURL         string          `json:"peer_url"`
 	MCPsAdded       int             `json:"mcps_added"`
 	MCPsUpdated     int             `json:"mcps_updated"`
+	MCPsSkipped     int             `json:"mcps_skipped,omitempty"`
 	SkillsAdded     int             `json:"skills_added"`
 	SkillsUpdated   int             `json:"skills_updated"`
+	SkillsSkipped   int             `json:"skills_skipped,omitempty"`
 	RolesAdded      int             `json:"roles_added"`
 	RolesUpdated    int             `json:"roles_updated"`
+	RolesSkipped    int             `json:"roles_skipped,omitempty"`
 	MemoriesAdded   int             `json:"memories_added"`
 	MemoriesUpdated int             `json:"memories_updated"`
+	MemoriesSkipped int             `json:"memories_skipped,omitempty"`
 	SkillsRejected  []RejectedSkill `json:"skills_rejected,omitempty"`
 	Errors          []string        `json:"errors,omitempty"`
 	SyncedAt        time.Time       `json:"synced_at"`
+}
+
+// DiscoveredPeer represents an mcp-pita host found automatically on the local network.
+type DiscoveredPeer struct {
+	NodeID          string     `json:"node_id"`
+	NodeName        string     `json:"node_name"`
+	Version         string     `json:"version,omitempty"`
+	URL             string     `json:"url"`
+	URLs            []string   `json:"urls,omitempty"`
+	IP              string     `json:"ip"`
+	Port            int        `json:"port"`
+	AuthRequired    bool       `json:"auth_required"`
+	MCPCount        int        `json:"mcp_count"`
+	SkillCount      int        `json:"skill_count"`
+	RoleCount       int        `json:"role_count"`
+	MemoryCount     int        `json:"memory_count"`
+	DiscoveryMethod string     `json:"discovery_method"` // "udp-lan" | "mdns" | "udp-lan+mdns"
+	FirstSeenAt     time.Time  `json:"first_seen_at"`
+	LastSeenAt      time.Time  `json:"last_seen_at"`
+	SavedPeer       bool       `json:"saved_peer"`
+	LastSyncAt      *time.Time `json:"last_sync_at,omitempty"`
+	LastSyncStatus  string     `json:"last_sync_status,omitempty"`
+}
+
+// MeshStatus describes the LAN auto-discovery and multi-host auto-sync state.
+type MeshStatus struct {
+	Enabled         bool             `json:"enabled"`
+	NodeID          string           `json:"node_id,omitempty"`
+	NodeName        string           `json:"node_name,omitempty"`
+	DiscoveryPort   int              `json:"discovery_port,omitempty"`
+	MulticastGroup  string           `json:"multicast_group,omitempty"`
+	MDNSEnabled     bool             `json:"mdns_enabled"`
+	AutoSync        bool             `json:"auto_sync"`
+	SyncIntervalSec int              `json:"sync_interval_sec,omitempty"`
+	LastMeshSyncAt  *time.Time       `json:"last_mesh_sync_at,omitempty"`
+	DiscoveredPeers []DiscoveredPeer `json:"discovered_peers"`
+}
+
+// MeshSyncResult summarizes a multi-host synchronization pass across LAN/auto-sync peers.
+type MeshSyncResult struct {
+	SyncedPeers int          `json:"synced_peers"`
+	FailedPeers int          `json:"failed_peers"`
+	Results     []SyncResult `json:"results"`
+	SyncedAt    time.Time    `json:"synced_at"`
 }
 
 // CatalogueStats holds aggregate counts displayed in dashboards and CLI summaries.

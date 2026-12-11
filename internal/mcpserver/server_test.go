@@ -11,9 +11,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/network"
 	"github.com/zer0touch/mcp-pita/internal/orca"
 	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
@@ -377,8 +380,8 @@ func TestToolsListAndResources(t *testing.T) {
 		if err := json.Unmarshal(env.Result, &listRes); err != nil {
 			t.Fatalf("unmarshal tools/list: %v", err)
 		}
-		if len(listRes.Tools) != 17 {
-			t.Fatalf("expected 17 tools when AllowInstall=false, got %d", len(listRes.Tools))
+		if len(listRes.Tools) != 18 {
+			t.Fatalf("expected 18 tools when AllowInstall=false, got %d", len(listRes.Tools))
 		}
 		seen := make(map[string]bool, len(listRes.Tools))
 		for _, tool := range listRes.Tools {
@@ -405,6 +408,7 @@ func TestToolsListAndResources(t *testing.T) {
 			"bootstrap_agent_context",
 			"import_skill_from_source",
 			"discover_orca_workspaces",
+			"discover_lan_peers",
 		} {
 			if !seen[expected] {
 				t.Fatalf("missing expected tool %q in tools/list", expected)
@@ -878,7 +882,7 @@ func TestHarnessToolsAndInstallGating(t *testing.T) {
 	srv, st, _, homeDir := setupTestServer(t, true, projectDir)
 	seedTestCatalogue(t, st)
 
-	// Advertised in tools/list (all 19 tools when AllowInstall=true).
+	// Advertised in tools/list (all 20 tools when AllowInstall=true).
 	recList := doPOST(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	envList := decodeEnvelope(t, recList.Body.Bytes())
 	var toolsOut struct {
@@ -887,8 +891,8 @@ func TestHarnessToolsAndInstallGating(t *testing.T) {
 	if err := json.Unmarshal(envList.Result, &toolsOut); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(toolsOut.Tools) != 19 {
-		t.Fatalf("expected 19 tools when AllowInstall=true, got %d", len(toolsOut.Tools))
+	if len(toolsOut.Tools) != 20 {
+		t.Fatalf("expected 20 tools when AllowInstall=true, got %d", len(toolsOut.Tools))
 	}
 	seenTools := make(map[string]bool, len(toolsOut.Tools))
 	for _, tl := range toolsOut.Tools {
@@ -2093,5 +2097,119 @@ func TestOrcaToolsAndResourceMCP(t *testing.T) {
 	})
 	if !remoteCall.IsError || !strings.Contains(remoteCall.Content[0].Text, "remote") {
 		t.Fatalf("expected remote refusal error, got %+v", remoteCall)
+	}
+}
+
+func TestMCPDiscoverLANPeersTool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Remote share server hosting one shareable validated skill.
+	remoteSt, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = remoteSt.Close() })
+	sk := models.Skill{
+		Slug:             "mcp-lan-shared",
+		Name:             "MCP LAN Shared",
+		Content:          "---\nname: mcp-lan-shared\ndescription: Shared via LAN\n---\nRun `go vet ./...`.\n",
+		ValidationStatus: models.StatusPass,
+		Shareable:        true,
+	}
+	if err := remoteSt.UpsertSkill(ctx, &sk); err != nil {
+		t.Fatal(err)
+	}
+	remoteHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/share/v1/catalogue" {
+			http.NotFound(w, r)
+			return
+		}
+		bundle, bErr := network.BuildShareBundle(r.Context(), remoteSt, "peer-mcp", "test")
+		if bErr != nil {
+			http.Error(w, bErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(bundle)
+	}))
+	t.Cleanup(remoteHTTP.Close)
+	u, _ := url.Parse(remoteHTTP.URL)
+	rPort, _ := strconv.Atoi(u.Port())
+
+	discRemote := network.NewDiscoveryService(network.DiscoveryConfig{
+		NodeID:           "mcp-peer-node",
+		NodeName:         "mcp-peer",
+		HTTPPort:         rPort,
+		ListenAddr:       "127.0.0.1:0",
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+	})
+	if err := discRemote.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = discRemote.Stop() })
+
+	localSt, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = localSt.Close() })
+
+	discLocal := network.NewDiscoveryService(network.DiscoveryConfig{
+		NodeID:           "mcp-local-node",
+		NodeName:         "mcp-local",
+		HTTPPort:         18429,
+		ListenAddr:       "127.0.0.1:0",
+		PeerAddresses:    []string{discRemote.LocalUDPAddr()},
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+	})
+	if err := discLocal.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = discLocal.Stop() })
+
+	mgr := network.NewAutoSyncManager(network.AutoSyncConfig{
+		Store:          localSt,
+		Discovery:      discLocal,
+		SyncDiscovered: true,
+		SyncSavedAuto:  true,
+		SelfURLs:       []string{"http://127.0.0.1:18429"},
+	})
+
+	srv := New(Config{
+		Store:     localSt,
+		Discovery: discLocal,
+		AutoSync:  mgr,
+		Version:   "test",
+	})
+
+	_, callRes := callToolHTTP(t, srv, 1, "discover_lan_peers", map[string]any{
+		"probe":      true,
+		"timeout_ms": 300,
+		"sync":       true,
+	})
+	if callRes.IsError {
+		t.Fatalf("discover_lan_peers returned error: %s", callRes.Content[0].Text)
+	}
+
+	var out struct {
+		Mesh     models.MeshStatus     `json:"mesh"`
+		MeshSync models.MeshSyncResult `json:"mesh_sync"`
+	}
+	if err := json.Unmarshal([]byte(callRes.Content[0].Text), &out); err != nil {
+		t.Fatalf("decode discover_lan_peers response: %v", err)
+	}
+	if !out.Mesh.Enabled || len(out.Mesh.DiscoveredPeers) != 1 || out.Mesh.DiscoveredPeers[0].NodeName != "mcp-peer" {
+		t.Fatalf("unexpected mesh result: %+v", out.Mesh)
+	}
+	if out.MeshSync.SyncedPeers != 1 || len(out.MeshSync.Results) != 1 || out.MeshSync.Results[0].SkillsAdded != 1 {
+		t.Fatalf("unexpected mesh_sync result: %+v", out.MeshSync)
+	}
+	if got, err := localSt.GetSkillBySlug(ctx, "mcp-lan-shared"); err != nil || got.Name != "MCP LAN Shared" {
+		t.Fatalf("expected mcp-lan-shared synced via MCP tool, err=%v", err)
 	}
 }

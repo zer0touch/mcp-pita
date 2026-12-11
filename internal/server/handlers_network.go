@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/network"
@@ -155,16 +156,98 @@ func (s *Server) handleNetworkInfo(w http.ResponseWriter, r *http.Request) {
 	if shareURLs == nil {
 		shareURLs = []string{}
 	}
+	var meshSt models.MeshStatus
+	if s.cfg.AutoSync != nil {
+		meshSt = s.cfg.AutoSync.Status(r.Context())
+	} else if s.cfg.Discovery != nil {
+		meshSt = s.cfg.Discovery.Status()
+		network.AnnotateSavedPeers(r.Context(), s.cfg.Store, &meshSt)
+	}
 	resp := map[string]any{
-		"node_name":      s.cfg.NodeName,
-		"bind_addr":      s.cfg.BindAddr,
-		"share_urls":     shareURLs,
-		"token_required": s.cfg.ShareToken != "",
+		"node_name":             s.cfg.NodeName,
+		"node_id":               meshSt.NodeID,
+		"bind_addr":             s.cfg.BindAddr,
+		"share_urls":            shareURLs,
+		"token_required":        s.cfg.ShareToken != "",
+		"discovery_enabled":     meshSt.Enabled,
+		"discovery_port":        meshSt.DiscoveryPort,
+		"mdns_enabled":          meshSt.MDNSEnabled,
+		"auto_sync":             meshSt.AutoSync,
+		"sync_interval_sec":     meshSt.SyncIntervalSec,
+		"discovered_peer_count": len(meshSt.DiscoveredPeers),
+	}
+	if s.cfg.LANReachability != nil {
+		if checked, ok, warn := s.cfg.LANReachability(); checked {
+			resp["lan_reachable"] = ok
+			if warn != "" {
+				resp["lan_warning"] = warn
+			}
+		}
 	}
 	if len(shareURLs) > 0 {
 		resp["cli_command"] = "mcp-pita sync pull " + shareURLs[0]
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleNetworkDiscover(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Discovery != nil && parseBoolQuery(r.URL.Query().Get("probe")) {
+		timeoutMs := parsePositiveIntQuery(r.URL.Query().Get("timeout_ms"), 1500)
+		if timeoutMs < 100 {
+			timeoutMs = 100
+		}
+		if timeoutMs > 5000 {
+			timeoutMs = 5000
+		}
+		_, _ = s.cfg.Discovery.Scan(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+	}
+
+	var status models.MeshStatus
+	if s.cfg.AutoSync != nil {
+		status = s.cfg.AutoSync.Status(r.Context())
+	} else if s.cfg.Discovery != nil {
+		status = s.cfg.Discovery.Status()
+		network.AnnotateSavedPeers(r.Context(), s.cfg.Store, &status)
+	} else {
+		status = models.MeshStatus{
+			Enabled:         false,
+			NodeName:        s.cfg.NodeName,
+			DiscoveredPeers: []models.DiscoveredPeer{},
+		}
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+type meshSyncRequest struct {
+	APIToken string `json:"api_token"`
+}
+
+func (s *Server) handleNetworkMeshSync(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	var req meshSyncRequest
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var res models.MeshSyncResult
+	if s.cfg.AutoSync != nil && strings.TrimSpace(req.APIToken) == "" {
+		res = s.cfg.AutoSync.SyncNow(r.Context())
+	} else {
+		mgr := network.NewAutoSyncManager(network.AutoSyncConfig{
+			Store:          s.cfg.Store,
+			Embedder:       s.embedder(),
+			Discovery:      s.cfg.Discovery,
+			MeshToken:      strings.TrimSpace(req.APIToken),
+			SyncDiscovered: s.cfg.Discovery != nil,
+			SyncSavedAuto:  true,
+			SelfURLs:       network.LocalShareURLs(s.cfg.BindAddr),
+		})
+		res = mgr.SyncNow(r.Context())
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +304,7 @@ func (s *Server) handleShareManifest(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("build share manifest: %v", err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	manifest := map[string]any{
 		"version":        bundle.Version,
 		"node_name":      bundle.NodeName,
 		"generated_at":   bundle.GeneratedAt,
@@ -230,7 +313,11 @@ func (s *Server) handleShareManifest(w http.ResponseWriter, r *http.Request) {
 		"role_count":     len(bundle.Roles),
 		"memory_count":   len(bundle.Memories),
 		"token_required": s.cfg.ShareToken != "",
-	})
+	}
+	if s.cfg.Discovery != nil {
+		manifest["node_id"] = s.cfg.Discovery.NodeID()
+	}
+	writeJSON(w, http.StatusOK, manifest)
 }
 
 func (s *Server) handleShareCatalogue(w http.ResponseWriter, r *http.Request) {

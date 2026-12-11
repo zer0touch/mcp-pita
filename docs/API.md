@@ -800,18 +800,37 @@ One-off zero-trust pull from an arbitrary peer URL without saving the peer (`Pul
 ```
 
 #### `GET /api/v1/network/info`
-Returns local node identity, bound address, reachable share URLs (`network.LocalShareURLs`), whether `--token` is enforced, and a ready-to-run `cli_command`.
+Returns local node identity (`node_name`, `node_id`), bound address, reachable share URLs (`network.LocalShareURLs`), LAN discovery & mesh auto-sync configuration, live discovered peer count, optional `lan_reachable`/`lan_warning` diagnostic from the startup self-probe, whether `--token` is enforced, and a ready-to-run `cli_command`.
 
 **Response (`200 OK`)**:
 ```json
 {
   "node_name": "dev-mac",
+  "node_id": "a1b2c3d4e5f60708",
   "bind_addr": "0.0.0.0:8420",
   "share_urls": ["http://localhost:8420", "http://192.168.1.42:8420"],
   "token_required": true,
+  "discovery_enabled": true,
+  "discovery_port": 8421,
+  "mdns_enabled": true,
+  "auto_sync": true,
+  "sync_interval_sec": 60,
+  "discovered_peer_count": 1,
+  "lan_reachable": true,
   "cli_command": "mcp-pita sync pull http://localhost:8420"
 }
 ```
+
+#### `GET /api/v1/network/discover`
+Returns the current `models.MeshStatus` and live LAN peers discovered via UDP multicast/broadcast and mDNS, annotated with `saved_peer` flags.
+- **Query Parameters**:
+  - `probe` *(optional `bool`)* — When truthy, actively broadcasts a LAN discovery probe before returning peers.
+  - `timeout_ms` *(optional `int`)* — Probe wait window in milliseconds (`100..5000`, default `1500`).
+
+#### `POST /api/v1/network/mesh/sync`
+Runs an immediate conflict-safe, zero-trust synchronization pass (`AutoSyncManager.SyncNow` with `PreserveNewer: true`) across all discovered LAN peers and saved `auto_sync` peers.
+- **Optional Request Body**: `{"api_token": "optional-bearer-override"}`
+- **Response (`200 OK`)**: `models.MeshSyncResult` (`synced_peers`, `failed_peers`, `results`, `synced_at`).
 
 #### `GET /api/v1/audit`
 Returns append-only audit log entries newest-first (`?limit=100` by default).
@@ -831,7 +850,7 @@ Every `/share/v1/*` endpoint builds from `network.BuildShareBundle`, guaranteein
 
 | Method & Path | Description | Response Shape |
 |---|---|---|
-| `GET /share/v1/manifest` | Node summary and shareable counts | `{"version", "node_name", "generated_at", "mcp_count", "skill_count", "role_count", "memory_count", "token_required"}` |
+| `GET /share/v1/manifest` | Node summary and shareable counts | `{"version", "node_name", "node_id", "generated_at", "mcp_count", "skill_count", "role_count", "memory_count", "token_required"}` |
 | `GET /share/v1/catalogue` | Full portable peer sync bundle (`CatalogueBundle`) | `{"version", "node_name", "generated_at", "mcp_servers": [...], "skills": [...], "roles": [...], "memories": [...]}` |
 | `GET /share/v1/mcps` | Shareable, validated, secret-redacted MCPs only | `{"mcps": [...]}` |
 | `GET /share/v1/skills` | Shareable, non-fail/non-pending skills only | `{"skills": [...]}` |
@@ -853,7 +872,7 @@ Served over:
 | `initialize` | `{"protocolVersion": "2025-03-26"}` | Negotiates `"2025-03-26"` or `"2024-11-05"` (default `"2024-11-05"`). Returns `protocolVersion`, `capabilities: {"tools": {}, "resources": {}}`, `serverInfo: {"name": "mcp-pita", "version": "..."}`. |
 | `notifications/initialized` (or any `notifications/*` without `id`) | Optional | Returns `202 Accepted` with empty body over HTTP; emits no output over stdio. |
 | `ping` | `{}` | Returns `{}`. |
-| `tools/list` | `{}` | Returns `{"tools": [...]}` (**17** tools by default, **19** when `--allow-install` is enabled). |
+| `tools/list` | `{}` | Returns `{"tools": [...]}` (**18** tools by default, **20** when `--allow-install` is enabled). |
 | `tools/call` | `{"name": "...", "arguments": {...}}` | Invokes tool and returns `{"content": [{"type": "text", "text": "..."}], "isError": bool}`. |
 | `resources/list` | `{}` | Returns `{"resources": [...]}` (**7** `pita://` JSON resources). |
 | `resources/read` | `{"uri": "pita://..."}` | Returns `{"contents": [{"uri": "...", "mimeType": "application/json", "text": "..."}]}`. |
@@ -870,7 +889,7 @@ Served over:
 | `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 13 `models.HarnessInfo` entries with paths and detection states. |
 | `pita://orca/workspaces` | Orca Projects & Workspaces | `application/json` | Discovered Orca projects, repositories, local/remote workspaces, and configured MCPs/skills. |
 
-### MCP Tools (`tools/list` & `tools/call` — 19 Tools)
+### MCP Tools (`tools/list` & `tools/call` — 20 Tools)
 
 #### 1. `search_validated_mcps`
 Search validated MCP servers with secret values automatically redacted (`${KEY_NAME}`).
@@ -1146,7 +1165,21 @@ Discover Orca projects, repositories, and local/remote workspaces along with det
   }
   ```
 
-#### 18. `install_catalogue_item` *(Only advertised & enabled when `--allow-install` is set)*
+#### 18. `discover_lan_peers`
+Discover other `mcp-pita` hosts on the local network via UDP multicast/broadcast (`239.255.74.82:8421`) and mDNS (`_mcp-pita._tcp.local.`), and optionally run a zero-trust mesh sync across discovered LAN peers.
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "probe": { "type": "boolean", "description": "Actively broadcast a discovery probe before reading live peers." },
+      "timeout_ms": { "type": "integer", "description": "Probe wait window in milliseconds (100..5000, default 1500)." },
+      "sync": { "type": "boolean", "description": "When true, synchronize validated MCPs, pass/warn skills, roles, and memories from discovered peers." }
+    }
+  }
+  ```
+
+#### 19. `install_catalogue_item` *(Only advertised & enabled when `--allow-install` is set)*
 Deploy a validated MCP server or validated skill (`pass` or `warn`) to one or more target coding harnesses, recording installations and an `mcp_install` audit entry.
 - **Input Schema**:
   ```json
@@ -1163,7 +1196,7 @@ Deploy a validated MCP server or validated skill (`pass` or `warn`) to one or mo
   }
   ```
 
-#### 19. `configure_orca_workspace` *(Only advertised & enabled when `--allow-install` is set)*
+#### 20. `configure_orca_workspace` *(Only advertised & enabled when `--allow-install` is set)*
 Deploy or remove validated MCP servers and `pass`/`warn` skills inside a local Orca workspace across `.orca/mcp.json`, `.agents/skills`, the workspace agent harness, and detected project harnesses.
 - **Input Schema**:
   ```json

@@ -20,6 +20,7 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/network"
 	"github.com/zer0touch/mcp-pita/internal/orca"
 	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
@@ -48,10 +49,12 @@ const (
 type Config struct {
 	Store             *store.Store
 	Registry          *harness.Registry
-	Embedder          embeddings.Embedder   // defaults to LocalEmbedder if nil in New(cfg)
-	AgentScanner      *agentscan.Scanner    // optional; used by validate_skill_content & skill import if requested
-	Orca              *orca.Client          // optional; defaults to orca.NewClient(env) if nil in New(cfg)
-	Importer          *skillimport.Importer // optional; defaults to skillimport.NewImporter if nil in New(cfg)
+	Embedder          embeddings.Embedder       // defaults to LocalEmbedder if nil in New(cfg)
+	AgentScanner      *agentscan.Scanner        // optional; used by validate_skill_content & skill import if requested
+	Orca              *orca.Client              // optional; defaults to orca.NewClient(env) if nil in New(cfg)
+	Importer          *skillimport.Importer     // optional; defaults to skillimport.NewImporter if nil in New(cfg)
+	Discovery         *network.DiscoveryService // optional; populated by serve/ui when LAN discovery is active
+	AutoSync          *network.AutoSyncManager  // optional; populated by serve/ui when mesh auto-sync is active
 	Version           string
 	AllowInstall      bool
 	DefaultProjectDir string
@@ -911,6 +914,18 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 				},
 			},
 		},
+		{
+			Name:        "discover_lan_peers",
+			Description: "Discover other mcp-pita hosts on the local network via UDP multicast/broadcast and mDNS, and optionally run a zero-trust mesh sync across discovered LAN peers.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"probe":      map[string]any{"type": "boolean", "description": "Actively broadcast a discovery probe before reading live peers."},
+					"timeout_ms": map[string]any{"type": "integer", "description": "Probe wait window in milliseconds (100..5000, default 1500)."},
+					"sync":       map[string]any{"type": "boolean", "description": "When true, synchronize validated MCPs, pass/warn skills, roles, and memories from discovered peers."},
+				},
+			},
+		},
 	}
 
 	if s.cfg.AllowInstall {
@@ -1009,6 +1024,8 @@ func (s *Server) handleToolsCall(ctx context.Context, rawParams json.RawMessage)
 		return s.toolImportSkillFromSource(ctx, args), nil
 	case "discover_orca_workspaces":
 		return s.toolDiscoverOrcaWorkspaces(ctx, args), nil
+	case "discover_lan_peers":
+		return s.toolDiscoverLANPeers(ctx, args), nil
 	case "install_catalogue_item":
 		if !s.cfg.AllowInstall {
 			return toolErrorResult("install_catalogue_item is disabled (AllowInstall is false)"), nil
@@ -1921,6 +1938,83 @@ func (s *Server) toolConfigureOrcaWorkspace(ctx context.Context, rawArgs json.Ra
 		return toolErrorResult(err.Error())
 	}
 	return toolJSONResult(res, len(res.Errors) > 0)
+}
+
+func (s *Server) toolDiscoverLANPeers(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		Probe     bool `json:"probe"`
+		TimeoutMs int  `json:"timeout_ms"`
+		Sync      bool `json:"sync"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	timeout := 1500 * time.Millisecond
+	if args.TimeoutMs > 0 {
+		ms := args.TimeoutMs
+		if ms < 100 {
+			ms = 100
+		}
+		if ms > 5000 {
+			ms = 5000
+		}
+		timeout = time.Duration(ms) * time.Millisecond
+	}
+
+	var status models.MeshStatus
+	switch {
+	case s.cfg.Discovery != nil:
+		if args.Probe {
+			_, _ = s.cfg.Discovery.Scan(ctx, timeout)
+		}
+		if s.cfg.AutoSync != nil {
+			status = s.cfg.AutoSync.Status(ctx)
+		} else {
+			status = s.cfg.Discovery.Status()
+			network.AnnotateSavedPeers(ctx, s.cfg.Store, &status)
+		}
+	case args.Probe:
+		peers, err := network.DiscoverOnce(ctx, network.DiscoveryConfig{}, timeout)
+		if err != nil {
+			return toolErrorResult(fmt.Sprintf("lan discovery failed: %v", err))
+		}
+		status = models.MeshStatus{
+			Enabled:         true,
+			DiscoveryPort:   network.DefaultDiscoveryPort,
+			MulticastGroup:  network.DefaultMulticastGroup,
+			DiscoveredPeers: peers,
+		}
+		network.AnnotateSavedPeers(ctx, s.cfg.Store, &status)
+	default:
+		status = models.MeshStatus{
+			Enabled:         false,
+			DiscoveredPeers: []models.DiscoveredPeer{},
+		}
+	}
+
+	resp := map[string]any{
+		"mesh": status,
+	}
+	if args.Sync {
+		if s.cfg.Store == nil {
+			return toolErrorResult("store is not configured for sync")
+		}
+		var syncRes models.MeshSyncResult
+		if s.cfg.AutoSync != nil {
+			syncRes = s.cfg.AutoSync.SyncNow(ctx)
+		} else {
+			mgr := network.NewAutoSyncManager(network.AutoSyncConfig{
+				Store:          s.cfg.Store,
+				Embedder:       s.embedder(),
+				Discovery:      s.cfg.Discovery,
+				SyncDiscovered: s.cfg.Discovery != nil,
+				SyncSavedAuto:  true,
+			})
+			syncRes = mgr.SyncNow(ctx)
+		}
+		resp["mesh_sync"] = syncRes
+	}
+	return toolJSONResult(resp, false)
 }
 
 func (s *Server) buildBootstrapContext(ctx context.Context, rawProjectPath, rawTask, rawRoleSlug string, limit int) (models.BootstrapContext, error) {

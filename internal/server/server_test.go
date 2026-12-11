@@ -11,17 +11,21 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/network"
 	"github.com/zer0touch/mcp-pita/internal/orca"
 	"github.com/zer0touch/mcp-pita/internal/server"
 	"github.com/zer0touch/mcp-pita/internal/skillimport"
@@ -1628,5 +1632,124 @@ func TestOrcaDiscoverAndConfigureEndpoints(t *testing.T) {
 	afterDisc := decodeBody[models.OrcaDiscovery](t, afterRec)
 	if len(afterDisc.Workspaces) != 1 || len(afterDisc.Workspaces[0].ConfiguredMCPs) != 1 || len(afterDisc.Workspaces[0].InstalledSkills) != 1 {
 		t.Fatalf("expected configured mcp and skill reflected in discover, got %+v", afterDisc.Workspaces)
+	}
+}
+
+func TestServerLANDiscoveryAndMeshSyncEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Spin up remote peer HTTP server + store.
+	remoteEnv := newTestEnv(t, "")
+	seedSk := models.Skill{
+		Slug:             "lan-peer-skill",
+		Name:             "lan-peer-skill",
+		Content:          "---\nname: lan-peer-skill\ndescription: Shared over LAN\n---\nRun `go test ./...`.\n",
+		ValidationStatus: models.StatusPass,
+		Shareable:        true,
+	}
+	if err := remoteEnv.store.UpsertSkill(ctx, &seedSk); err != nil {
+		t.Fatalf("seed remote skill: %v", err)
+	}
+	remoteHTTP := httptest.NewServer(remoteEnv.handler)
+	t.Cleanup(remoteHTTP.Close)
+	remoteURL, _ := url.Parse(remoteHTTP.URL)
+	remotePort, _ := strconv.Atoi(remoteURL.Port())
+
+	// Remote discovery responder on loopback UDP.
+	discRemote := network.NewDiscoveryService(network.DiscoveryConfig{
+		NodeID:           "http-peer-b",
+		NodeName:         "lan-beta",
+		HTTPPort:         remotePort,
+		ListenAddr:       "127.0.0.1:0",
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+		StatsFunc: func(context.Context) (int, int, int, int) {
+			return 0, 1, 0, 0
+		},
+	})
+	if err := discRemote.Start(ctx); err != nil {
+		t.Fatalf("discRemote.Start error = %v", err)
+	}
+	t.Cleanup(func() { _ = discRemote.Stop() })
+
+	// Local server wired with loopback discovery + AutoSyncManager + reachability hook.
+	localSt, err := store.Open(":memory:", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = localSt.Close() })
+
+	discLocal := network.NewDiscoveryService(network.DiscoveryConfig{
+		NodeID:           "http-peer-a",
+		NodeName:         "lan-alpha",
+		HTTPPort:         18420,
+		ListenAddr:       "127.0.0.1:0",
+		PeerAddresses:    []string{discRemote.LocalUDPAddr()},
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+	})
+	if err := discLocal.Start(ctx); err != nil {
+		t.Fatalf("discLocal.Start error = %v", err)
+	}
+	t.Cleanup(func() { _ = discLocal.Stop() })
+
+	mgr := network.NewAutoSyncManager(network.AutoSyncConfig{
+		Store:          localSt,
+		Discovery:      discLocal,
+		Interval:       30 * time.Second,
+		SyncDiscovered: true,
+		SyncSavedAuto:  true,
+		SelfURLs:       []string{"http://127.0.0.1:18420"},
+	})
+
+	srv := server.New(server.Config{
+		Store:     localSt,
+		NodeName:  "lan-alpha",
+		BindAddr:  "127.0.0.1:18420",
+		Discovery: discLocal,
+		AutoSync:  mgr,
+		LANReachability: func() (bool, bool, string) {
+			return true, false, "firewall test hint"
+		},
+	})
+	h := srv.Handler()
+
+	// 1. Probe LAN via REST endpoint.
+	discRec := doJSON(t, h, http.MethodGet, "/api/v1/network/discover?probe=true&timeout_ms=300", nil, nil)
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/network/discover status=%d body=%s", discRec.Code, discRec.Body.String())
+	}
+	meshSt := decodeBody[models.MeshStatus](t, discRec)
+	if !meshSt.Enabled || meshSt.NodeID != "http-peer-a" || len(meshSt.DiscoveredPeers) != 1 {
+		t.Fatalf("unexpected mesh discovery status: %+v", meshSt)
+	}
+	if meshSt.DiscoveredPeers[0].NodeName != "lan-beta" || meshSt.DiscoveredPeers[0].URL != remoteHTTP.URL {
+		t.Fatalf("unexpected discovered peer: %+v", meshSt.DiscoveredPeers[0])
+	}
+
+	// 2. Network info includes discovery + LAN reachability metadata.
+	infoRec := doJSON(t, h, http.MethodGet, "/api/v1/network/info", nil, nil)
+	if infoRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/network/info status=%d", infoRec.Code)
+	}
+	info := decodeBody[map[string]any](t, infoRec)
+	if info["discovery_enabled"] != true || info["lan_reachable"] != false || info["lan_warning"] != "firewall test hint" {
+		t.Fatalf("unexpected enriched network/info: %#v", info)
+	}
+
+	// 3. Mesh sync endpoint pulls discovered peer automatically.
+	syncRec := doJSON(t, h, http.MethodPost, "/api/v1/network/mesh/sync", map[string]any{}, nil)
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/network/mesh/sync status=%d body=%s", syncRec.Code, syncRec.Body.String())
+	}
+	meshRes := decodeBody[models.MeshSyncResult](t, syncRec)
+	if meshRes.SyncedPeers != 1 || meshRes.FailedPeers != 0 || len(meshRes.Results) != 1 || meshRes.Results[0].SkillsAdded != 1 {
+		t.Fatalf("unexpected mesh sync result: %+v", meshRes)
+	}
+	if sk, err := localSt.GetSkillBySlug(ctx, "lan-peer-skill"); err != nil || sk.Name != "lan-peer-skill" {
+		t.Fatalf("expected lan-peer-skill synced into local store, err=%v sk=%+v", err, sk)
 	}
 }

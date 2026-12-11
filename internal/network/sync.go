@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -115,6 +117,13 @@ func BuildShareBundle(ctx context.Context, st *store.Store, nodeName, version st
 	}, nil
 }
 
+// PullOptions configures peer catalogue pull behavior.
+type PullOptions struct {
+	Embedder              embeddings.Embedder
+	PreserveNewer         bool // Skip unchanged items and keep local items with newer UpdatedAt
+	QuietAuditIfUnchanged bool // Omit sync_pull audit row when nothing changed and no errors occurred
+}
+
 // PullFromPeer fetches a remote peer's share bundle from <peerURL>/share/v1/catalogue,
 // verifies SHA256 integrity, re-validates every skill and MCP locally (zero-trust),
 // redacts MCP secrets, recomputes local embeddings, upserts safe items, and records an audit log entry.
@@ -125,9 +134,15 @@ func PullFromPeer(ctx context.Context, st *store.Store, peerURL, apiToken string
 // PullFromPeerWithEmbedder behaves like PullFromPeer while computing local vector embeddings
 // for imported MCPs, skills, roles, and memories using emb (defaulting to LocalEmbedder if nil).
 func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, apiToken string, emb embeddings.Embedder) (models.SyncResult, error) {
+	return PullFromPeerWithOptions(ctx, st, peerURL, apiToken, PullOptions{Embedder: emb})
+}
+
+// PullFromPeerWithOptions pulls a peer's share bundle with configurable conflict-preservation and audit controls.
+func PullFromPeerWithOptions(ctx context.Context, st *store.Store, peerURL, apiToken string, opts PullOptions) (models.SyncResult, error) {
 	if st == nil {
 		return models.SyncResult{}, errors.New("store cannot be nil")
 	}
+	emb := opts.Embedder
 	if emb == nil {
 		emb = embeddings.NewLocalEmbedder(embeddings.DefaultDimensions)
 	}
@@ -156,7 +171,9 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := &http.Client{Timeout: peerHTTPTimeout}
+	tr := &http.Transport{Proxy: nil}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: peerHTTPTimeout, Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return result, fmt.Errorf("fetch peer catalogue from %s: %w", trimmedURL, err)
@@ -220,7 +237,7 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 			continue
 		}
 
-		_, getErr := st.GetSkillBySlug(ctx, sk.Slug)
+		existingSkill, getErr := st.GetSkillBySlug(ctx, sk.Slug)
 		var exists bool
 		switch {
 		case getErr == nil:
@@ -230,6 +247,13 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		default:
 			result.Errors = append(result.Errors, fmt.Sprintf("lookup skill %q: %v", sk.Slug, getErr))
 			continue
+		}
+
+		if exists && opts.PreserveNewer {
+			if skillsEquivalent(*existingSkill, sk) || isLocalNewer(existingSkill.UpdatedAt, sk.UpdatedAt) {
+				result.SkillsSkipped++
+				continue
+			}
 		}
 
 		vec, embErr := emb.Embed(ctx, embeddings.TextForSkill(sk))
@@ -272,7 +296,7 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 			continue
 		}
 
-		_, getErr := st.GetMCPBySlug(ctx, m.Slug)
+		existingMCP, getErr := st.GetMCPBySlug(ctx, m.Slug)
 		var exists bool
 		switch {
 		case getErr == nil:
@@ -282,6 +306,15 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		default:
 			result.Errors = append(result.Errors, fmt.Sprintf("lookup mcp %q: %v", m.Slug, getErr))
 			continue
+		}
+
+		if exists && opts.PreserveNewer {
+			if mcpsEquivalent(*existingMCP, m) || isLocalNewer(existingMCP.UpdatedAt, m.UpdatedAt) {
+				result.MCPsSkipped++
+				continue
+			}
+			// Preserve concrete local env/header credentials when remote sent redacted placeholders.
+			m = preserveLocalMCPSecrets(*existingMCP, m)
 		}
 
 		vec, embErr := emb.Embed(ctx, embeddings.TextForMCP(m))
@@ -315,7 +348,7 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		}
 		r.Slug = normSlug
 
-		_, getErr := st.GetRoleBySlug(ctx, r.Slug)
+		existingRole, getErr := st.GetRoleBySlug(ctx, r.Slug)
 		var exists bool
 		switch {
 		case getErr == nil:
@@ -325,6 +358,13 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		default:
 			result.Errors = append(result.Errors, fmt.Sprintf("lookup role %q: %v", r.Slug, getErr))
 			continue
+		}
+
+		if exists && opts.PreserveNewer {
+			if rolesEquivalent(*existingRole, r) || isLocalNewer(existingRole.UpdatedAt, r.UpdatedAt) {
+				result.RolesSkipped++
+				continue
+			}
 		}
 
 		vec, embErr := emb.Embed(ctx, embeddings.TextForRole(r))
@@ -362,7 +402,7 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		}
 		mem.Slug = normSlug
 
-		_, getErr := st.GetMemoryBySlug(ctx, mem.Slug)
+		existingMem, getErr := st.GetMemoryBySlug(ctx, mem.Slug)
 		var exists bool
 		switch {
 		case getErr == nil:
@@ -372,6 +412,13 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		default:
 			result.Errors = append(result.Errors, fmt.Sprintf("lookup memory %q: %v", mem.Slug, getErr))
 			continue
+		}
+
+		if exists && opts.PreserveNewer {
+			if memoriesEquivalent(*existingMem, mem) || isLocalNewer(existingMem.UpdatedAt, mem.UpdatedAt) {
+				result.MemoriesSkipped++
+				continue
+			}
 		}
 
 		vec, embErr := emb.Embed(ctx, embeddings.TextForMemory(mem))
@@ -395,15 +442,128 @@ func PullFromPeerWithEmbedder(ctx context.Context, st *store.Store, peerURL, api
 		}
 	}
 
-	auditDetails := fmt.Sprintf("mcps_added=%d mcps_updated=%d skills_added=%d skills_updated=%d roles_added=%d roles_updated=%d memories_added=%d memories_updated=%d skills_rejected=%d errors=%d",
-		result.MCPsAdded, result.MCPsUpdated, result.SkillsAdded, result.SkillsUpdated,
-		result.RolesAdded, result.RolesUpdated, result.MemoriesAdded, result.MemoriesUpdated,
-		len(result.SkillsRejected), len(result.Errors))
-	if err := st.AppendAudit(ctx, "sync_pull", trimmedURL, auditDetails); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("append audit: %v", err))
+	changed := result.MCPsAdded+result.MCPsUpdated+
+		result.SkillsAdded+result.SkillsUpdated+
+		result.RolesAdded+result.RolesUpdated+
+		result.MemoriesAdded+result.MemoriesUpdated+
+		len(result.SkillsRejected)+len(result.Errors) > 0
+
+	if changed || !opts.QuietAuditIfUnchanged {
+		auditDetails := fmt.Sprintf("mcps_added=%d mcps_updated=%d skills_added=%d skills_updated=%d roles_added=%d roles_updated=%d memories_added=%d memories_updated=%d skills_rejected=%d errors=%d",
+			result.MCPsAdded, result.MCPsUpdated, result.SkillsAdded, result.SkillsUpdated,
+			result.RolesAdded, result.RolesUpdated, result.MemoriesAdded, result.MemoriesUpdated,
+			len(result.SkillsRejected), len(result.Errors))
+		if err := st.AppendAudit(ctx, "sync_pull", trimmedURL, auditDetails); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("append audit: %v", err))
+		}
 	}
 
 	return result, nil
+}
+
+func isLocalNewer(localUpdated, remoteUpdated time.Time) bool {
+	if localUpdated.IsZero() || remoteUpdated.IsZero() {
+		return false
+	}
+	return localUpdated.UTC().After(remoteUpdated.UTC())
+}
+
+func skillsEquivalent(a, b models.Skill) bool {
+	return a.Slug == b.Slug &&
+		a.Name == b.Name &&
+		a.Description == b.Description &&
+		a.Version == b.Version &&
+		a.Author == b.Author &&
+		a.SHA256 == b.SHA256 &&
+		a.Shareable == b.Shareable &&
+		slices.Equal(a.Tags, b.Tags)
+}
+
+func mcpsEquivalent(local, remote models.MCPServer) bool {
+	ra := validator.RedactMCPForSharing(local)
+	rb := validator.RedactMCPForSharing(remote)
+	return ra.Slug == rb.Slug &&
+		ra.Name == rb.Name &&
+		ra.Description == rb.Description &&
+		ra.Transport == rb.Transport &&
+		ra.Command == rb.Command &&
+		slices.Equal(ra.Args, rb.Args) &&
+		ra.URL == rb.URL &&
+		maps.Equal(ra.Headers, rb.Headers) &&
+		maps.Equal(ra.Env, rb.Env) &&
+		ra.Cwd == rb.Cwd &&
+		slices.Equal(ra.Tags, rb.Tags) &&
+		ra.Validated == rb.Validated &&
+		ra.Shareable == rb.Shareable
+}
+
+func preserveLocalMCPSecrets(local, incoming models.MCPServer) models.MCPServer {
+	if len(incoming.Env) > 0 && len(local.Env) > 0 {
+		merged := maps.Clone(incoming.Env)
+		for k, v := range merged {
+			if isPlaceholderRef(v) && local.Env[k] != "" && !isPlaceholderRef(local.Env[k]) {
+				merged[k] = local.Env[k]
+			}
+		}
+		incoming.Env = merged
+	}
+	if len(incoming.Headers) > 0 && len(local.Headers) > 0 {
+		merged := maps.Clone(incoming.Headers)
+		for k, v := range merged {
+			if isPlaceholderRef(v) && local.Headers[k] != "" && !isPlaceholderRef(local.Headers[k]) {
+				merged[k] = local.Headers[k]
+			}
+		}
+		incoming.Headers = merged
+	}
+	return incoming
+}
+
+func isPlaceholderRef(v string) bool {
+	return len(v) > 3 && strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")
+}
+
+func rolesEquivalent(a, b models.Role) bool {
+	return a.Slug == b.Slug &&
+		a.Name == b.Name &&
+		a.Description == b.Description &&
+		a.SystemPrompt == b.SystemPrompt &&
+		slices.Equal(a.Capabilities, b.Capabilities) &&
+		slices.Equal(a.RecommendedSkills, b.RecommendedSkills) &&
+		slices.Equal(a.RecommendedMCPs, b.RecommendedMCPs) &&
+		a.DefaultHarness == b.DefaultHarness &&
+		slices.Equal(a.Tags, b.Tags) &&
+		a.Shareable == b.Shareable
+}
+
+func memoriesEquivalent(a, b models.Memory) bool {
+	return a.Slug == b.Slug &&
+		a.Title == b.Title &&
+		a.Content == b.Content &&
+		a.Summary == b.Summary &&
+		a.Kind == b.Kind &&
+		a.Scope == b.Scope &&
+		a.ProjectPath == b.ProjectPath &&
+		a.RoleSlug == b.RoleSlug &&
+		a.AgentID == b.AgentID &&
+		slices.Equal(a.Tags, b.Tags) &&
+		maps.Equal(a.Metadata, b.Metadata) &&
+		a.Importance == b.Importance &&
+		a.Confidence == b.Confidence &&
+		a.Shareable == b.Shareable &&
+		equalTimePtr(a.ExpiresAt, b.ExpiresAt)
+}
+
+func equalTimePtr(a, b *time.Time) bool {
+	aEmpty := a == nil || a.IsZero()
+	bEmpty := b == nil || b.IsZero()
+	if aEmpty && bEmpty {
+		return true
+	}
+	if aEmpty || bEmpty {
+		return false
+	}
+	return a.UTC().Equal(b.UTC())
 }
 
 // PullFromSavedPeer looks up a configured peer by ID or Name, pulls its catalogue,

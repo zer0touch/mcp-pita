@@ -250,6 +250,7 @@
     installations: [],
     peers: [],
     networkInfo: null,
+    meshStatus: null,
     audit: [],
     filters: {
       mcpQuery: "",
@@ -675,6 +676,17 @@
     }
   }
 
+  async function loadMeshStatus(probe) {
+    try {
+      const qs = probe ? "?probe=true&timeout_ms=2000" : "";
+      state.meshStatus = await apiFetch("/api/v1/network/discover" + qs);
+      return state.meshStatus;
+    } catch (_) {
+      state.meshStatus = null;
+      return null;
+    }
+  }
+
   async function loadAudit() {
     try {
       const res = await apiFetch("/api/v1/audit");
@@ -738,7 +750,7 @@
           await Promise.all([loadOrcaDiscovery(), loadMCPs(), loadSkills(), loadHarnesses()]);
           break;
         case "network":
-          await Promise.all([loadNetworkInfo(), loadPeers()]);
+          await Promise.all([loadNetworkInfo(), loadPeers(), loadMeshStatus(false)]);
           break;
         case "playground":
           break;
@@ -4920,6 +4932,8 @@
 
   function renderNetworkView() {
     const info = state.networkInfo || {};
+    const mesh = state.meshStatus || {};
+    const discoveredPeers = unwrapList(mesh.discovered_peers, []);
     const rawUrls = unwrapList(info.share_urls || info.urls || info.addresses || [], []);
     const shareUrls = rawUrls.map(function (u) {
       return typeof u === "string" ? u : (u && u.url ? u.url : "");
@@ -4935,6 +4949,53 @@
         "</div>"
       );
     }).join("");
+
+    const lanWarningHtml = info.lan_warning
+      ? '<section class="finding-card" style="border-color:var(--warn-border, #f59e0b);background:rgba(245,158,11,0.1);padding:14px 16px;border-radius:16px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">' +
+          '<div style="flex:1;min-width:260px;">' +
+            '<div style="font-weight:800;font-size:13.5px;margin-bottom:4px;">LAN Endpoint Reachability Warning</div>' +
+            '<div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;word-break:break-word;">' + escapeHtml(info.lan_warning) + "</div>" +
+          "</div>" +
+          '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-copy-text="' + escapeHtml(info.lan_warning) + '">Copy Details</button>' +
+        "</section>"
+      : "";
+
+    const meshRows = discoveredPeers.map(function (dp) {
+      const counts = "M:" + (dp.mcp_count || 0) + " S:" + (dp.skill_count || 0) + " R:" + (dp.role_count || 0) + " K:" + (dp.memory_count || 0);
+      const syncStatus = dp.last_sync_status || (dp.saved_peer ? "pinned" : "discovered");
+      const syncBadgeCls = syncStatus.toLowerCase().includes("err") || syncStatus.toLowerCase().includes("fail")
+        ? "badge-fail"
+        : (dp.last_sync_at ? "badge-pass" : "badge-subtle");
+
+      return (
+        "<tr>" +
+          "<td>" +
+            "<strong>" + escapeHtml(dp.node_name || dp.ip || dp.node_id) + "</strong>" +
+            (dp.version ? ' <span class="m3-badge badge-subtle">v' + escapeHtml(dp.version) + "</span>" : "") +
+            '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px;">id:' + escapeHtml(dp.node_id || "") + "</div>" +
+          "</td>" +
+          '<td class="mono" style="font-size:12px;">' + escapeHtml(dp.url) + "</td>" +
+          '<td class="mono" style="font-size:12px;">' + escapeHtml(counts) + "</td>" +
+          '<td><span class="m3-badge badge-secondary">' + escapeHtml(dp.discovery_method || "udp-lan") + "</span></td>" +
+          '<td><span class="m3-badge ' + (dp.auth_required ? "badge-warn" : "badge-pass") + '">' + (dp.auth_required ? "Token" : "Open") + "</span></td>" +
+          '<td>' +
+            '<span class="m3-badge ' + syncBadgeCls + '">' + escapeHtml(syncStatus) + "</span>" +
+            '<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">seen ' + escapeHtml(formatTime(dp.last_seen_at)) + "</div>" +
+          "</td>" +
+          '<td style="display:flex;gap:7px;flex-wrap:wrap;">' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-filled" data-pull-discovered="' + escapeHtml(dp.url) + '" data-auth-required="' + (dp.auth_required ? "true" : "false") + '">Sync Now</button>' +
+            (dp.saved_peer
+              ? '<span class="m3-badge badge-pass" style="align-self:center;">Saved</span>'
+              : '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-save-discovered="' + escapeHtml(dp.url) + '" data-discovered-name="' + escapeHtml(dp.node_name || dp.ip || "lan-peer") + '">Save Peer</button>') +
+          "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    const meshEnabled = !!mesh.enabled || !!info.discovery_enabled;
+    const autoSyncEnabled = !!mesh.auto_sync || !!info.auto_sync;
+    const meshPort = mesh.discovery_port || info.discovery_port || 8421;
+    const meshInterval = mesh.sync_interval_sec || info.sync_interval_sec || 60;
 
     const peerRows = state.peers.map(function (p) {
       const statusStr = p.last_status || "never synced";
@@ -4962,8 +5023,33 @@
       '<section class="view-header glass-surface">' +
         '<div>' +
           '<h1 class="view-title">Network &amp; Peer Sync</h1>' +
-          '<p class="view-subtitle">Share redacted MCPs and validated skills across team nodes. Incoming skills are re-scanned locally before import.</p>' +
+          '<p class="view-subtitle">Share redacted MCPs, validated skills, roles, and memories across LAN nodes with zero-config auto-discovery and automatic convergence.</p>' +
         "</div>" +
+      "</section>" +
+
+      lanWarningHtml +
+
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">' +
+          '<div>' +
+            '<h2 style="margin:0;font-size:16px;font-weight:800;">LAN Auto-Discovery &amp; Mesh Sync (' + escapeHtml(discoveredPeers.length) + ")</h2>" +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">' +
+              '<span class="m3-badge ' + (meshEnabled ? "badge-pass" : "badge-subtle") + '">' + (meshEnabled ? "Discovery Active" : "Discovery Off") + "</span>" +
+              '<span class="m3-badge badge-secondary">UDP :' + escapeHtml(meshPort) + (mesh.multicast_group ? " &middot; " + escapeHtml(mesh.multicast_group) : "") + "</span>" +
+              '<span class="m3-badge ' + (mesh.mdns_enabled ? "badge-pass" : "badge-subtle") + '">mDNS ' + (mesh.mdns_enabled ? "On" : "Off") + "</span>" +
+              '<span class="m3-badge ' + (autoSyncEnabled ? "badge-pass" : "badge-subtle") + '">Auto-Sync ' + (autoSyncEnabled ? "On (" + escapeHtml(meshInterval) + "s)" : "Off") + "</span>" +
+              (mesh.node_id ? '<span class="m3-badge badge-subtle mono">node_id:' + escapeHtml(mesh.node_id) + "</span>" : "") +
+              (mesh.last_mesh_sync_at ? '<span class="m3-badge badge-subtle">Last mesh sync: ' + escapeHtml(formatTime(mesh.last_mesh_sync_at)) + "</span>" : "") +
+            "</div>" +
+          "</div>" +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button type="button" class="m3-btn m3-btn-tonal" id="scan-lan-btn">Scan LAN Now</button>' +
+            '<button type="button" class="m3-btn m3-btn-filled" id="sync-mesh-btn">Sync All LAN Peers</button>' +
+          "</div>" +
+        "</div>" +
+        (discoveredPeers.length
+          ? '<div class="table-wrap"><table class="m3-table"><thead><tr><th>Node</th><th>Share URL</th><th>Catalogue</th><th>Protocol</th><th>Auth</th><th>Status</th><th>Actions</th></tr></thead><tbody>' + meshRows + "</tbody></table></div>"
+          : '<p style="margin:0;color:var(--text-secondary);font-size:13px;">No other MCP PITA hosts detected on the LAN yet. Start <code class="mono">mcp-pita serve</code> on another machine on the same network or click <strong>Scan LAN Now</strong>.</p>') +
       "</section>" +
 
       '<section class="split-2">' +
@@ -5038,6 +5124,85 @@
     document.querySelectorAll("[data-copy-text]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         copyText(btn.getAttribute("data-copy-text"), "share info");
+      });
+    });
+
+    const scanLanBtn = document.getElementById("scan-lan-btn");
+    if (scanLanBtn) {
+      scanLanBtn.addEventListener("click", async function () {
+        scanLanBtn.disabled = true;
+        try {
+          const res = await loadMeshStatus(true);
+          const count = res && Array.isArray(res.discovered_peers) ? res.discovered_peers.length : 0;
+          showToast("LAN scan complete: " + count + " host(s) found", count > 0 ? "pass" : "info");
+          renderActiveView();
+        } catch (err) {
+          showToast(err.message, "fail");
+          scanLanBtn.disabled = false;
+        }
+      });
+    }
+
+    const syncMeshBtn = document.getElementById("sync-mesh-btn");
+    if (syncMeshBtn) {
+      syncMeshBtn.addEventListener("click", async function () {
+        syncMeshBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/network/mesh/sync", { method: "POST", body: {} });
+          const results = Array.isArray(res.results) ? res.results : [];
+          showToast(
+            "Mesh sync: " + (res.synced_peers || 0) + " synced, " + (res.failed_peers || 0) + " failed",
+            res.failed_peers ? "warn" : "pass"
+          );
+          if (results.length === 1) {
+            openSyncResultModal(results[0]);
+          }
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message, "fail");
+          syncMeshBtn.disabled = false;
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-pull-discovered]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const peerUrl = btn.getAttribute("data-pull-discovered");
+        const quickTokenEl = document.getElementById("quick-pull-token");
+        const token = quickTokenEl ? quickTokenEl.value.trim() : "";
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/network/pull", {
+            method: "POST",
+            body: { url: peerUrl, api_token: token }
+          });
+          openSyncResultModal(res);
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message, "fail");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-save-discovered]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const peerUrl = btn.getAttribute("data-save-discovered");
+        const peerName = btn.getAttribute("data-discovered-name") || peerUrl;
+        const quickTokenEl = document.getElementById("quick-pull-token");
+        const token = quickTokenEl ? quickTokenEl.value.trim() : "";
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/v1/peers", {
+            method: "POST",
+            body: { name: peerName, url: peerUrl, api_token: token, auto_sync: true }
+          });
+          showToast('Saved "' + peerName + '" with auto-sync enabled', "pass");
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message, "fail");
+          btn.disabled = false;
+        }
       });
     });
 

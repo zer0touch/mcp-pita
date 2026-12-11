@@ -21,6 +21,7 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/network"
 	"github.com/zer0touch/mcp-pita/internal/orca"
 	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
@@ -32,19 +33,22 @@ const maxAPIRequestBytes = 8 << 20 // 8 MiB
 
 // Config configures an HTTP Server instance.
 type Config struct {
-	Store        *store.Store
-	Registry     *harness.Registry
-	MCPServer    *mcpserver.Server
-	UIHandler    http.Handler
-	Embedder     embeddings.Embedder   // defaults to LocalEmbedder when nil in New
-	AgentScanner *agentscan.Scanner    // defaults to agentscan.NewScanner("", "", 0) when nil in New
-	Orca         *orca.Client          // defaults to orca.NewClient(cfg.Registry.Env()) when nil in New
-	Importer     *skillimport.Importer // defaults to skillimport.NewImporter(...) when nil in New
-	Version      string
-	NodeName     string
-	BindAddr     string
-	ShareToken   string // if non-empty, protects /share/v1/* with Bearer token
-	ProjectDir   string // default project directory
+	Store           *store.Store
+	Registry        *harness.Registry
+	MCPServer       *mcpserver.Server
+	UIHandler       http.Handler
+	Embedder        embeddings.Embedder   // defaults to LocalEmbedder when nil in New
+	AgentScanner    *agentscan.Scanner    // defaults to agentscan.NewScanner("", "", 0) when nil in New
+	Orca            *orca.Client          // defaults to orca.NewClient(cfg.Registry.Env()) when nil in New
+	Importer        *skillimport.Importer // defaults to skillimport.NewImporter(...) when nil in New
+	Version         string
+	NodeName        string
+	BindAddr        string
+	ShareToken      string // if non-empty, protects /share/v1/* with Bearer token
+	ProjectDir      string // default project directory
+	Discovery       *network.DiscoveryService
+	AutoSync        *network.AutoSyncManager
+	LANReachability func() (checked bool, reachable bool, warning string)
 }
 
 // Server serves the management REST API, peer sharing API, MCP endpoint, and Web UI.
@@ -87,6 +91,8 @@ func New(cfg Config) *Server {
 			AgentScanner:      cfg.AgentScanner,
 			Orca:              cfg.Orca,
 			Importer:          cfg.Importer,
+			Discovery:         cfg.Discovery,
+			AutoSync:          cfg.AutoSync,
 			Version:           cfg.Version,
 			DefaultProjectDir: cfg.ProjectDir,
 		})
@@ -195,6 +201,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/peers/{id}/sync", s.handleSyncPeer)
 	mux.HandleFunc("POST /api/v1/network/pull", s.handleNetworkPull)
 	mux.HandleFunc("GET /api/v1/network/info", s.handleNetworkInfo)
+	mux.HandleFunc("GET /api/v1/network/discover", s.handleNetworkDiscover)
+	mux.HandleFunc("POST /api/v1/network/mesh/sync", s.handleNetworkMeshSync)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

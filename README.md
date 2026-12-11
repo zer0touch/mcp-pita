@@ -18,7 +18,7 @@
 ![CGO + Native Ghostty & SurrealDB v3](https://img.shields.io/badge/CGO-Native%20Ghostty%20%26%20SurrealDB%20v3-059669?style=flat-square)
 ![384-dim Vector Embeddings](https://img.shields.io/badge/Embeddings-384--dim%20Vector%20Search-4F46E5?style=flat-square)
 ![13 Agent Harnesses](https://img.shields.io/badge/Agent%20Harnesses-13%20Supported-0891B2?style=flat-square)
-![19 MCP Tools](https://img.shields.io/badge/MCP-19%20Tools%20%26%207%20Resources-7C3AED?style=flat-square)
+![20 MCP Tools](https://img.shields.io/badge/MCP-20%20Tools%20%26%207%20Resources-7C3AED?style=flat-square)
 ![MIT License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)
 
 </div>
@@ -46,8 +46,8 @@ Every AI coding agent stores Model Context Protocol (MCP) servers, reusable Skil
 - **Automatic Dual Skill Scanning (Static + Ghostty PTY Agent Harness)**: Pairs **30 static skill rules** (+ **32 MCP rules**) with sandboxed behavioral reviews run by locally installed coding agent CLIs (`agy`, `claude`, `codex`, `opencode`, `cursor-agent`, or `MCP_PITA_AGENT_SCANNER_CMD`) inside an isolated temp directory and embedded **`libghostty-vt`** `120x40` PTY—featuring nonce-isolated `<untrusted_skill_payload>` anti-prompt-injection framing and styled Ghostty HTML transcript capture.
 - **Semantic Vector Discovery & Blank-Agent Bootstrap**: Pure-Go `local` 384-dim embedder (`mcp-pita-hash-384-v1`) plus pluggable `ollama`, `openai`, and `gemini` providers power `mcp-pita discover`, `mcp-pita bootstrap`, `POST /api/v1/discover`, and `POST /api/v1/bootstrap`.
 - **13 Frontier Coding Harnesses (Including Orca) & Workspace Provisioning**: Non-destructive JSON/JSONC/TOML config merging, atomic directory swaps for skills, global & project auto-detection, reverse scanning (`harness scan --import`), plus **Orca** project/workspace discovery (`CLI` + `~/orca` filesystem merge) and multi-harness provisioning via `mcp-pita orca discover|projects|workspaces|configure`.
-- **LAN Peer Sync with Local Re-Embedding**: Share redacted MCPs, validated Skills, Roles, and non-expired Memories over `/share/v1/*` with Bearer auth (`--token`), mandatory consumer-side `SHA-256` verification, zero-trust local re-scanning, and automatic local re-embedding.
-- **Built-In 19-Tool / 7-Resource MCP Server**: Expose semantic discovery, memory storage/search/graph linking, role lookup, context bootstrapping, validated skills/MCPs, pre-scans, safe external skill importing, Orca workspace discovery (`pita://orca/workspaces`), and gated deployment (`--allow-install`: `install_catalogue_item` + `configure_orca_workspace`) over Streamable HTTP (`POST /mcp`), SSE (`GET /mcp/sse`), or `mcp-pita mcp-stdio`.
+- **LAN Auto-Discovery & Multi-Host Mesh Sync**: Hosts automatically discover peers on the same subnet via pure-Go UDP multicast/broadcast (`239.255.74.82:8421`) and mDNS (`_mcp-pita._tcp.local.`), run conflict-safe multi-host convergence (`--auto-sync`) over `/share/v1/*` with Bearer auth (`--token` / `--mesh-token`), enforce consumer-side `SHA-256` + zero-trust local re-scanning, redact MCP secrets, and re-embed imported items locally.
+- **Built-In 20-Tool / 7-Resource MCP Server**: Expose semantic discovery, memory storage/search/graph linking, role lookup, context bootstrapping, validated skills/MCPs, pre-scans, safe external skill importing, Orca workspace discovery (`pita://orca/workspaces`), LAN peer discovery (`discover_lan_peers`), and gated deployment (`--allow-install`: `install_catalogue_item` + `configure_orca_workspace`) over Streamable HTTP (`POST /mcp`), SSE (`GET /mcp/sse`), or `mcp-pita mcp-stdio`.
 - **9-View Glassmorphic Material Design 3 Web UI**: Embedded zero-build SPA with Dark/Light themes, live `libghostty` / Agent Scanner status badge, **"Import from GitHub / npx"** dialog with XSS-safe **Ghostty HTML Transcript Viewer**, **Roles** manager, **Memory & Context Hub**, and dedicated **Orca Workspaces** view.
 
 ---
@@ -65,7 +65,7 @@ flowchart LR
 
     subgraph Servers["Protocol and HTTP Layer"]
         REST["HTTP Server<br/>(REST API and Share Endpoints)"]
-        MCPSRV["MCP JSON-RPC 2.0 Server<br/>(19 Tools and 7 Resources)"]
+        MCPSRV["MCP JSON-RPC 2.0 Server<br/>(20 Tools and 7 Resources)"]
     end
 
     subgraph Core["Core Services"]
@@ -76,7 +76,7 @@ flowchart LR
         IMP["Zero-RCE Skill Importer<br/>(GitHub, skills.sh, npx)"]
         ORCA["Orca Discovery and Config<br/>(CLI and ~/orca Merge)"]
         REG["13-Harness Registry and Atomic I/O"]
-        SYNC["Zero-Trust Peer Sync"]
+        SYNC["LAN Discovery and Mesh Auto-Sync<br/>(UDP, mDNS, Zero-Trust Pull)"]
     end
 
     subgraph Targets["Persistence, Native Libs and Harnesses"]
@@ -222,8 +222,10 @@ mcp-pita bootstrap --project . --task "Review Go backend PR" --role backend-go
 # 8. Launch the 9-view Glassmorphic Web UI (opens http://127.0.0.1:8420)
 mcp-pita ui
 
-# 9. Or serve on LAN/Tailscale with Bearer auth & pull from a teammate (with local re-embedding)
+# 9. Or serve on LAN (auto-discovers peers + auto-syncs catalogues across hosts!)
+# Supports `--addr 192.168.1.42`, `--addr 192.168.1.42:8420`, `--addr :8420`, or `--host ... --port ...`
 mcp-pita serve --addr :8420 --token team-shared-secret --allow-install
+mcp-pita sync discover --timeout 3s
 mcp-pita sync pull http://192.168.1.42:8420 --token team-shared-secret
 ```
 
@@ -408,17 +410,20 @@ mcp-pita sync peer add <name> <url> [--token <bearer-token>] [--auto]
 mcp-pita sync peer list
 mcp-pita sync peer remove <name-or-id>
 mcp-pita sync pull [<peer-name-or-url>] [--token <bearer-token>]   # pulls all saved peers when omitted
+mcp-pita sync discover [--timeout 3s] [--discover-port 8421] [--no-mdns] [--add] [--pull] [--token <bearer>]
 ```
 
 ### `serve`, `ui`, `mcp-stdio`, `version` & `help`
 
 ```text
-mcp-pita serve [--addr :8420] [--token <bearer>] [--allow-install] [--node-name <name>]
-mcp-pita ui [--addr 127.0.0.1:8420] [--no-open] [--allow-install] [--token <bearer>] [--node-name <name>]
+mcp-pita serve [--addr :8420|ip[:port]] [--host <ip>] [--port <port>] [--token <bearer>] [--mesh-token <bearer>] [--allow-install] [--node-name <name>] [--discover|--no-discover] [--discover-port 8421] [--no-mdns] [--auto-sync|--no-auto-sync] [--sync-interval 60s]
+mcp-pita ui [--addr 127.0.0.1:8420|ip[:port]] [--host <ip>] [--port <port>] [--no-open] [--allow-install] [--token <bearer>] [--mesh-token <bearer>] [--node-name <name>] [--discover] [--discover-port 8421] [--no-mdns] [--auto-sync] [--sync-interval 60s]
 mcp-pita mcp-stdio [--allow-install] [--project <dir>]
 mcp-pita version
 mcp-pita help [<command>]
 ```
+
+> **Binding & Firewall Notes**: `--addr` accepts bare IPs (`--addr 192.168.1.42`, defaulting to port `8420`), explicit ports (`192.168.1.42:8420`), wildcards (`:8420`, `0.0.0.0:8420`), or URLs (`http://192.168.1.42:8420`), and works before or after `serve`/`ui` (or via `MCP_PITA_ADDR`). On macOS with the Application Firewall enabled, `make build` ad-hoc codesigns binaries as `com.zer0touch.mcp-pita` and `serve` probes non-loopback LAN bindings at startup to emit actionable `socketfilterfw` remediation commands if inbound LAN traffic is blocked.
 
 ---
 
@@ -480,7 +485,7 @@ Run `mcp-pita ui` (or `mcp-pita serve`) to launch the embedded single-page appli
 5. **Memory Hub (`memories`)**: Two-tab workspace uniting **Semantic Discovery** (`POST /api/v1/discover` with similarity score pills) and **Memory Recall** (`POST /api/v1/memories/search`, Kind/Scope chips, Add/Edit modal) with **Blank-Agent Context Bootstrapper** (`POST /api/v1/bootstrap`, copyable Markdown/JSON) and **SurrealDB Graph Relations** (`GET/POST/DELETE /api/v1/relations`).
 6. **Harnesses (`harnesses`)**: Status cards for all 13 agents (including **Orca**), global/project path diagnostics, one-click **Scan & Import**, and tracked installation uninstalls.
 7. **Orca Workspaces (`orca`)**: Live **Orca Runtime** status (`Orca CLI` `Available`/`Filesystem Only`, `Discovery Mode`, `Projects`, `Workspaces`, `Host MCPs`, `Installed Skills`), project filter + `Local Only` / `Include Archived` switches, clickable project cards, workspace cards (`CreatedWithAgent`, `DetectedHarnesses`, `ConfiguredMCPs`, `InstalledSkills`, local vs remote SSH badges), and **"Configure Workspace"** modal (`POST /api/v1/orca/workspaces/configure`) targeting `orca`, the workspace agent, and detected harnesses.
-8. **Network (`network`)**: Local node share URLs, peer management, quick URL pull, and zero-trust sync report modal (including synced roles/memories and rejected skills).
+8. **Network (`network`)**: LAN auto-discovery panel (`Scan LAN Now`, `Sync All LAN Peers`, live mDNS/UDP mesh badges, discovered hosts table with one-click `Sync Now` & `Save Peer`), OS firewall reachability alert banner, local node share URLs, peer management, quick URL pull, and zero-trust sync report modal (including synced roles/memories and rejected skills).
 9. **Playground (`playground`)**: Interactive JSON-RPC 2.0 tester against `POST /mcp` with presets (`discover_capabilities`, `bootstrap_agent_context`, `search_roles`, `memory_store`, `memory_search`, `memory_link`, `import_skill_from_source`, `discover_orca_workspaces`, `configure_orca_workspace`, etc.) plus ready-to-copy HTTP and `mcp-stdio` configs (including `orca`).
 
 ---

@@ -466,6 +466,36 @@ func (f *formatter) printSyncResult(res models.SyncResult) {
 	}
 }
 
+func (f *formatter) printDiscoveredPeers(peers []models.DiscoveredPeer) {
+	if len(peers) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No MCP PITA hosts discovered on the LAN.")
+		return
+	}
+	_, _ = fmt.Fprintf(f.out, "Discovered LAN Hosts (%d):\n", len(peers))
+	rows := make([][]string, 0, len(peers))
+	for _, p := range peers {
+		auth := "open"
+		if p.AuthRequired {
+			auth = "token"
+		}
+		saved := "no"
+		if p.SavedPeer {
+			saved = "yes"
+		}
+		counts := fmt.Sprintf("M:%d S:%d R:%d K:%d", p.MCPCount, p.SkillCount, p.RoleCount, p.MemoryCount)
+		rows = append(rows, []string{
+			p.NodeName,
+			p.URL,
+			counts,
+			p.DiscoveryMethod,
+			auth,
+			saved,
+			p.LastSeenAt.Local().Format("15:04:05"),
+		})
+	}
+	writeTable(f.out, []string{"NODE", "URL", "CATALOGUE", "PROTO", "AUTH", "SAVED", "SEEN"}, rows)
+}
+
 func (f *formatter) printRoleList(roles []models.Role) {
 	if len(roles) == 0 {
 		_, _ = fmt.Fprintln(f.out, "No roles found.")
