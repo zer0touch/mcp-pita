@@ -130,14 +130,19 @@ cd mcp-pita
 # 2. Fetch and compile native static libraries into build/ (libghostty-vt + libsurrealdb_c.a)
 make native-libs
 
-# 3. Build binary to bin/mcp-pita (automatically invokes native-libs with CGO_ENABLED=1)
+# 3. Build host-native binary to bin/mcp-pita (automatically invokes native-libs with CGO_ENABLED=1)
 make build
+
+# 3b. Cross-compile / build macOS Apple Silicon (darwin/arm64), Intel (darwin/amd64), or Universal fat binary
+make build-darwin-arm64       # -> bin/mcp-pita-darwin-arm64 (requires rustup target aarch64-apple-darwin)
+make build-darwin-amd64       # -> bin/mcp-pita-darwin-amd64 (requires rustup target x86_64-apple-darwin)
+make build-darwin-universal   # -> bin/mcp-pita-darwin-universal (arm64 + x86_64 via lipo)
 
 # 4. Install to $GOPATH/bin
 make install
 ```
 
-> **Note (`Makefile` targets)**: `make clean` removes Go binaries (`bin/`, `dist/`, `coverage.out`) while preserving `build/`. Run `make clean-native` only when you want to wipe the compiled Zig/Rust static libraries in `build/`. If invoking `go` manually instead of `make`, set `CGO_ENABLED=1`, `PKG_CONFIG_PATH=$(pwd)/build/ghostty/zig-out/lib/pkgconfig`, and `CGO_LDFLAGS="-L$(pwd)/build/surrealdb.c/target/release [-framework Security]"`.
+> **Note (`Makefile` targets)**: `make clean` removes Go binaries (`bin/`, `dist/`, `coverage.out`) while preserving `build/`. Run `make clean-native` only when you want to wipe the compiled Zig/Rust static libraries in `build/`. On macOS, `Makefile` stages `libsurrealdb_c.a` into `build/surreal-static/` so SurrealDB is statically embedded (no runtime `.dylib` dependency), automatically configures Apple Command Line Tools (`CC`/`SDKROOT`), suppresses duplicate `-lresolv` linker warnings, and installs any missing Rust macOS cross-target via `rustup`. If invoking `go` manually instead of `make`, set `CGO_ENABLED=1`, `PKG_CONFIG_PATH=$(pwd)/build/ghostty/zig-out/lib/pkgconfig`, and `CGO_LDFLAGS="-L$(pwd)/build/surreal-static/host [-framework Security -framework SystemConfiguration -framework IOKit -lobjc]"`.
 
 ---
 

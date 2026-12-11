@@ -135,8 +135,10 @@ MCP PITA v2 compiles with `CGO_ENABLED=1` and links two statically built native 
 
 | Native Library | Source & Toolchain | Build Artifact & Link Flags |
 |---|---|---|
-| **`libghostty-vt`** | `https://github.com/ghostty-org/ghostty.git` pinned at `45b9942a498931ac9cb2bc638f1e0608fce4d6a6`, built with **Zig 0.17.1** (`zig build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast`) | `build/ghostty/zig-out/lib/libghostty-vt.a` & `build/ghostty/zig-out/lib/pkgconfig/libghostty-vt-static.pc` (resolved via `PKG_CONFIG_PATH`) |
-| **`libsurrealdb_c.a`** | `https://github.com/surrealdb/surrealdb.c.git`, built with **Rust / Cargo** (`cargo build --release`) | `build/surrealdb.c/target/release/libsurrealdb_c.a` & `include/surrealdb.h` (linked via `CGO_LDFLAGS`; adds `-framework Security` on macOS) |
+| **`libghostty-vt`** | `https://github.com/ghostty-org/ghostty.git` pinned at `45b9942a498931ac9cb2bc638f1e0608fce4d6a6`, built with **Zig 0.17.1** (`zig build -Demit-lib-vt -Demit-xcframework=false -Doptimize=ReleaseFast`, plus `-Dtarget=aarch64-macos` / `x86_64-macos` for Apple Silicon / Intel targets) | `build/ghostty/zig-out/lib/libghostty-vt.a` (and `build/ghostty-darwin-{arm64,amd64}/lib/libghostty-vt.a`) resolved via `PKG_CONFIG_PATH` |
+| **`libsurrealdb_c.a`** | `https://github.com/surrealdb/surrealdb.c.git`, built with **Rust / Cargo** (`cargo build --release`, plus `--target aarch64-apple-darwin` / `x86_64-apple-darwin` for Apple Silicon / Intel targets) | `build/surreal-static/{host,darwin-arm64,darwin-amd64}/libsurrealdb_c.a` & `build/surrealdb.c/include/surrealdb.h` (linked statically via `CGO_LDFLAGS`, plus `-framework Security -framework SystemConfiguration -framework IOKit -lobjc` on macOS) |
+
+For macOS distribution, `make build-darwin-arm64` produces `bin/mcp-pita-darwin-arm64` (Apple Silicon), `make build-darwin-amd64` produces `bin/mcp-pita-darwin-amd64`, and `make build-darwin-universal` combines both slices via `lipo` into `bin/mcp-pita-darwin-universal`.
 
 ---
 
