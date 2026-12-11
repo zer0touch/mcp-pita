@@ -20,8 +20,12 @@ ifneq ($(wildcard /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk),)
 export SDKROOT := /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
 endif
 export CGO_LDFLAGS := -L$(CURDIR)/build/surrealdb.c/target/release -framework Security
+ifeq ($(shell ld -no_warn_duplicate_libraries 2>&1 | grep -q 'unknown option' && echo no || echo yes),yes)
+GO_LDFLAGS ?= -ldflags='-extldflags=-Wl,-no_warn_duplicate_libraries'
+endif
 else
 export CGO_LDFLAGS := -L$(CURDIR)/build/surrealdb.c/target/release
+GO_LDFLAGS ?=
 endif
 
 .PHONY: all build test test-race vet install clean clean-native lint native-libs native-ghostty native-surreal
@@ -55,19 +59,19 @@ $(SURREAL_LIB):
 
 build: native-libs
 	@mkdir -p $(dir $(BINARY))
-	$(GO) build -o $(BINARY) $(CMD)
+	$(GO) build $(GO_LDFLAGS) -o $(BINARY) $(CMD)
 
 test: native-libs
-	$(GO) test -v ./...
+	$(GO) test $(GO_LDFLAGS) -v ./...
 
 test-race: native-libs
-	$(GO) test -race -v ./...
+	$(GO) test $(GO_LDFLAGS) -race -v ./...
 
 vet: native-libs
 	$(GO) vet ./...
 
 install: native-libs
-	$(GO) install $(CMD)
+	$(GO) install $(GO_LDFLAGS) $(CMD)
 
 # clean removes Go build/test binaries; clean-native removes native C/Rust/Zig artifacts in build/.
 clean:
