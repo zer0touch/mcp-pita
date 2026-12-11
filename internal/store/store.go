@@ -1235,6 +1235,21 @@ func (s *Store) Stats(ctx context.Context) (models.CatalogueStats, error) {
 	if st.ShareableSkills, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE shareable = true GROUP ALL", nil); err != nil {
 		return models.CatalogueStats{}, fmt.Errorf("query shareable skills: %w", err)
 	}
+	if st.TotalPlugins, err = s.queryCount(ctx, "SELECT count() AS total FROM antigravity_plugin GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query total plugins: %w", err)
+	}
+	if st.PassedPlugins, err = s.queryCount(ctx, "SELECT count() AS total FROM antigravity_plugin WHERE validation_status = $s GROUP ALL", map[string]any{"s": string(models.StatusPass)}); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query passed plugins: %w", err)
+	}
+	if st.WarnPlugins, err = s.queryCount(ctx, "SELECT count() AS total FROM antigravity_plugin WHERE validation_status = $s GROUP ALL", map[string]any{"s": string(models.StatusWarn)}); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query warn plugins: %w", err)
+	}
+	if st.FailedPlugins, err = s.queryCount(ctx, "SELECT count() AS total FROM antigravity_plugin WHERE validation_status = $s GROUP ALL", map[string]any{"s": string(models.StatusFail)}); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query failed plugins: %w", err)
+	}
+	if st.ShareablePlugins, err = s.queryCount(ctx, "SELECT count() AS total FROM antigravity_plugin WHERE shareable = true GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query shareable plugins: %w", err)
+	}
 	if st.TotalInstallations, err = s.queryCount(ctx, "SELECT count() AS total FROM installation GROUP ALL", nil); err != nil {
 		return models.CatalogueStats{}, fmt.Errorf("query total installations: %w", err)
 	}
@@ -1251,12 +1266,15 @@ func (s *Store) Stats(ctx context.Context) (models.CatalogueStats, error) {
 		return models.CatalogueStats{}, fmt.Errorf("query total relations: %w", err)
 	}
 
-	var mcpEmb, skillEmb, roleEmb, memEmb int
+	var mcpEmb, skillEmb, pluginEmb, roleEmb, memEmb int
 	if mcpEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM mcp_server WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
 		return models.CatalogueStats{}, fmt.Errorf("query mcp embeddings: %w", err)
 	}
 	if skillEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM skill WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
 		return models.CatalogueStats{}, fmt.Errorf("query skill embeddings: %w", err)
+	}
+	if pluginEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM antigravity_plugin WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
+		return models.CatalogueStats{}, fmt.Errorf("query plugin embeddings: %w", err)
 	}
 	if roleEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM role WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
 		return models.CatalogueStats{}, fmt.Errorf("query role embeddings: %w", err)
@@ -1264,7 +1282,7 @@ func (s *Store) Stats(ctx context.Context) (models.CatalogueStats, error) {
 	if memEmb, err = s.queryCount(ctx, "SELECT count() AS total FROM memory WHERE embedding != NONE OR embedding_alt != NONE GROUP ALL", nil); err != nil {
 		return models.CatalogueStats{}, fmt.Errorf("query memory embeddings: %w", err)
 	}
-	st.IndexedEmbeddings = mcpEmb + skillEmb + roleEmb + memEmb
+	st.IndexedEmbeddings = mcpEmb + skillEmb + pluginEmb + roleEmb + memEmb
 
 	return st, nil
 }

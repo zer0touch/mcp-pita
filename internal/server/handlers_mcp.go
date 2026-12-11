@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/zer0touch/mcp-pita/internal/deps"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/store"
@@ -245,6 +246,18 @@ func (s *Server) handleApplyMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var depInstall *models.DependencyInstallReport
+	if req.InstallDeps {
+		rep := s.depsRunner().InstallMCP(r.Context(), *m, deps.InstallOptions{DryRun: false})
+		depInstall = &rep
+		_ = s.cfg.Store.AppendAudit(
+			r.Context(),
+			"mcp_deps_install",
+			m.Slug,
+			fmt.Sprintf("all_satisfied=%t results=%d", rep.AllSatisfied, len(rep.Results)),
+		)
+	}
+
 	instProjectPath := effectiveInstallProjectPath(scope, projectDir)
 	itemHash := computeMCPHash(*m)
 	results := make([]models.ApplyResult, 0, len(adapters))
@@ -286,9 +299,13 @@ func (s *Server) handleApplyMCP(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("scope=%s targets=%s", scope, strings.Join(appliedIDs, ",")),
 	)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"results": results,
-	})
+	}
+	if depInstall != nil {
+		resp["dep_install"] = depInstall
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRemoveMCP(w http.ResponseWriter, r *http.Request) {

@@ -725,4 +725,29 @@ func TestTextBuilders_TruncationAndEmpty(t *testing.T) {
 	if TextForMemory(models.Memory{}) != "" {
 		t.Fatalf("expected empty TextForMemory for empty struct")
 	}
+	if TextForPlugin(models.AntigravityPlugin{}) != "" {
+		t.Fatalf("expected empty TextForPlugin for empty struct")
+	}
+
+	depText := TextForMCP(models.MCPServer{
+		Slug: "rg-mcp",
+		Dependencies: []models.MCPDependency{
+			{Name: "ripgrep", Package: "BurntSushi.ripgrep.MSVC"},
+		},
+	})
+	if !strings.Contains(depText, "ripgrep") || !strings.Contains(depText, "BurntSushi.ripgrep.MSVC") {
+		t.Fatalf("expected TextForMCP to include dependency metadata, got %q", depText)
+	}
+
+	plugText := TextForPlugin(models.AntigravityPlugin{
+		Slug:             "sec-kit",
+		DisplayName:      "Security Kit",
+		Description:      "Checks repos",
+		SuggestedPrompts: []string{"Audit this repository"},
+		Skills:           []models.Skill{{Slug: "audit", Name: "Audit"}},
+		Rules:            map[string]string{"rules/AGENTS.md": "No credentials in repo."},
+	})
+	if !strings.Contains(plugText, "Security Kit") || !strings.Contains(plugText, "Audit this repository") || !strings.Contains(plugText, "No credentials") {
+		t.Fatalf("unexpected TextForPlugin output: %q", plugText)
+	}
 }

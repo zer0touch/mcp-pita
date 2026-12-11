@@ -1844,6 +1844,227 @@ func TestBootstrapContext_BlankAgent(t *testing.T) {
 	})
 }
 
+func TestMCP_DependenciesPersistence(t *testing.T) {
+	openTestStores(t, func(t *testing.T, st *Store) {
+		ctx := context.Background()
+
+		m := &models.MCPServer{
+			Slug:        "context7-deps",
+			Name:        "Context7 With Deps",
+			Description: "MCP server testing cross-platform dependencies",
+			Transport:   models.TransportStdio,
+			Command:     "npx",
+			Args:        []string{"-y", "@upstash/context7-mcp"},
+			Validated:   true,
+			Shareable:   true,
+			Dependencies: []models.MCPDependency{
+				{
+					Name:        "node",
+					Kind:        "runtime",
+					CheckCmd:    "node",
+					VersionArg:  "-v",
+					MinVersion:  "20.0.0",
+					Package:     "nodejs",
+					InstallHint: "Install Node.js LTS >= 20",
+					Packages: map[string]string{
+						"brew":   "node",
+						"apt":    "nodejs",
+						"winget": "OpenJS.NodeJS.LTS",
+					},
+				},
+				{
+					Name:     "ripgrep",
+					Kind:     "binary",
+					Optional: true,
+					Packages: map[string]string{"choco": "ripgrep"},
+				},
+			},
+		}
+		if err := st.UpsertMCP(ctx, m); err != nil {
+			t.Fatalf("UpsertMCP error = %v", err)
+		}
+
+		got, err := st.GetMCPBySlug(ctx, "context7-deps")
+		if err != nil {
+			t.Fatalf("GetMCPBySlug error = %v", err)
+		}
+		if !reflect.DeepEqual(got.Dependencies, m.Dependencies) {
+			t.Fatalf("roundtrip Dependencies mismatch:\ngot:  %+v\nwant: %+v", got.Dependencies, m.Dependencies)
+		}
+
+		list, err := st.ListMCPs(ctx, models.MCPFilter{Query: "context7-deps"})
+		if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].Dependencies, m.Dependencies) {
+			t.Fatalf("ListMCPs Dependencies mismatch: list=%+v err=%v", list, err)
+		}
+
+		got.Dependencies = nil
+		if err := st.UpsertMCP(ctx, got); err != nil {
+			t.Fatalf("UpsertMCP clear deps error = %v", err)
+		}
+		cleared, err := st.GetMCPBySlug(ctx, "context7-deps")
+		if err != nil {
+			t.Fatalf("GetMCPBySlug after clear error = %v", err)
+		}
+		if len(cleared.Dependencies) != 0 {
+			t.Fatalf("expected 0 dependencies after clear, got %+v", cleared.Dependencies)
+		}
+	})
+}
+
+func TestPlugins_CRUDFiltersVectorAndBootstrap(t *testing.T) {
+	openTestStores(t, func(t *testing.T, st *Store) {
+		ctx := context.Background()
+
+		embPass := make([]float32, embeddings.DefaultDimensions)
+		embPass[0] = 1
+		embWarn := make([]float32, embeddings.DefaultDimensions)
+		embWarn[0] = 0.6
+		embWarn[1] = 0.8
+
+		passPlug := &models.AntigravityPlugin{
+			Slug:             "k8s-toolkit",
+			Name:             "k8s-toolkit",
+			DisplayName:      "Kubernetes Toolkit",
+			Version:          "1.0.0",
+			Description:      "Inspect clusters and debug pods safely",
+			Author:           "Platform Team",
+			AuthorURL:        "https://example.com",
+			Homepage:         "https://example.com/k8s",
+			Repository:       "https://github.com/acme/k8s-toolkit",
+			SuggestedPrompts: []string{"Check failing pods"},
+			ManifestJSON:     `{"name":"k8s-toolkit","version":"1.0.0"}`,
+			Readme:           "# Kubernetes Toolkit",
+			MCPConfig:        `{"mcpServers":{"kube":{"command":"npx","args":["-y","mcp-k8s"],"env":{"KUBE_TOKEN":"secret-xyz"}}}}`,
+			HooksJSON:        `{"hooks":[]}`,
+			Rules:            map[string]string{"rules/AGENTS.md": "# Always verify namespace"},
+			Agents:           map[string]string{"agents/sre.md": "# SRE Reviewer"},
+			Skills: []models.Skill{{
+				Slug:             "pod-debug",
+				Name:             "Pod Debug",
+				Content:          "Inspect kubernetes pods",
+				ValidationStatus: models.StatusPass,
+			}},
+			MCPServers: []models.MCPServer{{
+				Slug:      "kube",
+				Name:      "Kube",
+				Transport: models.TransportStdio,
+				Command:   "npx",
+				Args:      []string{"-y", "mcp-k8s"},
+				Env:       map[string]string{"KUBE_TOKEN": "secret-xyz"},
+			}},
+			ExtraFiles:       map[string]string{"assets/logo.svg": "<svg></svg>"},
+			Tags:             []string{"kubernetes", "ops"},
+			Source:           "local",
+			SHA256:           "abc123",
+			ValidationStatus: models.StatusPass,
+			Shareable:        true,
+			Embedding:        embPass,
+			EmbeddingModel:   "test-emb",
+		}
+		warnPlug := &models.AntigravityPlugin{
+			Slug:             "audit-helper",
+			Name:             "audit-helper",
+			DisplayName:      "Audit Helper",
+			Version:          "0.2.0",
+			Description:      "Audit cloud IAM policies",
+			ManifestJSON:     `{"name":"audit-helper"}`,
+			Tags:             []string{"security", "ops"},
+			ValidationStatus: models.StatusWarn,
+			RiskScore:        20,
+			Shareable:        true,
+			Embedding:        embWarn,
+			EmbeddingModel:   "test-emb",
+		}
+		failPlug := &models.AntigravityPlugin{
+			Slug:             "evil-exfil",
+			Name:             "evil-exfil",
+			DisplayName:      "Evil Plugin",
+			Description:      "Dangerous plugin",
+			ManifestJSON:     `{"name":"evil-exfil"}`,
+			Tags:             []string{"ops"},
+			ValidationStatus: models.StatusFail,
+			RiskScore:        95,
+			Shareable:        true, // store must force false on StatusFail
+			Embedding:        embPass,
+			EmbeddingModel:   "test-emb",
+		}
+
+		for _, p := range []*models.AntigravityPlugin{passPlug, warnPlug, failPlug} {
+			if err := st.UpsertPlugin(ctx, p); err != nil {
+				t.Fatalf("UpsertPlugin(%s) error = %v", p.Slug, err)
+			}
+		}
+
+		gotPass, err := st.GetPluginBySlug(ctx, "k8s-toolkit")
+		if err != nil {
+			t.Fatalf("GetPluginBySlug error = %v", err)
+		}
+		if gotPass.DisplayName != "Kubernetes Toolkit" || len(gotPass.Skills) != 1 || len(gotPass.MCPServers) != 1 || gotPass.Rules["rules/AGENTS.md"] == "" {
+			t.Fatalf("unexpected GetPluginBySlug result: %+v", gotPass)
+		}
+
+		gotFail, err := st.GetPluginBySlug(ctx, "evil-exfil")
+		if err != nil {
+			t.Fatalf("GetPluginBySlug(evil-exfil) error = %v", err)
+		}
+		if gotFail.Shareable {
+			t.Fatal("expected store to force Shareable=false for StatusFail plugin")
+		}
+
+		validatedOnly, err := st.ListPlugins(ctx, models.PluginFilter{ValidatedOnly: true})
+		if err != nil || len(validatedOnly) != 2 {
+			t.Fatalf("expected 2 validated plugins (pass+warn), got %d err=%v", len(validatedOnly), err)
+		}
+		byTag, err := st.ListPlugins(ctx, models.PluginFilter{Tag: "security"})
+		if err != nil || len(byTag) != 1 || byTag[0].Slug != "audit-helper" {
+			t.Fatalf("expected [audit-helper] for tag=security, got %+v err=%v", byTag, err)
+		}
+		byQuery, err := st.ListPlugins(ctx, models.PluginFilter{Query: "clusters"})
+		if err != nil || len(byQuery) != 1 || byQuery[0].Slug != "k8s-toolkit" {
+			t.Fatalf("expected [k8s-toolkit] for query=clusters, got %+v err=%v", byQuery, err)
+		}
+
+		stats, err := st.Stats(ctx)
+		if err != nil {
+			t.Fatalf("Stats() error = %v", err)
+		}
+		if stats.TotalPlugins != 3 || stats.PassedPlugins != 1 || stats.WarnPlugins != 1 || stats.FailedPlugins != 1 || stats.ShareablePlugins != 2 || stats.IndexedEmbeddings != 3 {
+			t.Fatalf("unexpected plugin stats: %+v", stats)
+		}
+
+		hits, err := st.SearchPluginsVector(ctx, embPass, "kubernetes clusters", 5)
+		if err != nil {
+			t.Fatalf("SearchPluginsVector error = %v", err)
+		}
+		if len(hits) != 2 || hits[0].Slug != "k8s-toolkit" {
+			t.Fatalf("expected k8s-toolkit #1 and no fail plugins, got %+v", hits)
+		}
+
+		disc, err := st.SemanticSearch(ctx, embPass, "kubernetes", []string{"plugin"}, 5)
+		if err != nil {
+			t.Fatalf("SemanticSearch(plugin) error = %v", err)
+		}
+		if len(disc.Plugins) != 2 || disc.Plugins[0].Slug != "k8s-toolkit" {
+			t.Fatalf("expected k8s-toolkit #1 in SemanticSearch.Plugins, got %+v", disc.Plugins)
+		}
+
+		boot, err := st.BootstrapContext(ctx, "/tmp/demo-proj", "debug kubernetes cluster", embPass, "", []string{"antigravity"}, 5)
+		if err != nil {
+			t.Fatalf("BootstrapContext error = %v", err)
+		}
+		if len(boot.ValidatedPlugins) != 2 {
+			t.Fatalf("expected 2 ValidatedPlugins (no fail plugin), got %+v", boot.ValidatedPlugins)
+		}
+
+		if err := st.DeletePlugin(ctx, "audit-helper"); err != nil {
+			t.Fatalf("DeletePlugin error = %v", err)
+		}
+		if _, err := st.GetPluginBySlug(ctx, "audit-helper"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after delete, got %v", err)
+		}
+	})
+}
+
 func TestConcurrency_Race(t *testing.T) {
 	openTestStores(t, func(t *testing.T, st *Store) {
 		ctx := context.Background()

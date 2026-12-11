@@ -336,3 +336,37 @@ Beyond deploying MCP servers and skills *to* coding harnesses, MCP PITA v2 can a
 4. **Live Status Surface**: `GET /api/v1/scanner/agents`, `mcp-pita scanner status`, and the Web UI top-bar badge (`libghostty · N CLIs`) expose `ghostty_version` and all detected scanner CLIs.
 
 See [`docs/SECURITY.md`](SECURITY.md) for full Dual Skill Validation rules, `MergeValidation` behavior, and Ghostty transcript capture.
+
+---
+
+## Google Antigravity Plugins (`internal/plugins`)
+
+Alongside `antigravity`'s standard MCP config (`~/.gemini/antigravity/mcp_config.json` / `.agents/mcp_config.json`) and skills directories (`~/.agents/skills` / `.agents/skills`), MCP PITA manages full **Google Antigravity plugin bundles** via [`internal/plugins`](../internal/plugins/deploy.go):
+
+- **Global User Plugins**: `~/.gemini/config/plugins/<slug>/`
+- **Project-Scoped Plugins**: `<project_dir>/.agents/plugins/<slug>/`
+- **Built-In Plugins** *(optional read-only inspection via `--include-builtin`)*: Bundled Antigravity plugins discovered under the user or IDE config root without allowing mutation or deletion.
+
+Each bundle follows Antigravity's directory layout:
+- `plugin.json` (discovery also reads `.antigravity-plugin/plugin.json` or `.gemini-plugin/plugin.json`): Name, `displayName`, semver `version`, description, author, homepage/repository, `suggestedPrompts`
+- `mcp_config.json` (discovery also reads `mcp.json`): Bundled stdio/HTTP/SSE MCP servers (automatically secret-redacted on peer export or read-only MCP tool responses)
+- `skills/<skill>/SKILL.md`: Validated agent skills & auxiliary files
+- `agents/*.md`, `rules/*.md`, and `hooks.json` (`hooks/hooks.json` supported on discovery): Persona agents, instruction rules, and lifecycle hooks scanned statically for dangerous shell pipelines, exfiltration, or obfuscation prior to storage or installation.
+
+---
+
+## Cross-Platform MCP Dependency Mapping & Dynamic Installation (`internal/deps`)
+
+Stdio MCP servers frequently depend on external CLI runtimes (`npx`/`node`, `uvx`/`uv`, `pipx`/`pip`, `docker`, `go`, `cargo`, etc.) or host binaries. [`internal/deps`](../internal/deps/resolver.go) keeps MCP PITA self-contained (zero-CGO pure Go) across **macOS**, **Linux**, and **Windows**:
+
+1. **Automatic & Explicit Dependency Mapping**:
+   - **Auto-Inference**: Inspects `command` and `args` (including wrapper `.cmd` / `.exe` names) for common runtimes (`npx` -> `npm` + `node`, `uvx` -> `uv`, `pipx`, `pnpm`, `bunx`, `docker`, etc.).
+   - **Explicit Overrides**: Stores typed `MCPDependency` rules (`name`, `kind`, `check_cmd`, `min_version`, `package`, `packages` per-manager map, `install_hint`, `optional`) on any `MCPServer`.
+2. **Dynamic Host Probing & Package Manager Resolution**:
+   - Detects `GOOS`, `GOARCH`, default interactive shell (`zsh`/`bash`/`sh` on Unix, `pwsh`/`powershell`/`cmd` on Windows), elevation (`uid==0` / `sudo -n true` on Unix, Administrator membership via Windows shell/SID check), and available package managers:
+     - **macOS (`darwin`)**: `brew` (Homebrew), `port` (MacPorts)
+     - **Linux (`linux`)**: `apt` (`apt-get`), `dnf`, `yum`, `pacman`, `zypper`, `apk`, `nix`
+     - **Windows (`windows`)**: `winget`, `scoop`, `choco` (Chocolatey)
+     - **Cross-Platform Ecosystems**: `npm`, `pnpm`, `bun`, `uv`, `pipx`, `pip`/`pip3`, `go`, `cargo`
+3. **Safe Argv-Only Execution**:
+   - Validates package identifiers strictly against an allowlist regex before building commands (`exec.Command` argv slice—never `/bin/sh -c` or `cmd.exe /c`), supports `--dry-run` preview planning, and verifies satisfaction post-install.

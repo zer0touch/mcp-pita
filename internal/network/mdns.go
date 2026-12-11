@@ -388,9 +388,12 @@ func (s *DiscoveryService) sendMDNSAnnounce(ctx context.Context) {
 		return
 	}
 
-	mcps, skills, roles, memories := 0, 0, 0, 0
+	mcps, skills, roles, memories, pluginsCount := 0, 0, 0, 0, 0
 	if s.cfg.StatsFunc != nil {
 		mcps, skills, roles, memories = s.cfg.StatsFunc(ctx)
+	}
+	if s.cfg.PluginCountFunc != nil {
+		pluginsCount = s.cfg.PluginCountFunc(ctx)
 	}
 
 	var ips []net.IP
@@ -418,6 +421,7 @@ func (s *DiscoveryService) sendMDNSAnnounce(ctx context.Context) {
 			fmt.Sprintf("skills=%d", skills),
 			fmt.Sprintf("roles=%d", roles),
 			fmt.Sprintf("memories=%d", memories),
+			fmt.Sprintf("plugins=%d", pluginsCount),
 		},
 	}
 
@@ -465,6 +469,7 @@ func (s *DiscoveryService) handleMDNSPacket(ctx context.Context, raw []byte, src
 	skills, _ := strconv.Atoi(msg.TXT["skills"])
 	roles, _ := strconv.Atoi(msg.TXT["roles"])
 	memories, _ := strconv.Atoi(msg.TXT["memories"])
+	pluginsCount, _ := strconv.Atoi(msg.TXT["plugins"])
 
 	beacon := lanBeacon{
 		Proto:        DiscoveryProtocol,
@@ -478,6 +483,7 @@ func (s *DiscoveryService) handleMDNSPacket(ctx context.Context, raw []byte, src
 		SkillCount:   skills,
 		RoleCount:    roles,
 		MemoryCount:  memories,
+		PluginCount:  pluginsCount,
 		SentAt:       time.Now().UTC(),
 	}
 	s.upsertDiscoveredPeer(beacon, srcIP, "mdns")

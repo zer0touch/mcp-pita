@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/deps"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
@@ -143,6 +144,19 @@ var knownValueFlags = map[string]bool{
 	"type":           true,
 	"types":          true,
 	"task":           true,
+	"dep":            true,
+	"check-cmd":      true,
+	"version-arg":    true,
+	"min-version":    true,
+	"package":        true,
+	"pkg":            true,
+	"hint":           true,
+	"display-name":   true,
+	"homepage":       true,
+	"repository":     true,
+	"rules-file":     true,
+	"hooks-file":     true,
+	"project-dir":    true,
 }
 
 // Run executes the mcp-pita CLI with the provided arguments and streams,
@@ -197,6 +211,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runMCPCmd(ctx, gopts, rest[1:], fmtr)
 	case "skill":
 		return runSkillCmd(ctx, gopts, rest[1:], fmtr)
+	case "plugin":
+		return runPluginCmd(ctx, gopts, rest[1:], fmtr)
 	case "role":
 		return runRoleCmd(ctx, gopts, rest[1:], fmtr)
 	case "memory":
@@ -409,7 +425,7 @@ func hoistSubcommand(args []string) []string {
 		return args
 	}
 	knownCmds := map[string]bool{
-		"mcp": true, "skill": true, "role": true, "memory": true,
+		"mcp": true, "skill": true, "plugin": true, "role": true, "memory": true,
 		"discover": true, "bootstrap": true, "scanner": true, "harness": true,
 		"orca": true, "sync": true, "serve": true, "ui": true,
 		"mcp-stdio": true, "version": true, "help": true,
@@ -557,6 +573,8 @@ func runMCPCmd(ctx context.Context, opts globalOptions, args []string, f *format
 		return runMCPApply(ctx, opts, args[1:], f, true)
 	case "unapply":
 		return runMCPApply(ctx, opts, args[1:], f, false)
+	case "deps":
+		return runMCPDepsCmd(ctx, opts, args[1:], f)
 	default:
 		_, _ = fmt.Fprintf(f.err, "unknown mcp subcommand %q\n", args[0])
 		printCommandHelp(f.err, "mcp")
@@ -577,6 +595,7 @@ func runMCPAdd(ctx context.Context, opts globalOptions, args []string, f *format
 		envs      stringSliceFlag
 		cwd       string
 		tags      csvSliceFlag
+		depSpecs  stringSliceFlag
 		desc      string
 		descLong  string
 		shareable = true
@@ -592,6 +611,7 @@ func runMCPAdd(ctx context.Context, opts globalOptions, args []string, f *format
 	fs.Var(&envs, "env", "Environment variable K=V (repeatable)")
 	fs.StringVar(&cwd, "cwd", "", "Working directory for stdio command")
 	fs.Var(&tags, "tag", "Tag (repeatable or comma-separated)")
+	fs.Var(&depSpecs, "dep", "Required dependency spec (e.g. node, node:20.0.0, node@brew=node,apt=nodejs)")
 	fs.StringVar(&desc, "desc", "", "Description")
 	fs.StringVar(&descLong, "description", "", "Description")
 	fs.BoolVar(&shareable, "shareable", true, "Shareable with network peers")
@@ -674,20 +694,31 @@ func runMCPAdd(ctx context.Context, opts globalOptions, args []string, f *format
 		return 2
 	}
 
+	var parsedDeps []models.MCPDependency
+	for _, spec := range depSpecs {
+		dep, derr := parseCLIDepSpec(spec)
+		if derr != nil {
+			_, _ = fmt.Fprintf(f.err, "error in --dep: %v\n", derr)
+			return 2
+		}
+		parsedDeps = append(parsedDeps, dep)
+	}
+
 	mcp := models.MCPServer{
-		Slug:        slug,
-		Name:        name,
-		Description: desc,
-		Transport:   tr,
-		Command:     strings.TrimSpace(command),
-		Args:        combinedArgs,
-		URL:         strings.TrimSpace(urlStr),
-		Headers:     headerMap,
-		Env:         envMap,
-		Cwd:         strings.TrimSpace(cwd),
-		Tags:        []string(tags),
-		Source:      "cli",
-		Shareable:   shareable,
+		Slug:         slug,
+		Name:         name,
+		Description:  desc,
+		Transport:    tr,
+		Command:      strings.TrimSpace(command),
+		Args:         combinedArgs,
+		URL:          strings.TrimSpace(urlStr),
+		Headers:      headerMap,
+		Env:          envMap,
+		Cwd:          strings.TrimSpace(cwd),
+		Dependencies: parsedDeps,
+		Tags:         []string(tags),
+		Source:       "cli",
+		Shareable:    shareable,
 	}
 
 	report := validator.ValidateMCP(&mcp)
@@ -847,13 +878,17 @@ func runMCPApply(ctx context.Context, opts globalOptions, args []string, f *form
 	}
 	fs := newSubFlagSet(cmdName, f.err)
 	var (
-		scopeStr   = string(models.ScopeGlobal)
-		harnesses  csvSliceFlag
-		projectDir = opts.ProjectDir
+		scopeStr    = string(models.ScopeGlobal)
+		harnesses   csvSliceFlag
+		projectDir  = opts.ProjectDir
+		installDeps bool
 	)
 	fs.StringVar(&scopeStr, "scope", string(models.ScopeGlobal), "Target scope (global|project)")
 	fs.Var(&harnesses, "harness", "Target harness IDs, 'auto', or 'all'")
 	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory for project scope")
+	if apply {
+		fs.BoolVar(&installDeps, "install-deps", false, "Install missing MCP dependencies before deploying config")
+	}
 
 	if err := fs.Parse(reorderFlags(args)); err != nil {
 		return 2
@@ -898,6 +933,17 @@ func runMCPApply(ctx context.Context, opts globalOptions, args []string, f *form
 			_, _ = fmt.Fprintf(f.err, "error: mcp %q is not validated and cannot be deployed\n", m.Slug)
 			return 1
 		}
+
+		var depRep *models.DependencyInstallReport
+		if installDeps {
+			r := deps.NewDefaultRunner().InstallMCP(ctx, *m, deps.InstallOptions{DryRun: false})
+			depRep = &r
+			_ = st.AppendAudit(ctx, "mcp_deps_install", m.Slug, fmt.Sprintf("all_satisfied=%t results=%d", r.AllSatisfied, len(r.Results)))
+			if !opts.JSON {
+				f.printDepInstallReport(r)
+			}
+		}
+
 		itemHash := computeMCPHash(*m)
 		results := make([]models.ApplyResult, 0, len(adapters))
 		appliedIDs := make([]string, 0, len(adapters))
@@ -930,7 +976,14 @@ func runMCPApply(ctx context.Context, opts globalOptions, args []string, f *form
 		_ = st.AppendAudit(ctx, "mcp_apply", m.Slug, fmt.Sprintf("scope=%s targets=%s", scope, strings.Join(appliedIDs, ",")))
 
 		if opts.JSON {
-			if code := writeJSONOut(f.out, results); code != 0 {
+			var payload any = results
+			if depRep != nil {
+				payload = map[string]any{
+					"results":     results,
+					"dep_install": depRep,
+				}
+			}
+			if code := writeJSONOut(f.out, payload); code != 0 {
 				return code
 			}
 		} else {
@@ -943,6 +996,295 @@ func runMCPApply(ctx context.Context, opts globalOptions, args []string, f *form
 	}
 
 	return executeCLIUnapply(ctx, st, reg, adapters, opts, f, "mcp", slug, scope, projectDir, instProjectPath)
+}
+
+func runMCPDepsCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	if len(args) == 0 {
+		printCommandHelp(f.err, "mcp")
+		return 2
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+	runner := deps.NewDefaultRunner()
+
+	switch sub {
+	case "env":
+		envInfo := runner.DetectEnvironment()
+		if opts.JSON {
+			return writeJSONOut(f.out, envInfo)
+		}
+		f.printHostDepsEnv(envInfo)
+		return 0
+
+	case "check":
+		fs := newSubFlagSet("mcp deps check", f.err)
+		if err := fs.Parse(reorderFlags(rest)); err != nil {
+			return 2
+		}
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintln(f.err, "error: <slug> is required: mcp deps check <slug>")
+			return 2
+		}
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+		m, err := st.GetMCPBySlug(ctx, fs.Arg(0))
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: mcp %q: %v\n", fs.Arg(0), err)
+			return 1
+		}
+		rep := runner.CheckMCP(ctx, *m)
+		if opts.JSON {
+			return writeJSONOut(f.out, rep)
+		}
+		f.printDepCheckReport(rep)
+		return 0
+
+	case "install":
+		fs := newSubFlagSet("mcp deps install", f.err)
+		var (
+			dryRun          bool
+			depNames        csvSliceFlag
+			includeOptional bool
+		)
+		fs.BoolVar(&dryRun, "dry-run", false, "Preview resolved native install commands without executing")
+		fs.Var(&depNames, "dep", "Only install specific dependency name(s)")
+		fs.BoolVar(&includeOptional, "include-optional", false, "Also install optional dependencies")
+		if err := fs.Parse(reorderFlags(rest)); err != nil {
+			return 2
+		}
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintln(f.err, "error: <slug> is required: mcp deps install <slug> [--dry-run]")
+			return 2
+		}
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+		m, err := st.GetMCPBySlug(ctx, fs.Arg(0))
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: mcp %q: %v\n", fs.Arg(0), err)
+			return 1
+		}
+		rep := runner.InstallMCP(ctx, *m, deps.InstallOptions{
+			DryRun:          dryRun,
+			Names:           []string(depNames),
+			IncludeOptional: includeOptional,
+		})
+		if !dryRun {
+			_ = st.AppendAudit(ctx, "mcp_deps_install", m.Slug, fmt.Sprintf("all_satisfied=%t results=%d", rep.AllSatisfied, len(rep.Results)))
+		}
+		if opts.JSON {
+			return writeJSONOut(f.out, rep)
+		}
+		f.printDepInstallReport(rep)
+		if len(rep.Errors) > 0 {
+			return 1
+		}
+		return 0
+
+	case "add":
+		fs := newSubFlagSet("mcp deps add", f.err)
+		var (
+			depName    string
+			kind       string
+			checkCmd   string
+			versionArg string
+			minVer     string
+			pkg        string
+			pkgPairs   stringSliceFlag
+			optional   bool
+			hint       string
+		)
+		fs.StringVar(&depName, "name", "", "Dependency identifier (e.g. node, uv, ripgrep)")
+		fs.StringVar(&kind, "kind", "", "Dependency kind (runtime|binary|npm|uv|pip|go|cargo|system)")
+		fs.StringVar(&checkCmd, "check-cmd", "", "Executable to probe on PATH")
+		fs.StringVar(&versionArg, "version-arg", "", "Version flag e.g. --version")
+		fs.StringVar(&minVer, "min-version", "", "Minimum version hint")
+		fs.StringVar(&pkg, "package", "", "Default package identifier")
+		fs.Var(&pkgPairs, "pkg", "Per-manager override mgr=pkg (e.g. brew=node, apt=nodejs, winget=OpenJS.NodeJS.LTS)")
+		fs.BoolVar(&optional, "optional", false, "Mark dependency optional")
+		fs.StringVar(&hint, "hint", "", "Manual install guidance")
+		if err := fs.Parse(reorderFlags(rest)); err != nil {
+			return 2
+		}
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintln(f.err, "error: <slug> is required: mcp deps add <slug> --name <dep>")
+			return 2
+		}
+		if strings.TrimSpace(depName) == "" {
+			if fs.NArg() >= 2 {
+				depName = fs.Arg(1)
+			} else {
+				_, _ = fmt.Fprintln(f.err, "error: --name <dep> is required")
+				return 2
+			}
+		}
+		pkgMap, err := parseKVPairs(pkgPairs, false)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error in --pkg: %v\n", err)
+			return 2
+		}
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+		m, err := st.GetMCPBySlug(ctx, fs.Arg(0))
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: mcp %q: %v\n", fs.Arg(0), err)
+			return 1
+		}
+		newDep := models.MCPDependency{
+			Name:        strings.TrimSpace(depName),
+			Kind:        strings.TrimSpace(kind),
+			CheckCmd:    strings.TrimSpace(checkCmd),
+			VersionArg:  strings.TrimSpace(versionArg),
+			MinVersion:  strings.TrimSpace(minVer),
+			Package:     strings.TrimSpace(pkg),
+			Optional:    optional,
+			Packages:    pkgMap,
+			InstallHint: strings.TrimSpace(hint),
+		}
+		normKey := deps.NormalizeDependencyKey(newDep.Name)
+		replaced := false
+		for i, cur := range m.Dependencies {
+			if deps.NormalizeDependencyKey(cur.Name) == normKey {
+				m.Dependencies[i] = newDep
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			m.Dependencies = append(m.Dependencies, newDep)
+		}
+		validator.ValidateMCP(m)
+		if !m.Validated {
+			m.Shareable = false
+		}
+		if emb, embErr := buildEmbedder(opts); embErr == nil {
+			if vec, vErr := emb.Embed(ctx, embeddings.TextForMCP(*m)); vErr == nil {
+				m.Embedding = vec
+				m.EmbeddingModel = emb.Model()
+			}
+		}
+		if err := st.UpsertMCP(ctx, m); err != nil {
+			_, _ = fmt.Fprintf(f.err, "error saving mcp %q: %v\n", m.Slug, err)
+			return 1
+		}
+		_ = st.AppendAudit(ctx, "mcp_deps_add", m.Slug, fmt.Sprintf("dep=%s validated=%t", newDep.Name, m.Validated))
+		if opts.JSON {
+			return writeJSONOut(f.out, m)
+		}
+		_, _ = fmt.Fprintf(f.out, "Updated dependencies on %q (%d mapped, validated=%t).\n", m.Slug, len(m.Dependencies), m.Validated)
+		return 0
+
+	case "remove":
+		fs := newSubFlagSet("mcp deps remove", f.err)
+		if err := fs.Parse(reorderFlags(rest)); err != nil {
+			return 2
+		}
+		if fs.NArg() < 2 {
+			_, _ = fmt.Fprintln(f.err, "error: usage: mcp deps remove <slug> <dep-name>")
+			return 2
+		}
+		st, err := openStore(opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+			return 1
+		}
+		defer st.Close()
+		m, err := st.GetMCPBySlug(ctx, fs.Arg(0))
+		if err != nil {
+			_, _ = fmt.Fprintf(f.err, "error: mcp %q: %v\n", fs.Arg(0), err)
+			return 1
+		}
+		targetKey := deps.NormalizeDependencyKey(fs.Arg(1))
+		kept := make([]models.MCPDependency, 0, len(m.Dependencies))
+		removed := false
+		for _, cur := range m.Dependencies {
+			if deps.NormalizeDependencyKey(cur.Name) == targetKey || strings.EqualFold(cur.Name, fs.Arg(1)) {
+				removed = true
+				continue
+			}
+			kept = append(kept, cur)
+		}
+		if !removed {
+			_, _ = fmt.Fprintf(f.err, "error: dependency %q not found on %q\n", fs.Arg(1), m.Slug)
+			return 1
+		}
+		m.Dependencies = kept
+		validator.ValidateMCP(m)
+		if !m.Validated {
+			m.Shareable = false
+		}
+		if emb, embErr := buildEmbedder(opts); embErr == nil {
+			if vec, vErr := emb.Embed(ctx, embeddings.TextForMCP(*m)); vErr == nil {
+				m.Embedding = vec
+				m.EmbeddingModel = emb.Model()
+			}
+		}
+		if err := st.UpsertMCP(ctx, m); err != nil {
+			_, _ = fmt.Fprintf(f.err, "error saving mcp %q: %v\n", m.Slug, err)
+			return 1
+		}
+		_ = st.AppendAudit(ctx, "mcp_deps_remove", m.Slug, "dep="+fs.Arg(1))
+		if opts.JSON {
+			return writeJSONOut(f.out, m)
+		}
+		_, _ = fmt.Fprintf(f.out, "Removed dependency %q from %q.\n", fs.Arg(1), m.Slug)
+		return 0
+
+	default:
+		_, _ = fmt.Fprintf(f.err, "unknown mcp deps subcommand %q (expected env|check|install|add|remove)\n", sub)
+		return 2
+	}
+}
+
+func parseCLIDepSpec(raw string) (models.MCPDependency, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return models.MCPDependency{}, errors.New("dependency spec cannot be empty")
+	}
+	var head, pkgPart string
+	if idx := strings.Index(trimmed, "@"); idx >= 0 {
+		head = strings.TrimSpace(trimmed[:idx])
+		pkgPart = strings.TrimSpace(trimmed[idx+1:])
+	} else {
+		head = trimmed
+	}
+	var name, minVer string
+	if idx := strings.Index(head, ":"); idx >= 0 {
+		name = strings.TrimSpace(head[:idx])
+		minVer = strings.TrimSpace(head[idx+1:])
+	} else {
+		name = head
+	}
+	if name == "" {
+		return models.MCPDependency{}, fmt.Errorf("invalid dependency spec %q: missing name", raw)
+	}
+	dep := models.MCPDependency{
+		Name:       name,
+		MinVersion: minVer,
+	}
+	if pkgPart != "" {
+		pkgs := make(map[string]string)
+		for _, pair := range strings.Split(pkgPart, ",") {
+			kv := strings.SplitN(strings.TrimSpace(pair), "=", 2)
+			if len(kv) != 2 || strings.TrimSpace(kv[0]) == "" || strings.TrimSpace(kv[1]) == "" {
+				return models.MCPDependency{}, fmt.Errorf("invalid package override %q in --dep (expected mgr=pkg)", pair)
+			}
+			pkgs[strings.ToLower(strings.TrimSpace(kv[0]))] = strings.TrimSpace(kv[1])
+		}
+		dep.Packages = pkgs
+	}
+	return dep, nil
 }
 
 func executeCLIUnapply(
@@ -2190,11 +2532,13 @@ func runSyncShareAllCmd(ctx context.Context, opts globalOptions, args []string, 
 	var (
 		noMCPs          bool
 		noSkills        bool
+		noPlugins       bool
 		noRoles         bool
 		includeMemories bool
 	)
 	fs.BoolVar(&noMCPs, "no-mcps", false, "Do not mark validated MCP servers as shareable")
 	fs.BoolVar(&noSkills, "no-skills", false, "Do not mark passed/warn skills as shareable")
+	fs.BoolVar(&noPlugins, "no-plugins", false, "Do not mark passed/warn Antigravity plugins as shareable")
 	fs.BoolVar(&noRoles, "no-roles", false, "Do not mark roles as shareable")
 	fs.BoolVar(&includeMemories, "memories", false, "Also mark non-expired memories as shareable")
 	if err := fs.Parse(reorderFlags(args)); err != nil {
@@ -2210,13 +2554,14 @@ func runSyncShareAllCmd(ctx context.Context, opts globalOptions, args []string, 
 
 	includeMCPs := !noMCPs
 	includeSkills := !noSkills
+	includePlugins := !noPlugins
 	includeRoles := !noRoles
 
 	var (
-		mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated int
-		mcpsSkipped, skillsSkipped, memoriesSkipped               int
-		shareableMCPs, shareableSkills                            int
-		shareableRoles, shareableMemories                         int
+		mcpsUpdated, skillsUpdated, pluginsUpdated, rolesUpdated, memoriesUpdated int
+		mcpsSkipped, skillsSkipped, pluginsSkipped, memoriesSkipped               int
+		shareableMCPs, shareableSkills, shareablePlugins                          int
+		shareableRoles, shareableMemories                                         int
 	)
 
 	allMCPs, err := st.ListMCPs(ctx, models.MCPFilter{})
@@ -2266,6 +2611,30 @@ func runSyncShareAllCmd(ctx context.Context, opts globalOptions, args []string, 
 		}
 	}
 
+	allPlugins, err := st.ListPlugins(ctx, models.PluginFilter{})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing plugins: %v\n", err)
+		return 1
+	}
+	for _, plug := range allPlugins {
+		safe := plug.ValidationStatus == models.StatusPass || plug.ValidationStatus == models.StatusWarn
+		if !safe {
+			pluginsSkipped++
+			continue
+		}
+		if includePlugins && !plug.Shareable {
+			plug.Shareable = true
+			if err := st.UpsertPlugin(ctx, &plug); err != nil {
+				_, _ = fmt.Fprintf(f.err, "error sharing plugin %q: %v\n", plug.Slug, err)
+				return 1
+			}
+			pluginsUpdated++
+		}
+		if plug.Shareable {
+			shareablePlugins++
+		}
+	}
+
 	allRoles, err := st.ListRoles(ctx, models.RoleFilter{})
 	if err != nil {
 		_, _ = fmt.Fprintf(f.err, "error listing roles: %v\n", err)
@@ -2310,13 +2679,13 @@ func runSyncShareAllCmd(ctx context.Context, opts globalOptions, args []string, 
 		}
 	}
 
-	totalUpdated := mcpsUpdated + skillsUpdated + rolesUpdated + memoriesUpdated
+	totalUpdated := mcpsUpdated + skillsUpdated + pluginsUpdated + rolesUpdated + memoriesUpdated
 	if totalUpdated > 0 {
 		_ = st.AppendAudit(
 			ctx,
 			"network_share_all",
 			"catalogue",
-			fmt.Sprintf("mcps=%d skills=%d roles=%d memories=%d", mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated),
+			fmt.Sprintf("mcps=%d skills=%d plugins=%d roles=%d memories=%d", mcpsUpdated, skillsUpdated, pluginsUpdated, rolesUpdated, memoriesUpdated),
 		)
 	}
 
@@ -2324,25 +2693,28 @@ func runSyncShareAllCmd(ctx context.Context, opts globalOptions, args []string, 
 		return writeJSONOut(f.out, map[string]any{
 			"mcps_updated":       mcpsUpdated,
 			"skills_updated":     skillsUpdated,
+			"plugins_updated":    pluginsUpdated,
 			"roles_updated":      rolesUpdated,
 			"memories_updated":   memoriesUpdated,
 			"total_updated":      totalUpdated,
 			"mcps_skipped":       mcpsSkipped,
 			"skills_skipped":     skillsSkipped,
+			"plugins_skipped":    pluginsSkipped,
 			"memories_skipped":   memoriesSkipped,
 			"shareable_mcps":     shareableMCPs,
 			"shareable_skills":   shareableSkills,
+			"shareable_plugins":  shareablePlugins,
 			"shareable_roles":    shareableRoles,
 			"shareable_memories": shareableMemories,
 		})
 	}
 
-	_, _ = fmt.Fprintf(f.out, "Marked shareable: %d MCP(s), %d skill(s), %d role(s), %d memory/ies (total updated: %d).\n",
-		mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated, totalUpdated)
-	_, _ = fmt.Fprintf(f.out, "Total shareable now: MCPs=%d Skills=%d Roles=%d Memories=%d\n",
-		shareableMCPs, shareableSkills, shareableRoles, shareableMemories)
-	if mcpsSkipped > 0 || skillsSkipped > 0 {
-		_, _ = fmt.Fprintf(f.out, "Kept private (unvalidated/blocked): %d MCP(s), %d skill(s).\n", mcpsSkipped, skillsSkipped)
+	_, _ = fmt.Fprintf(f.out, "Marked shareable: %d MCP(s), %d skill(s), %d plugin(s), %d role(s), %d memory/ies (total updated: %d).\n",
+		mcpsUpdated, skillsUpdated, pluginsUpdated, rolesUpdated, memoriesUpdated, totalUpdated)
+	_, _ = fmt.Fprintf(f.out, "Total shareable now: MCPs=%d Skills=%d Plugins=%d Roles=%d Memories=%d\n",
+		shareableMCPs, shareableSkills, shareablePlugins, shareableRoles, shareableMemories)
+	if mcpsSkipped > 0 || skillsSkipped > 0 || pluginsSkipped > 0 {
+		_, _ = fmt.Fprintf(f.out, "Kept private (unvalidated/blocked): %d MCP(s), %d skill(s), %d plugin(s).\n", mcpsSkipped, skillsSkipped, pluginsSkipped)
 	}
 	return 0
 }
@@ -2514,6 +2886,21 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 					}
 				}
 				return validMCPs, safeSkills, shareRoles, shareMems
+			},
+			PluginCountFunc: func(sCtx context.Context) int {
+				qCtx, cancel := context.WithTimeout(sCtx, 2*time.Second)
+				defer cancel()
+				plugs, pErr := st.ListPlugins(qCtx, models.PluginFilter{ValidatedOnly: true, ShareableOnly: true})
+				if pErr != nil {
+					return 0
+				}
+				cnt := 0
+				for _, p := range plugs {
+					if p.Shareable && (p.ValidationStatus == models.StatusPass || p.ValidationStatus == models.StatusWarn) {
+						cnt++
+					}
+				}
+				return cnt
 			},
 		})
 		if discErr := discSvc.Start(ctx); discErr != nil {
@@ -2973,12 +3360,14 @@ Global Flags:
   -h, --help                Show help
 
 Commands:
-  mcp add|list|show|remove|apply|unapply      Manage MCP servers
+  mcp add|list|show|remove|apply|unapply|deps Manage MCP servers & dependencies
   skill add|import|list|show|validate|remove|apply|unapply
                                               Manage, import (GitHub/npx) & dual-scan agent skills
+  plugin build|import|list|show|installed|scan|validate|apply|remove|delete
+                                              Manage, build, scan & deploy Antigravity plugins
   role add|list|show|remove                   Manage agent role personas
   memory add|search|list|show|link|remove     Manage memories & SurrealDB graph relations
-  discover <query>                            Semantic discovery across MCPs, skills, roles, memories
+  discover <query>                            Semantic discovery across MCPs, skills, plugins, roles, memories
   bootstrap                                   Assemble blank-agent context bundle for a project/task
   scanner status                              Inspect embedded libghostty-vt & detected agent CLIs
   harness list|detect|scan                    Inspect & reverse-import across 13 coding harnesses (incl. orca)
@@ -2998,12 +3387,32 @@ func printCommandHelp(w io.Writer, cmd string) {
 		_, _ = fmt.Fprint(w, `Usage: mcp-pita mcp <subcommand> [flags]
 
 Subcommands:
-  add <slug> --name ... --transport stdio|http|sse [--cmd ... --arg ... --args ... --cwd ... --env K=V] [--url ... --header K=V] [--desc ...] [--tag ...] [--shareable=true] [--no-share]
+  add <slug> --name ... --transport stdio|http|sse [--cmd ... --arg ... --args ... --cwd ... --env K=V] [--url ... --header K=V] [--dep <name[:ver][@mgr=pkg]>...] [--desc ...] [--tag ...] [--shareable=true] [--no-share]
   list [--tag ...] [--transport ...] [--query ...] [--validated]
   show <slug>
   remove <slug>
-  apply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+  apply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir] [--install-deps]
   unapply <slug> [--scope global|project] [--harness auto|all|<ids>] [--project dir]
+  deps env
+  deps check <slug>
+  deps install <slug> [--dry-run] [--dep name,...] [--include-optional]
+  deps add <slug> --name <dep> [--kind ...] [--check-cmd ...] [--version-arg ...] [--min-version ...] [--package ...] [--pkg mgr=pkg...] [--optional] [--hint ...]
+  deps remove <slug> <dep-name>
+`)
+	case "plugin":
+		_, _ = fmt.Fprint(w, `Usage: mcp-pita plugin <subcommand> [flags]
+
+Subcommands:
+  build <slug> [--name ...] [--display-name ...] [--version ...] [--desc ...] [--author ...] [--homepage ...] [--repository ...] [--mcp <slug>...] [--skill <slug>...] [--role <slug>...] [--rules-file path] [--hooks-file path] [--tag ...] [--prompt ...] [--shareable=true] [--no-share]
+  import <source> [--tag ...] [--shareable=true] [--no-share] [--no-save] [--agy-validate]
+  list [--status ...] [--tag ...] [--query ...] [--validated] [--shareable]
+  show <slug>
+  installed [--project-dir dir] [--include-builtin]
+  scan [--project-dir dir] [--shareable=true] [--no-share]
+  validate [<slug> | <dir>] [--dir path] [--agy]
+  apply <slug> [--scope global|project] [--global] [--project-dir dir]
+  remove <slug> [--scope global|project] [--global] [--project-dir dir]
+  delete <slug>
 `)
 	case "skill":
 		_, _ = fmt.Fprint(w, `Usage: mcp-pita skill <subcommand> [flags]
@@ -3039,7 +3448,7 @@ Subcommands:
   remove <slug>
 `)
 	case "discover":
-		_, _ = fmt.Fprint(w, "Usage: mcp-pita discover <query> [--type mcp,skill,role,memory] [--limit 8]\n")
+		_, _ = fmt.Fprint(w, "Usage: mcp-pita discover <query> [--type mcp,skill,plugin,role,memory] [--limit 8]\n")
 	case "bootstrap":
 		_, _ = fmt.Fprint(w, "Usage: mcp-pita bootstrap [--project dir] [--task ...] [--role <slug>] [--limit 10]\n")
 	case "scanner":
@@ -3074,7 +3483,7 @@ Subcommands:
   peer remove <name-or-id>
   pull [<peer-name-or-url>] [--token ...]
   discover [--timeout 3s] [--discover-port 8421] [--no-mdns] [--add] [--pull] [--token ...]
-  share-all [--no-mcps] [--no-skills] [--no-roles] [--memories]
+  share-all [--no-mcps] [--no-skills] [--no-plugins] [--no-roles] [--memories]
 `)
 	case "serve":
 		_, _ = fmt.Fprint(w, "Usage: mcp-pita serve [--addr :8420|ip[:port]] [--host ...] [--port ...] [--token ...] [--allow-install] [--node-name ...] [--discover|--no-discover] [--discover-port 8421] [--no-mdns] [--auto-sync|--no-auto-sync] [--sync-interval 60s] [--mesh-token ...]\n")

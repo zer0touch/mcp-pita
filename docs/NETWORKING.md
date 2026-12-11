@@ -53,9 +53,9 @@ When `mcp-pita serve` binds to a non-loopback address (or whenever `--discover` 
 
 ### Shareability Rules (`shareable`)
 
-- `/share/v1/*` only exports items marked `shareable: true` that also pass safety gates (`validated == true` for MCPs, `pass`/`warn` for skills, non-expired for memories).
-- `mcp add`, `skill add`, `skill import`, and harness imports (`POST /api/v1/harnesses/scan` / `mcp-pita harness scan --import`) default safe/validated items to `shareable: true` (opt out with `--no-share` or `"shareable": false`). Failing skills and unvalidated MCPs always stay private.
-- Existing private items can be promoted safely in bulk via `mcp-pita sync share-all`, `POST /api/v1/network/share-all`, or **Share All Validated Items** in the Web UI **Network** tab (`memories` remain private unless `--memories` / `{"memories": true}` is passed).
+- `/share/v1/*` only exports items marked `shareable: true` that also pass safety gates (`validated == true` for MCPs, `pass`/`warn` for skills and Antigravity plugins, non-expired for memories).
+- `mcp add`, `skill add`, `skill import`, `plugin import`, `plugin build`, and harness/plugin disk scans default safe/validated items to `shareable: true` (opt out with `--no-share` or `"shareable": false`). Failing skills/plugins and unvalidated MCPs always stay private.
+- Existing private items can be promoted safely in bulk via `mcp-pita sync share-all`, `POST /api/v1/network/share-all`, or **Share All Validated Items** in the Web UI **Network** tab (`memories` remain private unless `--memories` / `{"memories": true}` is passed; pass `--no-plugins` to skip plugins).
 
 ### CLI Discovery & Mesh Flags
 
@@ -77,7 +77,7 @@ mcp-pita ui --addr 192.168.1.42 --discover --auto-sync
 
 ### Bearer Token Authentication on `/share/v1/*`
 
-- When `--token` is provided to `mcp-pita serve` (or `mcp-pita ui`), every request to `/share/v1/*` (`GET /share/v1/manifest`, `/share/v1/catalogue`, `/share/v1/mcps`, `/share/v1/skills`) requires:
+- When `--token` is provided to `mcp-pita serve` (or `mcp-pita ui`), every request to `/share/v1/*` (`GET /share/v1/manifest`, `/share/v1/catalogue`, `/share/v1/mcps`, `/share/v1/skills`, `/share/v1/plugins`) requires:
   ```http
   Authorization: Bearer <token>
   ```
@@ -111,7 +111,7 @@ mcp-pita sync peer remove studio-mac
 
 ### Zero-Trust Sync, Re-Embedding & Verification Flow
 
-Every `sync pull` executes a strict zero-trust pipeline between [`BuildShareBundle`](../internal/network/sync.go) on the publisher and [`PullFromPeerWithEmbedder`](../internal/network/sync.go) (or [`PullFromPeer`](../internal/network/sync.go)) on the consumer, recomputing vector embeddings locally for every imported MCP server, Skill, Role, and Memory so semantic search always aligns with the consumer node's configured embedding model:
+Every `sync pull` executes a strict zero-trust pipeline between [`BuildShareBundle`](../internal/network/sync.go) on the publisher and [`PullFromPeerWithEmbedder`](../internal/network/sync.go) (or [`PullFromPeer`](../internal/network/sync.go)) on the consumer, recomputing vector embeddings locally for every imported MCP server, Skill, Antigravity Plugin, Role, and Memory so semantic search always aligns with the consumer node's configured embedding model:
 
 ```mermaid
 sequenceDiagram
@@ -123,9 +123,9 @@ sequenceDiagram
     participant DB as Local Store (SurrealDB)
 
     Client->>Peer: GET /share/v1/catalogue (Bearer token)
-    Peer->>Peer: Filter Shareable MCPs, pass or warn Skills, Roles, and non-expired Memories
-    Peer->>Peer: RedactMCPForSharing (Env and Headers to placeholders, strip URL creds)
-    Peer-->>Client: 200 OK CatalogueBundle (MCPs, Skills, Roles, Memories)
+    Peer->>Peer: Filter Shareable MCPs, pass/warn Skills & Plugins, Roles, non-expired Memories
+    Peer->>Peer: RedactMCPForSharing and RedactPluginForSharing (secrets to placeholders)
+    Peer-->>Client: 200 OK CatalogueBundle (MCPs, Skills, Plugins, Roles, Memories)
 
     loop Each Skill in Bundle
         Client->>Client: Normalize slug and compute local SHA256(Content, Files)
@@ -138,6 +138,21 @@ sequenceDiagram
             else StatusPass or StatusWarn
                 Client->>Emb: Embed(TextForSkill)
                 Client->>DB: UpsertSkill with local vector (Source = peer URL)
+            end
+        end
+    end
+
+    loop Each Antigravity Plugin in Bundle
+        Client->>Client: Compute local ComputePluginSHA256 and RedactPluginForSharing
+        alt SHA256 mismatch
+            Client->>Client: Reject into SyncResult.PluginsRejected (sha256 mismatch)
+        else SHA256 verified
+            Client->>Val: ValidatePlugin(plugin) (ignores remote validation_status)
+            alt StatusFail
+                Client->>Client: Reject into SyncResult.PluginsRejected (rule IDs and risk score)
+            else StatusPass or StatusWarn
+                Client->>Emb: Embed(TextForPlugin)
+                Client->>DB: UpsertPlugin with local vector (Source = peer URL)
             end
         end
     end
@@ -174,9 +189,9 @@ MCP PITA exposes its own **Model Context Protocol (JSON-RPC 2.0)** server ([`int
 | **SSE Endpoint** | `GET http://127.0.0.1:8420/mcp/sse` (or `GET /mcp`) | Emits `event: endpoint\ndata: /mcp\n\n` immediately and sends `: keepalive` comments every 15 seconds. |
 | **Stdio** | `mcp-pita mcp-stdio` | Line-delimited JSON-RPC 2.0 over stdin/stdout; silent on notifications; cleanly exits on EOF or `SIGINT`/`SIGTERM`. |
 
-### Exposed MCP Tools (20 Tools)
+### Exposed MCP Tools (26 Tools)
 
-18 tools are enabled by default (`AllowInstall == false`); 2 deployment tools (`install_catalogue_item` and `configure_orca_workspace`) are advertised and enabled when `--allow-install` is passed:
+22 tools are enabled by default (`AllowInstall == false`); 4 deployment/install tools (`install_catalogue_item`, `configure_orca_workspace`, `install_mcp_dependencies`, `install_antigravity_plugin`) are advertised and enabled when `--allow-install` is passed:
 
 | # | Tool Name | Purpose |
 |---|---|---|
@@ -200,24 +215,31 @@ MCP PITA exposes its own **Model Context Protocol (JSON-RPC 2.0)** server ([`int
 | 18 | `discover_lan_peers` | Discover sibling `mcp-pita` hosts on the LAN via UDP multicast/broadcast & mDNS, and optionally trigger a zero-trust mesh sync. |
 | 19 | `install_catalogue_item` | *(Requires `--allow-install`)* Deploy a validated MCP server or `pass`/`warn` skill to target harnesses. |
 | 20 | `configure_orca_workspace` | *(Requires `--allow-install`)* Deploy or remove validated MCP servers and `pass`/`warn` skills inside a local Orca workspace across `.orca/mcp.json`, `.agents/skills`, the workspace agent harness, and detected project harnesses. |
+| 21 | `check_mcp_dependencies` | Inspect host OS/arch, detected package managers, and explicit/inferred runtime prerequisites for an MCP server. |
+| 22 | `search_antigravity_plugins` | Search validated Antigravity plugin bundles (`pass` or `warn` only; secrets redacted). |
+| 23 | `get_antigravity_plugin` | Fetch a single validated Antigravity plugin bundle by `slug` with bundled MCP secrets redacted. |
+| 24 | `discover_installed_plugins` | Discover Antigravity plugins installed on disk across global, project, and optional built-in directories. |
+| 25 | `install_mcp_dependencies` | *(Requires `--allow-install`)* Preview (`dry_run: true`) or execute cross-platform native installation of missing MCP dependencies. |
+| 26 | `install_antigravity_plugin` | *(Requires `--allow-install`)* Deploy a validated Antigravity plugin bundle to `~/.gemini/config/plugins` or `<project_dir>/.agents/plugins`. |
 
-### Exposed MCP Resources (7 Resources)
+### Exposed MCP Resources (8 Resources)
 
 | URI | Name | MIME Type | Description |
 |---|---|---|---|
 | `pita://catalogue/mcps` | Validated MCP Servers | `application/json` | Validated MCP server definitions with all secrets redacted via `RedactMCPForSharing`. |
 | `pita://catalogue/skills` | Validated Agent Skills | `application/json` | Validated agent skills (`pass` or `warn` only; `fail` and `pending` excluded). |
+| `pita://plugins` | Antigravity Plugins | `application/json` | Validated Antigravity plugins (`pass` or `warn` only; bundled MCP secrets redacted). |
 | `pita://catalogue/roles` | Agent Role Personas | `application/json` | Configured agent role personas and recommended skills/MCPs. |
 | `pita://memory/global` | Global Agent Memories | `application/json` | Non-expired `global`-scope memories shared across projects. |
 | `pita://bootstrap` | Default Project Bootstrap Context | `application/json` | Assembled `BootstrapContext` for the server's default `--project` directory. |
 | `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 13 `models.HarnessInfo` entries with paths and detection states. |
 | `pita://orca/workspaces` | Orca Projects & Workspaces | `application/json` | Discovered Orca projects, repositories, local/remote workspaces, and configured MCPs/skills. |
 
-*(Full JSON schemas for all 20 tools and 7 resources are documented in [`docs/API.md`](API.md).)*
+*(Full JSON schemas for all 26 tools and 8 resources are documented in [`docs/API.md`](API.md).)*
 
 ### Optional Self-Installation (`--allow-install`)
 
-By default, both `install_catalogue_item` and `configure_orca_workspace` MCP tools are **disabled and hidden** from `tools/list`. To allow connected coding agents to deploy validated MCPs and skills to local harnesses or Orca workspaces via MCP tool calls, pass `--allow-install`:
+By default, all 4 write/install MCP tools (`install_catalogue_item`, `configure_orca_workspace`, `install_mcp_dependencies`, `install_antigravity_plugin`) are **disabled and hidden** from `tools/list`. To allow connected coding agents to install missing dependencies, deploy validated MCPs/skills/plugins, or configure Orca workspaces via MCP tool calls, pass `--allow-install`:
 
 ```bash
 # HTTP + SSE with agent self-install enabled

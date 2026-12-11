@@ -19,6 +19,7 @@ import (
 
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/plugins"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
 )
@@ -31,6 +32,7 @@ const (
 
 // BuildShareBundle constructs a shareable CatalogueBundle containing only validated,
 // shareable MCP servers (with secrets redacted), validated skills (pass or warn only),
+// validated Antigravity plugins (pass or warn only, with bundled MCP secrets redacted),
 // shareable roles, and shareable non-expired memories.
 func BuildShareBundle(ctx context.Context, st *store.Store, nodeName, version string) (models.CatalogueBundle, error) {
 	if st == nil {
@@ -106,12 +108,25 @@ func BuildShareBundle(ctx context.Context, st *store.Store, nodeName, version st
 		memories = append(memories, mem)
 	}
 
+	rawPlugins, err := st.ListPlugins(ctx, models.PluginFilter{ShareableOnly: true, ValidatedOnly: true})
+	if err != nil {
+		return models.CatalogueBundle{}, fmt.Errorf("list shareable plugins: %w", err)
+	}
+	pluginsOut := make([]models.AntigravityPlugin, 0, len(rawPlugins))
+	for _, p := range rawPlugins {
+		if !p.Shareable || (p.ValidationStatus != models.StatusPass && p.ValidationStatus != models.StatusWarn) {
+			continue
+		}
+		pluginsOut = append(pluginsOut, plugins.RedactPluginForSharing(p))
+	}
+
 	return models.CatalogueBundle{
 		Version:     version,
 		NodeName:    nodeName,
 		GeneratedAt: now,
 		MCPServers:  mcps,
 		Skills:      skills,
+		Plugins:     pluginsOut,
 		Roles:       roles,
 		Memories:    memories,
 	}, nil
@@ -273,6 +288,87 @@ func PullFromPeerWithOptions(ctx context.Context, st *store.Store, peerURL, apiT
 			result.SkillsUpdated++
 		} else {
 			result.SkillsAdded++
+		}
+	}
+
+	for _, p := range bundle.Plugins {
+		slug := models.NormalizeSlug(p.Slug)
+		if slug == "" {
+			slug = models.NormalizeSlug(p.Name)
+		}
+		if slug == "" {
+			result.Errors = append(result.Errors, "skipping plugin with empty slug/name")
+			result.PluginsRejected = append(result.PluginsRejected, models.RejectedSkill{
+				Slug:      p.Slug,
+				Reason:    "empty or invalid plugin slug",
+				RiskScore: 100,
+				Status:    models.StatusFail,
+			})
+			continue
+		}
+		p.Slug = slug
+		if p.Name == "" {
+			p.Name = slug
+		}
+
+		computedSHA := models.ComputePluginSHA256(p)
+		if strings.TrimSpace(p.SHA256) != "" && !strings.EqualFold(strings.TrimSpace(p.SHA256), computedSHA) {
+			result.PluginsRejected = append(result.PluginsRejected, models.RejectedSkill{
+				Slug:      slug,
+				Reason:    "sha256 mismatch",
+				RiskScore: 100,
+				Status:    models.StatusFail,
+			})
+			result.Errors = append(result.Errors, fmt.Sprintf("plugin %q rejected: sha256 mismatch (got %s, computed %s)", slug, p.SHA256, computedSHA))
+			continue
+		}
+
+		p = plugins.RedactPluginForSharing(p)
+		report := plugins.ValidatePlugin(&p)
+		if report.Status == models.StatusFail {
+			result.PluginsRejected = append(result.PluginsRejected, models.RejectedSkill{
+				Slug:      slug,
+				Reason:    formatSkillRejectReason(report),
+				RiskScore: report.RiskScore,
+				Status:    report.Status,
+			})
+			continue
+		}
+		p.ID = ""
+		p.Source = trimmedURL
+		p.Shareable = true
+
+		existingPlug, err := st.GetPluginBySlug(ctx, slug)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			result.Errors = append(result.Errors, fmt.Sprintf("lookup plugin %q: %v", slug, err))
+			continue
+		}
+		exists := err == nil && existingPlug != nil
+		if exists && opts.PreserveNewer {
+			if pluginsEquivalent(*existingPlug, p) || isLocalNewer(existingPlug.UpdatedAt, p.UpdatedAt) {
+				result.PluginsSkipped++
+				continue
+			}
+		}
+
+		if emb != nil {
+			vec, embErr := emb.Embed(ctx, embeddings.TextForPlugin(p))
+			if embErr != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("embed plugin %q: %v", slug, embErr))
+			} else if len(vec) > 0 {
+				p.Embedding = vec
+				p.EmbeddingModel = emb.Model()
+			}
+		}
+
+		if err := st.UpsertPlugin(ctx, &p); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("upsert plugin %q: %v", slug, err))
+			continue
+		}
+		if exists {
+			result.PluginsUpdated++
+		} else {
+			result.PluginsAdded++
 		}
 	}
 
@@ -444,15 +540,17 @@ func PullFromPeerWithOptions(ctx context.Context, st *store.Store, peerURL, apiT
 
 	changed := result.MCPsAdded+result.MCPsUpdated+
 		result.SkillsAdded+result.SkillsUpdated+
+		result.PluginsAdded+result.PluginsUpdated+
 		result.RolesAdded+result.RolesUpdated+
 		result.MemoriesAdded+result.MemoriesUpdated+
-		len(result.SkillsRejected)+len(result.Errors) > 0
+		len(result.SkillsRejected)+len(result.PluginsRejected)+len(result.Errors) > 0
 
 	if changed || !opts.QuietAuditIfUnchanged {
-		auditDetails := fmt.Sprintf("mcps_added=%d mcps_updated=%d skills_added=%d skills_updated=%d roles_added=%d roles_updated=%d memories_added=%d memories_updated=%d skills_rejected=%d errors=%d",
+		auditDetails := fmt.Sprintf("mcps_added=%d mcps_updated=%d skills_added=%d skills_updated=%d plugins_added=%d plugins_updated=%d roles_added=%d roles_updated=%d memories_added=%d memories_updated=%d skills_rejected=%d plugins_rejected=%d errors=%d",
 			result.MCPsAdded, result.MCPsUpdated, result.SkillsAdded, result.SkillsUpdated,
+			result.PluginsAdded, result.PluginsUpdated,
 			result.RolesAdded, result.RolesUpdated, result.MemoriesAdded, result.MemoriesUpdated,
-			len(result.SkillsRejected), len(result.Errors))
+			len(result.SkillsRejected), len(result.PluginsRejected), len(result.Errors))
 		if err := st.AppendAudit(ctx, "sync_pull", trimmedURL, auditDetails); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("append audit: %v", err))
 		}
@@ -493,8 +591,47 @@ func mcpsEquivalent(local, remote models.MCPServer) bool {
 		maps.Equal(ra.Env, rb.Env) &&
 		ra.Cwd == rb.Cwd &&
 		slices.Equal(ra.Tags, rb.Tags) &&
+		dependenciesEqual(ra.Dependencies, rb.Dependencies) &&
 		ra.Validated == rb.Validated &&
 		ra.Shareable == rb.Shareable
+}
+
+func dependenciesEqual(a, b []models.MCPDependency) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Kind != b[i].Kind ||
+			a[i].CheckCmd != b[i].CheckCmd ||
+			a[i].VersionArg != b[i].VersionArg ||
+			a[i].MinVersion != b[i].MinVersion ||
+			a[i].Package != b[i].Package ||
+			a[i].InstallHint != b[i].InstallHint ||
+			a[i].Optional != b[i].Optional ||
+			!maps.Equal(a[i].Packages, b[i].Packages) {
+			return false
+		}
+	}
+	return true
+}
+
+func pluginsEquivalent(local, remote models.AntigravityPlugin) bool {
+	ra := plugins.RedactPluginForSharing(local)
+	rb := plugins.RedactPluginForSharing(remote)
+	return ra.Slug == rb.Slug &&
+		ra.Name == rb.Name &&
+		ra.DisplayName == rb.DisplayName &&
+		ra.Version == rb.Version &&
+		ra.Description == rb.Description &&
+		ra.Author == rb.Author &&
+		ra.Homepage == rb.Homepage &&
+		ra.Repository == rb.Repository &&
+		ra.SHA256 == rb.SHA256 &&
+		ra.ValidationStatus == rb.ValidationStatus &&
+		ra.Shareable == rb.Shareable &&
+		slices.Equal(ra.Tags, rb.Tags) &&
+		slices.Equal(ra.SuggestedPrompts, rb.SuggestedPrompts)
 }
 
 func preserveLocalMCPSecrets(local, incoming models.MCPServer) models.MCPServer {

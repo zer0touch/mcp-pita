@@ -72,6 +72,95 @@ const (
 	MemoryScopeSession MemoryScope = "session"
 )
 
+// MCPDependency describes a runtime, CLI tool, or package prerequisite required by an MCP server.
+type MCPDependency struct {
+	Name        string            `json:"name"`
+	Kind        string            `json:"kind,omitempty"`        // "runtime"|"binary"|"npm"|"uv"|"pip"|"go"|"cargo"|"system"
+	CheckCmd    string            `json:"check_cmd,omitempty"`   // executable name to probe on PATH (defaults to Name)
+	VersionArg  string            `json:"version_arg,omitempty"` // optional flag e.g. "--version"
+	MinVersion  string            `json:"min_version,omitempty"` // optional minimum version hint
+	Package     string            `json:"package,omitempty"`     // default package identifier
+	Optional    bool              `json:"optional,omitempty"`
+	Packages    map[string]string `json:"packages,omitempty"`     // manager/os override e.g. brew, apt, dnf, pacman, apk, winget, scoop, choco, npm, uv, pip, go, cargo
+	InstallHint string            `json:"install_hint,omitempty"` // manual fallback guidance
+}
+
+// PackageManagerInfo describes a detected package manager or runtime installer on the host OS.
+type PackageManagerInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"` // "system"|"ecosystem"
+	Command   string `json:"command"`
+	Path      string `json:"path,omitempty"`
+	Available bool   `json:"available"`
+	Primary   bool   `json:"primary,omitempty"`
+}
+
+// HostEnvironmentInfo summarizes detected host OS, architecture, shell, privileges, and package managers.
+type HostEnvironmentInfo struct {
+	OS                string               `json:"os"`
+	Arch              string               `json:"arch"`
+	Shell             string               `json:"shell,omitempty"`
+	Elevated          bool                 `json:"elevated"`
+	SystemManagers    []PackageManagerInfo `json:"system_managers,omitempty"`
+	EcosystemManagers []PackageManagerInfo `json:"ecosystem_managers,omitempty"`
+	PrimaryManager    string               `json:"primary_manager,omitempty"`
+}
+
+// DependencyInstallStep describes the resolved native command required to install one dependency.
+type DependencyInstallStep struct {
+	Manager    string   `json:"manager"`
+	Package    string   `json:"package"`
+	Command    string   `json:"command"`
+	Args       []string `json:"args,omitempty"`
+	DisplayCmd string   `json:"display_cmd"`
+	NeedsSudo  bool     `json:"needs_sudo,omitempty"`
+}
+
+// DependencyCheckItem reports verification status and dynamic install plan for a single MCP dependency.
+type DependencyCheckItem struct {
+	Dependency  MCPDependency          `json:"dependency"`
+	Inferred    bool                   `json:"inferred,omitempty"`
+	Satisfied   bool                   `json:"satisfied"`
+	FoundPath   string                 `json:"found_path,omitempty"`
+	Version     string                 `json:"version,omitempty"`
+	InstallPlan *DependencyInstallStep `json:"install_plan,omitempty"`
+	Error       string                 `json:"error,omitempty"`
+}
+
+// DependencyCheckReport summarizes dependency readiness across an MCP server on the current host.
+type DependencyCheckReport struct {
+	MCPSlug      string                `json:"mcp_slug"`
+	MCPName      string                `json:"mcp_name"`
+	Environment  HostEnvironmentInfo   `json:"environment"`
+	Dependencies []DependencyCheckItem `json:"dependencies"`
+	AllSatisfied bool                  `json:"all_satisfied"`
+	MissingCount int                   `json:"missing_count"`
+	CheckedAt    time.Time             `json:"checked_at"`
+}
+
+// DependencyInstallItemResult captures the dry-run or execution result of installing one dependency.
+type DependencyInstallItemResult struct {
+	Name       string                 `json:"name"`
+	Status     string                 `json:"status"` // "already_installed"|"planned"|"installed"|"failed"|"skipped"
+	Plan       *DependencyInstallStep `json:"plan,omitempty"`
+	Output     string                 `json:"output,omitempty"`
+	Error      string                 `json:"error,omitempty"`
+	DurationMs int64                  `json:"duration_ms,omitempty"`
+}
+
+// DependencyInstallReport summarizes a dynamic dependency installation run for an MCP server.
+type DependencyInstallReport struct {
+	MCPSlug      string                        `json:"mcp_slug"`
+	DryRun       bool                          `json:"dry_run"`
+	Environment  HostEnvironmentInfo           `json:"environment"`
+	Results      []DependencyInstallItemResult `json:"results"`
+	PostCheck    DependencyCheckReport         `json:"post_check"`
+	AllSatisfied bool                          `json:"all_satisfied"`
+	Errors       []string                      `json:"errors,omitempty"`
+	ExecutedAt   time.Time                     `json:"executed_at"`
+}
+
 // MCPServer represents a managed Model Context Protocol server definition.
 type MCPServer struct {
 	ID             string            `json:"id"`
@@ -85,6 +174,7 @@ type MCPServer struct {
 	Headers        map[string]string `json:"headers,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	Cwd            string            `json:"cwd,omitempty"`
+	Dependencies   []MCPDependency   `json:"dependencies,omitempty"`
 	Tags           []string          `json:"tags,omitempty"`
 	Source         string            `json:"source,omitempty"`
 	Validated      bool              `json:"validated"`
@@ -94,6 +184,92 @@ type MCPServer struct {
 	EmbeddingModel string            `json:"embedding_model,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	UpdatedAt      time.Time         `json:"updated_at"`
+}
+
+// AntigravityPlugin represents a Google Antigravity plugin bundle containing plugin.json metadata,
+// skills, MCP servers, rules, custom agents, hooks, and auxiliary files.
+type AntigravityPlugin struct {
+	ID                string            `json:"id"`
+	Slug              string            `json:"slug"`
+	Name              string            `json:"name"`
+	DisplayName       string            `json:"display_name,omitempty"`
+	Version           string            `json:"version,omitempty"`
+	Description       string            `json:"description,omitempty"`
+	Author            string            `json:"author,omitempty"`
+	AuthorURL         string            `json:"author_url,omitempty"`
+	Homepage          string            `json:"homepage,omitempty"`
+	Repository        string            `json:"repository,omitempty"`
+	Logo              string            `json:"logo,omitempty"`
+	SuggestedPrompts  []string          `json:"suggested_prompts,omitempty"`
+	DisabledByDefault bool              `json:"disabled_by_default,omitempty"`
+	ManifestJSON      string            `json:"manifest_json"`
+	Readme            string            `json:"readme,omitempty"`
+	MCPConfig         string            `json:"mcp_config,omitempty"`
+	HooksJSON         string            `json:"hooks_json,omitempty"`
+	Rules             map[string]string `json:"rules,omitempty"`
+	Agents            map[string]string `json:"agents,omitempty"`
+	Skills            []Skill           `json:"skills,omitempty"`
+	MCPServers        []MCPServer       `json:"mcp_servers,omitempty"`
+	ExtraFiles        map[string]string `json:"extra_files,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
+	Source            string            `json:"source,omitempty"`
+	SHA256            string            `json:"sha256"`
+	ValidationStatus  ValidationStatus  `json:"validation_status"`
+	RiskScore         int               `json:"risk_score"`
+	Validation        *ValidationReport `json:"validation,omitempty"`
+	Shareable         bool              `json:"shareable"`
+	Embedding         []float32         `json:"-"`
+	EmbeddingModel    string            `json:"embedding_model,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+// InstalledAntigravityPlugin describes an Antigravity plugin discovered on disk.
+type InstalledAntigravityPlugin struct {
+	DirName     string   `json:"dir_name"`
+	Name        string   `json:"name"`
+	DisplayName string   `json:"display_name,omitempty"`
+	Version     string   `json:"version,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Scope       string   `json:"scope"` // "global"|"project"|"builtin"
+	Path        string   `json:"path"`
+	Enabled     bool     `json:"enabled"`
+	ReadOnly    bool     `json:"read_only,omitempty"`
+	Skills      []string `json:"skills,omitempty"`
+	MCPServers  []string `json:"mcp_servers,omitempty"`
+	Agents      []string `json:"agents,omitempty"`
+	Rules       []string `json:"rules,omitempty"`
+	HasHooks    bool     `json:"has_hooks"`
+	CatalogSlug string   `json:"catalog_slug,omitempty"`
+}
+
+// PluginFilter filters AntigravityPlugin queries in the store.
+type PluginFilter struct {
+	Query         string           `json:"query,omitempty"`
+	Tag           string           `json:"tag,omitempty"`
+	Status        ValidationStatus `json:"status,omitempty"`
+	ShareableOnly bool             `json:"shareable_only,omitempty"`
+	ValidatedOnly bool             `json:"validated_only,omitempty"`
+}
+
+// PluginBuildRequest specifies how to assemble an Antigravity plugin from existing catalogue items.
+type PluginBuildRequest struct {
+	Slug             string   `json:"slug"`
+	Name             string   `json:"name"`
+	DisplayName      string   `json:"display_name,omitempty"`
+	Version          string   `json:"version,omitempty"`
+	Description      string   `json:"description,omitempty"`
+	Author           string   `json:"author,omitempty"`
+	Homepage         string   `json:"homepage,omitempty"`
+	Repository       string   `json:"repository,omitempty"`
+	SuggestedPrompts []string `json:"suggested_prompts,omitempty"`
+	SkillSlugs       []string `json:"skill_slugs,omitempty"`
+	MCPSlugs         []string `json:"mcp_slugs,omitempty"`
+	RoleSlugs        []string `json:"role_slugs,omitempty"`
+	RulesMarkdown    string   `json:"rules_markdown,omitempty"`
+	HooksJSON        string   `json:"hooks_json,omitempty"`
+	Tags             []string `json:"tags,omitempty"`
+	Shareable        *bool    `json:"shareable,omitempty"`
 }
 
 // Skill represents a reusable agent skill package with optional auxiliary files.
@@ -236,22 +412,24 @@ type DiscoveryResult struct {
 	Model    string        `json:"model"`
 	MCPs     []SemanticHit `json:"mcps,omitempty"`
 	Skills   []SemanticHit `json:"skills,omitempty"`
+	Plugins  []SemanticHit `json:"plugins,omitempty"`
 	Roles    []SemanticHit `json:"roles,omitempty"`
 	Memories []SemanticHit `json:"memories,omitempty"`
 }
 
 // BootstrapContext contains curated project context, roles, memories, and validated tools for an agent session.
 type BootstrapContext struct {
-	ProjectPath       string           `json:"project_path,omitempty"`
-	Task              string           `json:"task,omitempty"`
-	RoleSlug          string           `json:"role_slug,omitempty"`
-	DetectedHarnesses []string         `json:"detected_harnesses,omitempty"`
-	Memories          []Memory         `json:"memories,omitempty"`
-	Relations         []MemoryRelation `json:"relations,omitempty"`
-	RecommendedRoles  []Role           `json:"recommended_roles,omitempty"`
-	ValidatedSkills   []Skill          `json:"validated_skills,omitempty"`
-	ValidatedMCPs     []MCPServer      `json:"validated_mcps,omitempty"`
-	GeneratedAt       time.Time        `json:"generated_at"`
+	ProjectPath       string              `json:"project_path,omitempty"`
+	Task              string              `json:"task,omitempty"`
+	RoleSlug          string              `json:"role_slug,omitempty"`
+	DetectedHarnesses []string            `json:"detected_harnesses,omitempty"`
+	Memories          []Memory            `json:"memories,omitempty"`
+	Relations         []MemoryRelation    `json:"relations,omitempty"`
+	RecommendedRoles  []Role              `json:"recommended_roles,omitempty"`
+	ValidatedSkills   []Skill             `json:"validated_skills,omitempty"`
+	ValidatedMCPs     []MCPServer         `json:"validated_mcps,omitempty"`
+	ValidatedPlugins  []AntigravityPlugin `json:"validated_plugins,omitempty"`
+	GeneratedAt       time.Time           `json:"generated_at"`
 }
 
 // Installation tracks an MCP server or skill deployed to a specific coding harness.
@@ -302,31 +480,35 @@ type AuditEntry struct {
 
 // HarnessInfo describes a supported AI coding harness and its detected config locations.
 type HarnessInfo struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name"`
-	Vendor           string   `json:"vendor"`
-	ConfigFormat     string   `json:"config_format"`
-	SupportsGlobal   bool     `json:"supports_global"`
-	SupportsProject  bool     `json:"supports_project"`
-	SupportsSkills   bool     `json:"supports_skills"`
-	GlobalMCPPath    string   `json:"global_mcp_path,omitempty"`
-	ProjectMCPPath   string   `json:"project_mcp_path,omitempty"`
-	GlobalSkillsDir  string   `json:"global_skills_dir,omitempty"`
-	ProjectSkillsDir string   `json:"project_skills_dir,omitempty"`
-	DetectedGlobal   bool     `json:"detected_global"`
-	DetectedProject  bool     `json:"detected_project"`
-	ProjectMarkers   []string `json:"project_markers,omitempty"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Vendor            string   `json:"vendor"`
+	ConfigFormat      string   `json:"config_format"`
+	SupportsGlobal    bool     `json:"supports_global"`
+	SupportsProject   bool     `json:"supports_project"`
+	SupportsSkills    bool     `json:"supports_skills"`
+	SupportsPlugins   bool     `json:"supports_plugins,omitempty"`
+	GlobalMCPPath     string   `json:"global_mcp_path,omitempty"`
+	ProjectMCPPath    string   `json:"project_mcp_path,omitempty"`
+	GlobalSkillsDir   string   `json:"global_skills_dir,omitempty"`
+	ProjectSkillsDir  string   `json:"project_skills_dir,omitempty"`
+	GlobalPluginsDir  string   `json:"global_plugins_dir,omitempty"`
+	ProjectPluginsDir string   `json:"project_plugins_dir,omitempty"`
+	DetectedGlobal    bool     `json:"detected_global"`
+	DetectedProject   bool     `json:"detected_project"`
+	ProjectMarkers    []string `json:"project_markers,omitempty"`
 }
 
 // CatalogueBundle is the portable payload exchanged between mcp-pita peers.
 type CatalogueBundle struct {
-	Version     string      `json:"version"`
-	NodeName    string      `json:"node_name"`
-	GeneratedAt time.Time   `json:"generated_at"`
-	MCPServers  []MCPServer `json:"mcp_servers"`
-	Skills      []Skill     `json:"skills"`
-	Roles       []Role      `json:"roles,omitempty"`
-	Memories    []Memory    `json:"memories,omitempty"`
+	Version     string              `json:"version"`
+	NodeName    string              `json:"node_name"`
+	GeneratedAt time.Time           `json:"generated_at"`
+	MCPServers  []MCPServer         `json:"mcp_servers"`
+	Skills      []Skill             `json:"skills"`
+	Plugins     []AntigravityPlugin `json:"plugins,omitempty"`
+	Roles       []Role              `json:"roles,omitempty"`
+	Memories    []Memory            `json:"memories,omitempty"`
 }
 
 // RejectedSkill describes a skill refused during peer synchronization.
@@ -346,6 +528,9 @@ type SyncResult struct {
 	SkillsAdded     int             `json:"skills_added"`
 	SkillsUpdated   int             `json:"skills_updated"`
 	SkillsSkipped   int             `json:"skills_skipped,omitempty"`
+	PluginsAdded    int             `json:"plugins_added,omitempty"`
+	PluginsUpdated  int             `json:"plugins_updated,omitempty"`
+	PluginsSkipped  int             `json:"plugins_skipped,omitempty"`
 	RolesAdded      int             `json:"roles_added"`
 	RolesUpdated    int             `json:"roles_updated"`
 	RolesSkipped    int             `json:"roles_skipped,omitempty"`
@@ -353,6 +538,7 @@ type SyncResult struct {
 	MemoriesUpdated int             `json:"memories_updated"`
 	MemoriesSkipped int             `json:"memories_skipped,omitempty"`
 	SkillsRejected  []RejectedSkill `json:"skills_rejected,omitempty"`
+	PluginsRejected []RejectedSkill `json:"plugins_rejected,omitempty"`
 	Errors          []string        `json:"errors,omitempty"`
 	SyncedAt        time.Time       `json:"synced_at"`
 }
@@ -369,6 +555,7 @@ type DiscoveredPeer struct {
 	AuthRequired    bool       `json:"auth_required"`
 	MCPCount        int        `json:"mcp_count"`
 	SkillCount      int        `json:"skill_count"`
+	PluginCount     int        `json:"plugin_count,omitempty"`
 	RoleCount       int        `json:"role_count"`
 	MemoryCount     int        `json:"memory_count"`
 	DiscoveryMethod string     `json:"discovery_method"` // "udp-lan" | "mdns" | "udp-lan+mdns"
@@ -411,6 +598,11 @@ type CatalogueStats struct {
 	WarnSkills         int `json:"warn_skills"`
 	FailedSkills       int `json:"failed_skills"`
 	ShareableSkills    int `json:"shareable_skills"`
+	TotalPlugins       int `json:"total_plugins,omitempty"`
+	PassedPlugins      int `json:"passed_plugins,omitempty"`
+	WarnPlugins        int `json:"warn_plugins,omitempty"`
+	FailedPlugins      int `json:"failed_plugins,omitempty"`
+	ShareablePlugins   int `json:"shareable_plugins,omitempty"`
 	TotalInstallations int `json:"total_installations"`
 	TotalPeers         int `json:"total_peers"`
 	TotalRoles         int `json:"total_roles"`
@@ -589,21 +781,64 @@ func NormalizeSlug(s string) string {
 func ComputeSkillSHA256(content string, files map[string]string) string {
 	h := sha256.New()
 	writeFramedField(h, "content", content)
+	writeFramedMap(h, "file", files)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
-	if len(files) > 0 {
-		keys := make([]string, 0, len(files))
-		for k := range files {
-			keys = append(keys, k)
+// ComputePluginSHA256 computes a deterministic SHA256 hex digest over an AntigravityPlugin's
+// manifest, docs, configs, sorted rules/agents/extra files, and sorted skills.
+func ComputePluginSHA256(p AntigravityPlugin) string {
+	h := sha256.New()
+	writeFramedField(h, "manifest", p.ManifestJSON)
+	writeFramedField(h, "readme", p.Readme)
+	writeFramedField(h, "mcp_config", p.MCPConfig)
+	writeFramedField(h, "hooks_json", p.HooksJSON)
+	writeFramedMap(h, "rule", p.Rules)
+	writeFramedMap(h, "agent", p.Agents)
+	writeFramedMap(h, "extra", p.ExtraFiles)
+
+	if len(p.Skills) > 0 {
+		type skillEntry struct {
+			slug   string
+			digest string
 		}
-		sort.Strings(keys)
-
-		for _, k := range keys {
-			writeFramedField(h, "file-key", k)
-			writeFramedField(h, "file-val", files[k])
+		entries := make([]skillEntry, 0, len(p.Skills))
+		for _, sk := range p.Skills {
+			slug := NormalizeSlug(sk.Slug)
+			if slug == "" {
+				slug = NormalizeSlug(sk.Name)
+			}
+			digest := ComputeSkillSHA256(sk.Content, sk.Files)
+			entries = append(entries, skillEntry{slug: slug, digest: digest})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].slug == entries[j].slug {
+				return entries[i].digest < entries[j].digest
+			}
+			return entries[i].slug < entries[j].slug
+		})
+		for _, e := range entries {
+			writeFramedField(h, "skill-slug", e.slug)
+			writeFramedField(h, "skill-sha256", e.digest)
 		}
 	}
 
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeFramedMap(h hash.Hash, prefix string, m map[string]string) {
+	if len(m) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		writeFramedField(h, prefix+"-key", k)
+		writeFramedField(h, prefix+"-val", m[k])
+	}
 }
 
 func writeFramedField(h hash.Hash, label, value string) {

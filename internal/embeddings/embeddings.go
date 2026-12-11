@@ -121,6 +121,10 @@ func CosineSimilarity(a, b []float32) float64 {
 // TextForMCP builds a searchable semantic text representation of an MCPServer
 // without exposing secret Env or Headers values.
 func TextForMCP(m models.MCPServer) string {
+	var depParts []string
+	for _, dep := range m.Dependencies {
+		depParts = append(depParts, dep.Name, dep.Package)
+	}
 	return joinNonEmpty(
 		m.Name,
 		m.Slug,
@@ -128,8 +132,38 @@ func TextForMCP(m models.MCPServer) string {
 		string(m.Transport),
 		m.Command,
 		strings.Join(m.Args, " "),
+		strings.Join(depParts, " "),
 		strings.Join(m.Tags, " "),
 	)
+}
+
+// TextForPlugin builds a searchable semantic text representation of an AntigravityPlugin.
+func TextForPlugin(p models.AntigravityPlugin) string {
+	parts := []string{
+		p.Slug,
+		p.Name,
+		p.DisplayName,
+		p.Description,
+		p.Author,
+		strings.Join(p.Tags, " "),
+		strings.Join(p.SuggestedPrompts, " "),
+	}
+	for _, sk := range p.Skills {
+		parts = append(parts, sk.Slug, sk.Name, sk.Description)
+	}
+	for _, m := range p.MCPServers {
+		parts = append(parts, m.Slug, m.Name, m.Description)
+	}
+	for k := range p.Agents {
+		parts = append(parts, k)
+	}
+	for k, v := range p.Rules {
+		parts = append(parts, k, truncateText(v, 1500))
+	}
+	if p.Readme != "" {
+		parts = append(parts, truncateText(p.Readme, 2000))
+	}
+	return joinNonEmpty(parts...)
 }
 
 // TextForSkill builds a searchable semantic text representation of a Skill.

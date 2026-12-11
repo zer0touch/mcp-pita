@@ -200,6 +200,8 @@ func ValidateMCP(mcp *models.MCPServer) models.ValidationReport {
 		findings = append(findings, secretFinding)
 	}
 
+	findings = append(findings, validateMCPDependencies(mcp.Dependencies)...)
+
 	report := finalizeReport(findings, totalMCPRules)
 	reportCopy := cloneReport(report)
 
@@ -221,6 +223,19 @@ func RedactMCPForSharing(mcp models.MCPServer) models.MCPServer {
 	if mcp.Tags != nil {
 		out.Tags = make([]string, len(mcp.Tags))
 		copy(out.Tags, mcp.Tags)
+	}
+	if mcp.Dependencies != nil {
+		out.Dependencies = make([]models.MCPDependency, len(mcp.Dependencies))
+		for i, dep := range mcp.Dependencies {
+			dCopy := dep
+			if dep.Packages != nil {
+				dCopy.Packages = make(map[string]string, len(dep.Packages))
+				for pk, pv := range dep.Packages {
+					dCopy.Packages[pk] = pv
+				}
+			}
+			out.Dependencies[i] = dCopy
+		}
 	}
 
 	if mcp.Env != nil {
@@ -255,6 +270,87 @@ func RedactMCPForSharing(mcp models.MCPServer) models.MCPServer {
 	}
 
 	return out
+}
+
+// TotalSkillRules returns the number of skill validation rules checked per file/bundle.
+func TotalSkillRules() int {
+	return totalSkillRules
+}
+
+// ScanTextContent runs the skill rule set against an arbitrary plugin/bundle text file.
+func ScanTextContent(file, content string) []models.ValidationFinding {
+	return scanTextFile(file, content, allSkillRegexRules(), hasLocalReadInContent(content), true)
+}
+
+// CheckPathSafety validates slugs and auxiliary relative file paths against traversal.
+func CheckPathSafety(slug string, files map[string]string) []models.ValidationFinding {
+	return checkPathSafety(slug, files)
+}
+
+// FinalizeReport scores findings and produces a ValidationReport using standardized status thresholds.
+func FinalizeReport(findings []models.ValidationFinding, checkedRules int) models.ValidationReport {
+	return finalizeReport(findings, checkedRules)
+}
+
+func validateMCPDependencies(deps []models.MCPDependency) []models.ValidationFinding {
+	if len(deps) == 0 {
+		return nil
+	}
+	var findings []models.ValidationFinding
+	checkSafeField := func(idx int, field, val string, required bool) {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			if required {
+				findings = append(findings, models.ValidationFinding{
+					RuleID:      "MCP_DEP_INVALID",
+					Category:    CategoryMCP,
+					Severity:    models.SeverityHigh,
+					Title:       "Missing MCP dependency name",
+					Message:     fmt.Sprintf("dependencies[%d] must specify a non-empty dependency name.", idx),
+					Remediation: "Provide a valid executable or package name (e.g. 'node', 'uv', 'ripgrep').",
+					File:        "dependencies",
+					Line:        idx + 1,
+				})
+			}
+			return
+		}
+		if hasMCPPathTraversal(trimmed) {
+			findings = append(findings, models.ValidationFinding{
+				RuleID:      "MCP_DEP_PATH_TRAVERSAL",
+				Category:    CategoryMCP,
+				Severity:    models.SeverityCritical,
+				Title:       "Path traversal or null byte in MCP dependency",
+				Message:     fmt.Sprintf("dependencies[%d].%s (%q) contains '..' traversal or null bytes.", idx, field, trimmed),
+				Remediation: "Use a clean binary or package identifier without path traversal.",
+				File:        "dependencies",
+				Line:        idx + 1,
+				Match:       truncateMatch(trimmed),
+			})
+		}
+		if reMCPCmdMetachars.MatchString(trimmed) || strings.ContainsAny(trimmed, "\n\r") {
+			findings = append(findings, models.ValidationFinding{
+				RuleID:      "MCP_DEP_SHELL_INJECTION",
+				Category:    CategoryMCP,
+				Severity:    models.SeverityCritical,
+				Title:       "Shell metacharacters in MCP dependency",
+				Message:     fmt.Sprintf("dependencies[%d].%s contains shell chaining, newline, or command substitution characters.", idx, field),
+				Remediation: "Specify a single executable or package token without shell operators.",
+				File:        "dependencies",
+				Line:        idx + 1,
+				Match:       truncateMatch(trimmed),
+			})
+		}
+	}
+
+	for idx, dep := range deps {
+		checkSafeField(idx, "name", dep.Name, true)
+		checkSafeField(idx, "check_cmd", dep.CheckCmd, false)
+		checkSafeField(idx, "package", dep.Package, false)
+		for _, mgr := range sortedKeys(dep.Packages) {
+			checkSafeField(idx, "packages["+mgr+"]", dep.Packages[mgr], false)
+		}
+	}
+	return findings
 }
 
 func validateMCPURL(rawURL string) []models.ValidationFinding {

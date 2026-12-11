@@ -106,6 +106,22 @@ func TestHandlerServesEmbeddedAssets(t *testing.T) {
 			wantContain: `data-nav="orca"`,
 		},
 		{
+			name:        "spa plugins route fallback",
+			method:      http.MethodGet,
+			path:        "/plugins",
+			wantCode:    http.StatusOK,
+			wantType:    "text/html",
+			wantContain: `data-nav="plugins"`,
+		},
+		{
+			name:        "app.js includes plugins view and deps modal",
+			method:      http.MethodGet,
+			path:        "/app.js",
+			wantCode:    http.StatusOK,
+			wantType:    "javascript",
+			wantContain: "openMCPDepsModal",
+		},
+		{
 			name:     "api route not masked by spa fallback",
 			method:   http.MethodGet,
 			path:     "/api/v1/unknown",
@@ -261,6 +277,8 @@ func TestV3AssetsContainRequiredFeatures(t *testing.T) {
 	for _, want := range []string{
 		`data-nav="orca"`,
 		`<span class="rail-text">Orca</span>`,
+		`data-nav="plugins"`,
+		`<span class="rail-text">Plugins</span>`,
 	} {
 		if !strings.Contains(indexHTML, want) {
 			t.Fatalf("index.html missing %q", want)
@@ -273,7 +291,9 @@ func TestV3AssetsContainRequiredFeatures(t *testing.T) {
 		".orca-projects-strip",
 		".orca-workspace-card",
 		".import-result-card",
-		"repeat(9,",
+		".dep-row",
+		".plugin-comp-row",
+		"repeat(10,",
 	} {
 		if !strings.Contains(stylesCSS, want) {
 			t.Fatalf("styles.css missing %q", want)
@@ -286,6 +306,8 @@ func TestV3AssetsContainRequiredFeatures(t *testing.T) {
 		"/api/v1/skills/import",
 		"/api/v1/orca/discover",
 		"/api/v1/orca/workspaces/configure",
+		"/api/v1/plugins",
+		"/api/v1/system/deps-env",
 		`id: "orca"`,
 		"~/.orca/mcp.json",
 		".orca/mcp.json",
@@ -304,6 +326,10 @@ func TestV3AssetsContainRequiredFeatures(t *testing.T) {
 		"Share All Validated Items",
 		"mcps_skipped",
 		"sync share-all",
+		"check_mcp_dependencies",
+		"search_antigravity_plugins",
+		"openMCPDepsModal",
+		"install_deps",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)

@@ -31,6 +31,8 @@ func relationTableForType(raw string) (normType string, table string, ok bool) {
 		return "role", tableRole, true
 	case "skill":
 		return "skill", tableSkill, true
+	case "plugin", "antigravity_plugin":
+		return "plugin", tablePlugin, true
 	case "mcp":
 		return "mcp", tableMCPServer, true
 	default:
@@ -689,6 +691,13 @@ func (s *Store) SemanticSearch(ctx context.Context, queryVec []float32, queryTex
 		}
 		out.Skills = hits
 	}
+	if typeSet["plugin"] {
+		hits, err := s.searchPluginHits(ctx, queryVec, queryText, limit)
+		if err != nil {
+			return models.DiscoveryResult{}, err
+		}
+		out.Plugins = hits
+	}
 	if typeSet["role"] {
 		hits, err := s.searchRoleHits(ctx, queryVec, queryText, limit)
 		if err != nil {
@@ -1158,6 +1167,46 @@ func (s *Store) BootstrapContext(ctx context.Context, projectPath, task string, 
 		mcps[i] = rm.mcp
 	}
 
+	// 6. Gather validated Antigravity plugins.
+	pluginVars := map[string]any{
+		"pass_status": string(models.StatusPass),
+		"warn_status": string(models.StatusWarn),
+	}
+	pluginRows, err := queryTyped[pluginRecord](ctx, s.handle.db, "SELECT * FROM antigravity_plugin WHERE validation_status IN [$pass_status, $warn_status] ORDER BY slug ASC", pluginVars)
+	if err != nil {
+		return models.BootstrapContext{}, fmt.Errorf("bootstrap query plugins: %w", err)
+	}
+	type rankedPlugin struct {
+		plugin models.AntigravityPlugin
+		score  float64
+	}
+	rankedPlugins := make([]rankedPlugin, 0, len(pluginRows))
+	for _, rec := range pluginRows {
+		p, convErr := recordToPlugin(rec)
+		if convErr != nil {
+			return models.BootstrapContext{}, convErr
+		}
+		if p.ValidationStatus != models.StatusPass && p.ValidationStatus != models.StatusWarn {
+			continue
+		}
+		score := embeddings.CosineSimilarity(queryVec, p.Embedding)
+		score += computeLexicalBoost(cleanTask, p.Slug, p.Name, p.Description, p.Tags, p.DisplayName+" "+strings.Join(p.SuggestedPrompts, " "))
+		rankedPlugins = append(rankedPlugins, rankedPlugin{plugin: p, score: score})
+	}
+	sort.Slice(rankedPlugins, func(i, j int) bool {
+		if rankedPlugins[i].score != rankedPlugins[j].score {
+			return rankedPlugins[i].score > rankedPlugins[j].score
+		}
+		return rankedPlugins[i].plugin.Slug < rankedPlugins[j].plugin.Slug
+	})
+	if len(rankedPlugins) > limit {
+		rankedPlugins = rankedPlugins[:limit]
+	}
+	pluginsOut := make([]models.AntigravityPlugin, len(rankedPlugins))
+	for i, rp := range rankedPlugins {
+		pluginsOut[i] = rp.plugin
+	}
+
 	return models.BootstrapContext{
 		ProjectPath:       cleanProj,
 		Task:              cleanTask,
@@ -1168,6 +1217,7 @@ func (s *Store) BootstrapContext(ctx context.Context, projectPath, task string, 
 		RecommendedRoles:  roles,
 		ValidatedSkills:   skills,
 		ValidatedMCPs:     mcps,
+		ValidatedPlugins:  pluginsOut,
 		GeneratedAt:       now,
 	}, nil
 }
@@ -1247,6 +1297,7 @@ func normalizeDiscoveryTypes(types []string) map[string]bool {
 		return map[string]bool{
 			"mcp":    true,
 			"skill":  true,
+			"plugin": true,
 			"role":   true,
 			"memory": true,
 		}
@@ -1258,6 +1309,8 @@ func normalizeDiscoveryTypes(types []string) map[string]bool {
 			set["mcp"] = true
 		case "skill", "skills":
 			set["skill"] = true
+		case "plugin", "plugins", "antigravity_plugin":
+			set["plugin"] = true
 		case "role", "roles":
 			set["role"] = true
 		case "memory", "memories":

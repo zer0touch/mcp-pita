@@ -405,8 +405,8 @@ func nonZeroTime(t, fallback time.Time) time.Time {
 
 func countSyncDelta(res models.MeshSyncResult) (added, updated int) {
 	for _, r := range res.Results {
-		added += r.MCPsAdded + r.SkillsAdded + r.RolesAdded + r.MemoriesAdded
-		updated += r.MCPsUpdated + r.SkillsUpdated + r.RolesUpdated + r.MemoriesUpdated
+		added += r.MCPsAdded + r.SkillsAdded + r.PluginsAdded + r.RolesAdded + r.MemoriesAdded
+		updated += r.MCPsUpdated + r.SkillsUpdated + r.PluginsUpdated + r.RolesUpdated + r.MemoriesUpdated
 	}
 	return added, updated
 }

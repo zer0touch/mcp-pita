@@ -49,6 +49,11 @@ func validateSkillSlug(slug string) error {
 	return nil
 }
 
+// ValidateSkillRelPath validates that relPath stays strictly inside baseDir without traversal.
+func ValidateSkillRelPath(baseDir, relPath string) (string, error) {
+	return validateSkillRelPath(baseDir, relPath)
+}
+
 func validateSkillRelPath(skillDir, relPath string) (string, error) {
 	if relPath == "" {
 		return "", errors.New("skill file path cannot be empty")
@@ -97,6 +102,11 @@ func validateSkillDirPath(skillsDir, slug string) (string, error) {
 		return "", fmt.Errorf("skill slug %q escapes skills directory", slug)
 	}
 	return targetDir, nil
+}
+
+// RenderSkillMarkdown serializes skill markdown content or generates YAML frontmatter when empty.
+func RenderSkillMarkdown(skill models.Skill) string {
+	return renderSkillMarkdown(skill)
 }
 
 func renderSkillMarkdown(skill models.Skill) string {
@@ -230,6 +240,11 @@ func removeSkillDir(skillsDir, slug string) (string, bool, error) {
 		return targetDir, false, fmt.Errorf("remove skill dir %s: %w", targetDir, err)
 	}
 	return targetDir, true, nil
+}
+
+// ScanSkillsDir scans skillsDir for skill packages (<slug>/SKILL.md + auxiliary files).
+func ScanSkillsDir(skillsDir, harnessID string) ([]models.Skill, error) {
+	return scanSkillsDir(skillsDir, harnessID)
 }
 
 func scanSkillsDir(skillsDir, harnessID string) ([]models.Skill, error) {

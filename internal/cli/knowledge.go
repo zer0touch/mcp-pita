@@ -798,8 +798,8 @@ func runDiscoverCmd(ctx context.Context, opts globalOptions, args []string, f *f
 		typesLong csvSliceFlag
 		limit     = 8
 	)
-	fs.Var(&types, "type", "Item types to search (mcp,skill,role,memory)")
-	fs.Var(&typesLong, "types", "Item types to search (mcp,skill,role,memory)")
+	fs.Var(&types, "type", "Item types to search (mcp,skill,plugin,role,memory)")
+	fs.Var(&typesLong, "types", "Item types to search (mcp,skill,plugin,role,memory)")
 	fs.IntVar(&limit, "limit", 8, "Maximum results per type")
 
 	if err := fs.Parse(reorderFlags(args)); err != nil {
@@ -807,7 +807,7 @@ func runDiscoverCmd(ctx context.Context, opts globalOptions, args []string, f *f
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		_, _ = fmt.Fprintln(f.err, "error: <query> is required: discover <query> [--type mcp,skill,role,memory] [--limit 8]")
+		_, _ = fmt.Fprintln(f.err, "error: <query> is required: discover <query> [--type mcp,skill,plugin,role,memory] [--limit 8]")
 		return 2
 	}
 	if limit <= 0 {
@@ -853,6 +853,18 @@ func runDiscoverCmd(ctx context.Context, opts globalOptions, args []string, f *f
 			safeSkills = append(safeSkills, hit)
 		}
 		res.Skills = safeSkills
+	}
+	if len(res.Plugins) > 0 {
+		safePlugins := make([]models.SemanticHit, 0, len(res.Plugins))
+		for _, hit := range res.Plugins {
+			if status, ok := hit.Metadata["validation_status"].(string); ok {
+				if stVal := models.ValidationStatus(status); stVal != models.StatusPass && stVal != models.StatusWarn {
+					continue
+				}
+			}
+			safePlugins = append(safePlugins, hit)
+		}
+		res.Plugins = safePlugins
 	}
 
 	if opts.JSON {

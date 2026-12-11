@@ -253,6 +253,7 @@ func (s *Server) handleNetworkMeshSync(w http.ResponseWriter, r *http.Request) {
 type networkShareAllRequest struct {
 	MCPs     *bool `json:"mcps,omitempty"`
 	Skills   *bool `json:"skills,omitempty"`
+	Plugins  *bool `json:"plugins,omitempty"`
 	Roles    *bool `json:"roles,omitempty"`
 	Memories *bool `json:"memories,omitempty"`
 }
@@ -269,15 +270,16 @@ func (s *Server) handleNetworkShareAll(w http.ResponseWriter, r *http.Request) {
 
 	includeMCPs := req.MCPs == nil || *req.MCPs
 	includeSkills := req.Skills == nil || *req.Skills
+	includePlugins := req.Plugins == nil || *req.Plugins
 	includeRoles := req.Roles == nil || *req.Roles
 	includeMemories := req.Memories != nil && *req.Memories // default false to avoid unexpectedly sharing local memories
 
 	ctx := r.Context()
 	var (
-		mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated int
-		mcpsSkipped, skillsSkipped, memoriesSkipped               int
-		shareableMCPs, shareableSkills                            int
-		shareableRoles, shareableMemories                         int
+		mcpsUpdated, skillsUpdated, pluginsUpdated, rolesUpdated, memoriesUpdated int
+		mcpsSkipped, skillsSkipped, pluginsSkipped, memoriesSkipped               int
+		shareableMCPs, shareableSkills, shareablePlugins                          int
+		shareableRoles, shareableMemories                                         int
 	)
 
 	allMCPs, err := s.cfg.Store.ListMCPs(ctx, models.MCPFilter{})
@@ -327,6 +329,30 @@ func (s *Server) handleNetworkShareAll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	allPlugins, err := s.cfg.Store.ListPlugins(ctx, models.PluginFilter{})
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list plugins: %v", err))
+		return
+	}
+	for _, plug := range allPlugins {
+		safe := plug.ValidationStatus == models.StatusPass || plug.ValidationStatus == models.StatusWarn
+		if !safe {
+			pluginsSkipped++
+			continue
+		}
+		if includePlugins && !plug.Shareable {
+			plug.Shareable = true
+			if err := s.cfg.Store.UpsertPlugin(ctx, &plug); err != nil {
+				writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("share plugin %q: %v", plug.Slug, err))
+				return
+			}
+			pluginsUpdated++
+		}
+		if plug.Shareable {
+			shareablePlugins++
+		}
+	}
+
 	allRoles, err := s.cfg.Store.ListRoles(ctx, models.RoleFilter{})
 	if err != nil {
 		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list roles: %v", err))
@@ -371,13 +397,13 @@ func (s *Server) handleNetworkShareAll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	totalUpdated := mcpsUpdated + skillsUpdated + rolesUpdated + memoriesUpdated
+	totalUpdated := mcpsUpdated + skillsUpdated + pluginsUpdated + rolesUpdated + memoriesUpdated
 	if totalUpdated > 0 {
 		_ = s.cfg.Store.AppendAudit(
 			ctx,
 			"network_share_all",
 			"catalogue",
-			fmt.Sprintf("mcps=%d skills=%d roles=%d memories=%d", mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated),
+			fmt.Sprintf("mcps=%d skills=%d plugins=%d roles=%d memories=%d", mcpsUpdated, skillsUpdated, pluginsUpdated, rolesUpdated, memoriesUpdated),
 		)
 		s.cfg.Discovery.BroadcastNow(ctx)
 	}
@@ -385,14 +411,17 @@ func (s *Server) handleNetworkShareAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mcps_updated":       mcpsUpdated,
 		"skills_updated":     skillsUpdated,
+		"plugins_updated":    pluginsUpdated,
 		"roles_updated":      rolesUpdated,
 		"memories_updated":   memoriesUpdated,
 		"total_updated":      totalUpdated,
 		"mcps_skipped":       mcpsSkipped,
 		"skills_skipped":     skillsSkipped,
+		"plugins_skipped":    pluginsSkipped,
 		"memories_skipped":   memoriesSkipped,
 		"shareable_mcps":     shareableMCPs,
 		"shareable_skills":   shareableSkills,
+		"shareable_plugins":  shareablePlugins,
 		"shareable_roles":    shareableRoles,
 		"shareable_memories": shareableMemories,
 	})
@@ -458,6 +487,7 @@ func (s *Server) handleShareManifest(w http.ResponseWriter, r *http.Request) {
 		"generated_at":   bundle.GeneratedAt,
 		"mcp_count":      len(bundle.MCPServers),
 		"skill_count":    len(bundle.Skills),
+		"plugin_count":   len(bundle.Plugins),
 		"role_count":     len(bundle.Roles),
 		"memory_count":   len(bundle.Memories),
 		"token_required": s.cfg.ShareToken != "",
@@ -505,6 +535,20 @@ func (s *Server) handleShareSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"skills": bundle.Skills,
+	})
+}
+
+func (s *Server) handleSharePlugins(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	bundle, err := network.BuildShareBundle(r.Context(), s.cfg.Store, s.cfg.NodeName, s.cfg.Version)
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("build share plugins: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugins": bundle.Plugins,
 	})
 }
 

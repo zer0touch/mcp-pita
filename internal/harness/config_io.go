@@ -140,6 +140,11 @@ func writeConfigMapAtomic(path, format string, root map[string]any, mode os.File
 	return writeFileAtomic(path, data, mode)
 }
 
+// WriteFileAtomic safely creates or replaces path via a temporary file rename.
+func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomic(path, data, mode)
+}
+
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -181,6 +186,11 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// StripJSONC removes comments and trailing commas from JSONC payloads outside string literals.
+func StripJSONC(data []byte) []byte {
+	return stripJSONC(data)
 }
 
 // stripJSONC removes // line comments, /* */ block comments, and trailing commas

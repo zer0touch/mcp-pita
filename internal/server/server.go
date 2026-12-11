@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/deps"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/mcpserver"
@@ -41,6 +42,7 @@ type Config struct {
 	AgentScanner    *agentscan.Scanner    // defaults to agentscan.NewScanner("", "", 0) when nil in New
 	Orca            *orca.Client          // defaults to orca.NewClient(cfg.Registry.Env()) when nil in New
 	Importer        *skillimport.Importer // defaults to skillimport.NewImporter(...) when nil in New
+	DepsRunner      *deps.Runner          // defaults to deps.NewDefaultRunner() when nil in New
 	Version         string
 	NodeName        string
 	BindAddr        string
@@ -73,6 +75,9 @@ func New(cfg Config) *Server {
 	if cfg.Importer == nil {
 		cfg.Importer = skillimport.NewImporter(cfg.Store, cfg.Embedder, cfg.AgentScanner)
 	}
+	if cfg.DepsRunner == nil {
+		cfg.DepsRunner = deps.NewDefaultRunner()
+	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
 	}
@@ -91,6 +96,7 @@ func New(cfg Config) *Server {
 			AgentScanner:      cfg.AgentScanner,
 			Orca:              cfg.Orca,
 			Importer:          cfg.Importer,
+			DepsRunner:        cfg.DepsRunner,
 			Discovery:         cfg.Discovery,
 			AutoSync:          cfg.AutoSync,
 			Version:           cfg.Version,
@@ -124,6 +130,13 @@ func (s *Server) skillImporter() *skillimport.Importer {
 	return skillimport.NewImporter(s.cfg.Store, s.embedder(), s.scannerForRequest(""))
 }
 
+func (s *Server) depsRunner() *deps.Runner {
+	if s.cfg.DepsRunner != nil {
+		return s.cfg.DepsRunner
+	}
+	return deps.NewDefaultRunner()
+}
+
 func (s *Server) scannerForRequest(agentScanner string) *agentscan.Scanner {
 	base := s.cfg.AgentScanner
 	if base == nil {
@@ -152,8 +165,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/mcps/{slug}", s.handleUpdateMCP)
 	mux.HandleFunc("DELETE /api/v1/mcps/{slug}", s.handleDeleteMCP)
 	mux.HandleFunc("GET /api/v1/mcps/{slug}/snippets", s.handleMCPSnippets)
+	mux.HandleFunc("GET /api/v1/mcps/{slug}/deps", s.handleCheckMCPDeps)
+	mux.HandleFunc("POST /api/v1/mcps/{slug}/deps/install", s.handleInstallMCPDeps)
 	mux.HandleFunc("POST /api/v1/mcps/{slug}/apply", s.handleApplyMCP)
 	mux.HandleFunc("POST /api/v1/mcps/{slug}/remove", s.handleRemoveMCP)
+	mux.HandleFunc("GET /api/v1/system/deps-env", s.handleDepsEnv)
 
 	mux.HandleFunc("GET /api/v1/skills", s.handleListSkills)
 	mux.HandleFunc("POST /api/v1/skills", s.handleCreateSkill)
@@ -165,6 +181,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/skills/{slug}/revalidate", s.handleRevalidateSkill)
 	mux.HandleFunc("POST /api/v1/skills/{slug}/apply", s.handleApplySkill)
 	mux.HandleFunc("POST /api/v1/skills/{slug}/remove", s.handleRemoveSkill)
+
+	mux.HandleFunc("GET /api/v1/plugins", s.handleListPlugins)
+	mux.HandleFunc("POST /api/v1/plugins", s.handleCreatePlugin)
+	mux.HandleFunc("POST /api/v1/plugins/build", s.handleBuildPlugin)
+	mux.HandleFunc("POST /api/v1/plugins/import", s.handleImportPlugin)
+	mux.HandleFunc("POST /api/v1/plugins/validate", s.handleValidatePlugin)
+	mux.HandleFunc("GET /api/v1/plugins/installed", s.handleListInstalledPlugins)
+	mux.HandleFunc("POST /api/v1/plugins/scan", s.handleScanPlugins)
+	mux.HandleFunc("GET /api/v1/plugins/{slug}", s.handleGetPlugin)
+	mux.HandleFunc("PUT /api/v1/plugins/{slug}", s.handleUpdatePlugin)
+	mux.HandleFunc("DELETE /api/v1/plugins/{slug}", s.handleDeletePlugin)
+	mux.HandleFunc("POST /api/v1/plugins/{slug}/revalidate", s.handleRevalidatePlugin)
+	mux.HandleFunc("POST /api/v1/plugins/{slug}/apply", s.handleApplyPlugin)
+	mux.HandleFunc("POST /api/v1/plugins/{slug}/remove", s.handleRemovePlugin)
 
 	mux.HandleFunc("GET /api/v1/harnesses", s.handleListHarnesses)
 	mux.HandleFunc("POST /api/v1/harnesses/scan", s.handleScanHarnesses)
@@ -215,6 +245,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /share/v1/catalogue", s.shareAuthMiddleware(http.HandlerFunc(s.handleShareCatalogue)))
 	mux.Handle("GET /share/v1/mcps", s.shareAuthMiddleware(http.HandlerFunc(s.handleShareMCPs)))
 	mux.Handle("GET /share/v1/skills", s.shareAuthMiddleware(http.HandlerFunc(s.handleShareSkills)))
+	mux.Handle("GET /share/v1/plugins", s.shareAuthMiddleware(http.HandlerFunc(s.handleSharePlugins)))
 	mux.Handle("/share/", s.shareAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusNotFound, "share endpoint not found")
 	})))
@@ -350,10 +381,11 @@ func (s *Server) executeRemove(w http.ResponseWriter, r *http.Request, itemType,
 }
 
 type applyRequest struct {
-	Targets    []string     `json:"targets"`
-	Harnesses  []string     `json:"harnesses"`
-	Scope      models.Scope `json:"scope"`
-	ProjectDir string       `json:"project_dir"`
+	Targets     []string     `json:"targets"`
+	Harnesses   []string     `json:"harnesses"`
+	Scope       models.Scope `json:"scope"`
+	ProjectDir  string       `json:"project_dir"`
+	InstallDeps bool         `json:"install_deps,omitempty"`
 }
 
 func (r applyRequest) effectiveTargets() []string {

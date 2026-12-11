@@ -10,6 +10,7 @@ import (
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/models"
+	"github.com/zer0touch/mcp-pita/internal/plugins"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/terminal"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -748,6 +749,18 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		}
 		res.Skills = safeSkills
 	}
+	if len(res.Plugins) > 0 {
+		safePlugins := make([]models.SemanticHit, 0, len(res.Plugins))
+		for _, hit := range res.Plugins {
+			if status, ok := hit.Metadata["validation_status"].(string); ok {
+				if !isAllowedSkillStatus(models.ValidationStatus(status)) {
+					continue
+				}
+			}
+			safePlugins = append(safePlugins, hit)
+		}
+		res.Plugins = safePlugins
+	}
 
 	writeJSON(w, http.StatusOK, res)
 }
@@ -806,6 +819,9 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range boot.ValidatedMCPs {
 		boot.ValidatedMCPs[i] = validator.RedactMCPForSharing(boot.ValidatedMCPs[i])
+	}
+	for i := range boot.ValidatedPlugins {
+		boot.ValidatedPlugins[i] = plugins.RedactPluginForSharing(boot.ValidatedPlugins[i])
 	}
 
 	writeJSON(w, http.StatusOK, boot)

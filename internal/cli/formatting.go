@@ -180,6 +180,20 @@ func (f *formatter) printMCPDetail(m *models.MCPServer) {
 			_, _ = fmt.Fprintf(f.out, "Header Keys: %s\n", strings.Join(sortedMapKeys(m.Headers), ", "))
 		}
 	}
+	if len(m.Dependencies) > 0 {
+		depNames := make([]string, 0, len(m.Dependencies))
+		for _, d := range m.Dependencies {
+			lbl := d.Name
+			if d.MinVersion != "" {
+				lbl += ">=" + d.MinVersion
+			}
+			if d.Optional {
+				lbl += "(opt)"
+			}
+			depNames = append(depNames, lbl)
+		}
+		_, _ = fmt.Fprintf(f.out, "Deps:        %s\n", strings.Join(depNames, ", "))
+	}
 	if len(m.Tags) > 0 {
 		_, _ = fmt.Fprintf(f.out, "Tags:        %s\n", strings.Join(m.Tags, ", "))
 	}
@@ -456,10 +470,14 @@ func (f *formatter) printSyncResult(res models.SyncResult) {
 	_, _ = fmt.Fprintf(f.out, "Peer: %s\n", res.PeerURL)
 	_, _ = fmt.Fprintf(f.out, "  MCPs:     +%d added, ~%d updated\n", res.MCPsAdded, res.MCPsUpdated)
 	_, _ = fmt.Fprintf(f.out, "  Skills:   +%d added, ~%d updated, %d rejected\n", res.SkillsAdded, res.SkillsUpdated, len(res.SkillsRejected))
+	_, _ = fmt.Fprintf(f.out, "  Plugins:  +%d added, ~%d updated, %d skipped, %d rejected\n", res.PluginsAdded, res.PluginsUpdated, res.PluginsSkipped, len(res.PluginsRejected))
 	_, _ = fmt.Fprintf(f.out, "  Roles:    +%d added, ~%d updated\n", res.RolesAdded, res.RolesUpdated)
 	_, _ = fmt.Fprintf(f.out, "  Memories: +%d added, ~%d updated\n", res.MemoriesAdded, res.MemoriesUpdated)
 	for _, rej := range res.SkillsRejected {
 		_, _ = fmt.Fprintf(f.out, "  Rejected skill %q (%s, risk=%d): %s\n", rej.Slug, rej.Status, rej.RiskScore, rej.Reason)
+	}
+	for _, rej := range res.PluginsRejected {
+		_, _ = fmt.Fprintf(f.out, "  Rejected plugin %q (%s, risk=%d): %s\n", rej.Slug, rej.Status, rej.RiskScore, rej.Reason)
 	}
 	for _, e := range res.Errors {
 		_, _ = fmt.Fprintf(f.err, "  Error: %s\n", e)
@@ -482,7 +500,7 @@ func (f *formatter) printDiscoveredPeers(peers []models.DiscoveredPeer) {
 		if p.SavedPeer {
 			saved = "yes"
 		}
-		counts := fmt.Sprintf("M:%d S:%d R:%d K:%d", p.MCPCount, p.SkillCount, p.RoleCount, p.MemoryCount)
+		counts := fmt.Sprintf("M:%d S:%d P:%d R:%d K:%d", p.MCPCount, p.SkillCount, p.PluginCount, p.RoleCount, p.MemoryCount)
 		rows = append(rows, []string{
 			p.NodeName,
 			p.URL,
@@ -679,10 +697,11 @@ func (f *formatter) printDiscoveryResult(res models.DiscoveryResult) {
 
 	printSection("MCP Servers", res.MCPs)
 	printSection("Validated Skills", res.Skills)
+	printSection("Antigravity Plugins", res.Plugins)
 	printSection("Roles", res.Roles)
 	printSection("Memories", res.Memories)
 
-	if len(res.MCPs) == 0 && len(res.Skills) == 0 && len(res.Roles) == 0 && len(res.Memories) == 0 {
+	if len(res.MCPs) == 0 && len(res.Skills) == 0 && len(res.Plugins) == 0 && len(res.Roles) == 0 && len(res.Memories) == 0 {
 		_, _ = fmt.Fprintln(f.out, "No matching items found.")
 	}
 }
@@ -724,6 +743,10 @@ func (f *formatter) printBootstrapContext(boot models.BootstrapContext) {
 	if len(boot.ValidatedMCPs) > 0 {
 		_, _ = fmt.Fprintf(f.out, "\nValidated MCP Servers (%d):\n", len(boot.ValidatedMCPs))
 		f.printMCPList(boot.ValidatedMCPs)
+	}
+	if len(boot.ValidatedPlugins) > 0 {
+		_, _ = fmt.Fprintf(f.out, "\nValidated Antigravity Plugins (%d):\n", len(boot.ValidatedPlugins))
+		f.printPluginList(boot.ValidatedPlugins)
 	}
 }
 
@@ -995,4 +1018,179 @@ func truncateCol(s string, max int) string {
 		return s
 	}
 	return s[:max-3] + "..."
+}
+
+func (f *formatter) printHostDepsEnv(env models.HostEnvironmentInfo) {
+	_, _ = fmt.Fprintf(f.out, "Host Environment: %s/%s (shell=%s, elevated=%t, primary=%s)\n",
+		env.OS, env.Arch, env.Shell, env.Elevated, env.PrimaryManager)
+	printGroup := func(label string, mgrs []models.PackageManagerInfo) {
+		var rows [][]string
+		for _, m := range mgrs {
+			avail := "no"
+			if m.Available {
+				avail = "yes"
+			}
+			primary := ""
+			if m.Primary {
+				primary = "*"
+			}
+			rows = append(rows, []string{m.ID + primary, m.Command, avail, truncateCol(m.Path, 42)})
+		}
+		if len(rows) > 0 {
+			_, _ = fmt.Fprintf(f.out, "\n%s:\n", label)
+			writeTable(f.out, []string{"MANAGER", "CMD", "AVAILABLE", "PATH"}, rows)
+		}
+	}
+	printGroup("System Package Managers", env.SystemManagers)
+	printGroup("Ecosystem Managers", env.EcosystemManagers)
+}
+
+func (f *formatter) printDepCheckReport(rep models.DependencyCheckReport) {
+	_, _ = fmt.Fprintf(f.out, "MCP Dependencies: %s (%s) on %s/%s [primary=%s, all_satisfied=%t, missing=%d]\n",
+		rep.MCPSlug, rep.MCPName, rep.Environment.OS, rep.Environment.Arch, rep.Environment.PrimaryManager, rep.AllSatisfied, rep.MissingCount)
+	if len(rep.Dependencies) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No required or inferred dependencies.")
+		return
+	}
+	rows := make([][]string, 0, len(rep.Dependencies))
+	for _, it := range rep.Dependencies {
+		status := f.badge("MISSING", "31;1")
+		if it.Satisfied {
+			status = f.badge("OK", "32;1")
+		} else if it.Dependency.Optional {
+			status = f.badge("OPT-MISS", "33;1")
+		}
+		origin := "mapped"
+		if it.Inferred {
+			origin = "inferred"
+		}
+		planCmd := it.Error
+		if it.InstallPlan != nil {
+			planCmd = it.InstallPlan.DisplayCmd
+		}
+		verOrPath := it.Version
+		if verOrPath == "" {
+			verOrPath = it.FoundPath
+		}
+		rows = append(rows, []string{
+			it.Dependency.Name,
+			origin,
+			status,
+			truncateCol(verOrPath, 24),
+			truncateCol(planCmd, 48),
+		})
+	}
+	writeTable(f.out, []string{"DEP", "SOURCE", "STATUS", "VERSION/PATH", "INSTALL PLAN / NOTE"}, rows)
+}
+
+func (f *formatter) printDepInstallReport(rep models.DependencyInstallReport) {
+	_, _ = fmt.Fprintf(f.out, "Dependency Install (%s, dry_run=%t, all_satisfied=%t):\n",
+		rep.MCPSlug, rep.DryRun, rep.AllSatisfied)
+	rows := make([][]string, 0, len(rep.Results))
+	for _, r := range rep.Results {
+		cmd := ""
+		if r.Plan != nil {
+			cmd = r.Plan.DisplayCmd
+		}
+		detail := r.Error
+		if detail == "" {
+			detail = cmd
+		}
+		rows = append(rows, []string{r.Name, r.Status, truncateCol(detail, 56)})
+	}
+	writeTable(f.out, []string{"DEP", "RESULT", "COMMAND / ERROR"}, rows)
+	for _, e := range rep.Errors {
+		_, _ = fmt.Fprintf(f.err, "  error: %s\n", e)
+	}
+}
+
+func (f *formatter) printPluginList(items []models.AntigravityPlugin) {
+	if len(items) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No Antigravity plugins found.")
+		return
+	}
+	rows := make([][]string, 0, len(items))
+	for _, p := range items {
+		share := "no"
+		if p.Shareable {
+			share = "yes"
+		}
+		comps := fmt.Sprintf("M:%d S:%d A:%d R:%d", len(p.MCPServers), len(p.Skills), len(p.Agents), len(p.Rules))
+		rows = append(rows, []string{
+			p.Slug,
+			f.statusBadge(p.ValidationStatus),
+			fmt.Sprintf("%d", p.RiskScore),
+			comps,
+			share,
+			truncateCol(p.Description, 34),
+		})
+	}
+	writeTable(f.out, []string{"SLUG", "STATUS", "RISK", "COMPONENTS", "SHARE", "DESCRIPTION"}, rows)
+}
+
+func (f *formatter) printPluginDetail(p *models.AntigravityPlugin) {
+	_, _ = fmt.Fprintf(f.out, "Slug:        %s\n", p.Slug)
+	_, _ = fmt.Fprintf(f.out, "Name:        %s\n", p.Name)
+	if p.DisplayName != "" {
+		_, _ = fmt.Fprintf(f.out, "DisplayName: %s\n", p.DisplayName)
+	}
+	if p.Version != "" {
+		_, _ = fmt.Fprintf(f.out, "Version:     %s\n", p.Version)
+	}
+	if p.Description != "" {
+		_, _ = fmt.Fprintf(f.out, "Description: %s\n", p.Description)
+	}
+	if p.Author != "" {
+		_, _ = fmt.Fprintf(f.out, "Author:      %s\n", p.Author)
+	}
+	if p.Homepage != "" {
+		_, _ = fmt.Fprintf(f.out, "Homepage:    %s\n", p.Homepage)
+	}
+	if p.Repository != "" {
+		_, _ = fmt.Fprintf(f.out, "Repository:  %s\n", p.Repository)
+	}
+	_, _ = fmt.Fprintf(f.out, "Status:      %s (risk=%d)\n", p.ValidationStatus, p.RiskScore)
+	_, _ = fmt.Fprintf(f.out, "Shareable:   %t\n", p.Shareable)
+	if p.SHA256 != "" {
+		_, _ = fmt.Fprintf(f.out, "SHA256:      %s\n", p.SHA256)
+	}
+	_, _ = fmt.Fprintf(f.out, "Components:  MCPs=%d Skills=%d Agents=%d Rules=%d Hooks=%t\n",
+		len(p.MCPServers), len(p.Skills), len(p.Agents), len(p.Rules), strings.TrimSpace(p.HooksJSON) != "")
+	if len(p.Tags) > 0 {
+		_, _ = fmt.Fprintf(f.out, "Tags:        %s\n", strings.Join(p.Tags, ", "))
+	}
+	if p.Validation != nil {
+		_, _ = fmt.Fprintln(f.out)
+		f.printValidationReportTo(f.out, *p.Validation)
+	}
+}
+
+func (f *formatter) printInstalledPlugins(items []models.InstalledAntigravityPlugin) {
+	if len(items) == 0 {
+		_, _ = fmt.Fprintln(f.out, "No Antigravity plugins installed on disk.")
+		return
+	}
+	rows := make([][]string, 0, len(items))
+	for _, it := range items {
+		enabled := "enabled"
+		if !it.Enabled {
+			enabled = "disabled"
+		}
+		if it.ReadOnly {
+			enabled += " (ro)"
+		}
+		comps := fmt.Sprintf("M:%d S:%d A:%d R:%d", len(it.MCPServers), len(it.Skills), len(it.Agents), len(it.Rules))
+		if it.HasHooks {
+			comps += " H"
+		}
+		rows = append(rows, []string{
+			it.DirName,
+			it.Scope,
+			enabled,
+			comps,
+			it.CatalogSlug,
+			truncateCol(it.Path, 42),
+		})
+	}
+	writeTable(f.out, []string{"DIR", "SCOPE", "STATE", "COMPONENTS", "CATALOG", "PATH"}, rows)
 }

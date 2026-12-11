@@ -19,6 +19,7 @@ const (
 
 	tableMCPServer    = "mcp_server"
 	tableSkill        = "skill"
+	tablePlugin       = "antigravity_plugin"
 	tableRole         = "role"
 	tableMemory       = "memory"
 	tableRelatesTo    = "relates_to"
@@ -44,6 +45,15 @@ var schemaStatements = []string{
 	`DEFINE INDEX IF NOT EXISTS idx_skill_slug ON skill FIELDS slug UNIQUE;`,
 	`DEFINE INDEX IF NOT EXISTS idx_skill_status ON skill FIELDS validation_status;`,
 	`DEFINE INDEX IF NOT EXISTS idx_skill_embedding ON skill FIELDS embedding HNSW DIMENSION 384 DIST COSINE TYPE F32;`,
+
+	`DEFINE TABLE IF NOT EXISTS antigravity_plugin SCHEMALESS;`,
+	`DEFINE FIELD IF NOT EXISTS uid ON antigravity_plugin TYPE string;`,
+	`DEFINE FIELD IF NOT EXISTS slug ON antigravity_plugin TYPE string;`,
+	`DEFINE FIELD IF NOT EXISTS validation_status ON antigravity_plugin TYPE string;`,
+	`DEFINE FIELD IF NOT EXISTS embedding ON antigravity_plugin TYPE option<array<float>>;`,
+	`DEFINE INDEX IF NOT EXISTS idx_plugin_slug ON antigravity_plugin FIELDS slug UNIQUE;`,
+	`DEFINE INDEX IF NOT EXISTS idx_plugin_status ON antigravity_plugin FIELDS validation_status;`,
+	`DEFINE INDEX IF NOT EXISTS idx_plugin_embedding ON antigravity_plugin FIELDS embedding HNSW DIMENSION 384 DIST COSINE TYPE F32;`,
 
 	`DEFINE TABLE IF NOT EXISTS role SCHEMALESS;`,
 	`DEFINE FIELD IF NOT EXISTS uid ON role TYPE string;`,
@@ -122,27 +132,28 @@ func migrateDriver(ctx context.Context, db surrealdb.Driver) error {
 }
 
 type mcpRecord struct {
-	UID            string    `cbor:"uid"`
-	Slug           string    `cbor:"slug"`
-	Name           string    `cbor:"name"`
-	Description    string    `cbor:"description"`
-	Transport      string    `cbor:"transport"`
-	Command        string    `cbor:"command"`
-	ArgsJSON       string    `cbor:"args_json"`
-	URL            string    `cbor:"url"`
-	HeadersJSON    string    `cbor:"headers_json"`
-	EnvJSON        string    `cbor:"env_json"`
-	Cwd            string    `cbor:"cwd"`
-	TagsJSON       string    `cbor:"tags_json"`
-	Source         string    `cbor:"source"`
-	Validated      bool      `cbor:"validated"`
-	ValidationJSON string    `cbor:"validation_json"`
-	Shareable      bool      `cbor:"shareable"`
-	Embedding      []float32 `cbor:"embedding,omitempty"`
-	EmbeddingAlt   []float32 `cbor:"embedding_alt,omitempty"`
-	EmbeddingModel string    `cbor:"embedding_model"`
-	CreatedAt      time.Time `cbor:"created_at"`
-	UpdatedAt      time.Time `cbor:"updated_at"`
+	UID              string    `cbor:"uid"`
+	Slug             string    `cbor:"slug"`
+	Name             string    `cbor:"name"`
+	Description      string    `cbor:"description"`
+	Transport        string    `cbor:"transport"`
+	Command          string    `cbor:"command"`
+	ArgsJSON         string    `cbor:"args_json"`
+	URL              string    `cbor:"url"`
+	HeadersJSON      string    `cbor:"headers_json"`
+	EnvJSON          string    `cbor:"env_json"`
+	Cwd              string    `cbor:"cwd"`
+	DependenciesJSON string    `cbor:"dependencies_json"`
+	TagsJSON         string    `cbor:"tags_json"`
+	Source           string    `cbor:"source"`
+	Validated        bool      `cbor:"validated"`
+	ValidationJSON   string    `cbor:"validation_json"`
+	Shareable        bool      `cbor:"shareable"`
+	Embedding        []float32 `cbor:"embedding,omitempty"`
+	EmbeddingAlt     []float32 `cbor:"embedding_alt,omitempty"`
+	EmbeddingModel   string    `cbor:"embedding_model"`
+	CreatedAt        time.Time `cbor:"created_at"`
+	UpdatedAt        time.Time `cbor:"updated_at"`
 }
 
 type skillRecord struct {
@@ -312,33 +323,38 @@ func mcpToRecord(m *models.MCPServer) (mcpRecord, error) {
 	if err != nil {
 		return mcpRecord{}, fmt.Errorf("marshal mcp tags: %w", err)
 	}
+	depsJSON, err := marshalDependencies(m.Dependencies)
+	if err != nil {
+		return mcpRecord{}, fmt.Errorf("marshal mcp dependencies: %w", err)
+	}
 	validationJSON, err := marshalValidation(m.Validation)
 	if err != nil {
 		return mcpRecord{}, fmt.Errorf("marshal mcp validation: %w", err)
 	}
 	emb, embAlt := packEmbedding(m.Embedding)
 	return mcpRecord{
-		UID:            m.ID,
-		Slug:           m.Slug,
-		Name:           m.Name,
-		Description:    m.Description,
-		Transport:      string(m.Transport),
-		Command:        m.Command,
-		ArgsJSON:       argsJSON,
-		URL:            m.URL,
-		HeadersJSON:    headersJSON,
-		EnvJSON:        envJSON,
-		Cwd:            m.Cwd,
-		TagsJSON:       tagsJSON,
-		Source:         m.Source,
-		Validated:      m.Validated,
-		ValidationJSON: validationJSON,
-		Shareable:      m.Shareable,
-		Embedding:      emb,
-		EmbeddingAlt:   embAlt,
-		EmbeddingModel: m.EmbeddingModel,
-		CreatedAt:      m.CreatedAt.UTC().Round(0),
-		UpdatedAt:      m.UpdatedAt.UTC().Round(0),
+		UID:              m.ID,
+		Slug:             m.Slug,
+		Name:             m.Name,
+		Description:      m.Description,
+		Transport:        string(m.Transport),
+		Command:          m.Command,
+		ArgsJSON:         argsJSON,
+		URL:              m.URL,
+		HeadersJSON:      headersJSON,
+		EnvJSON:          envJSON,
+		Cwd:              m.Cwd,
+		DependenciesJSON: depsJSON,
+		TagsJSON:         tagsJSON,
+		Source:           m.Source,
+		Validated:        m.Validated,
+		ValidationJSON:   validationJSON,
+		Shareable:        m.Shareable,
+		Embedding:        emb,
+		EmbeddingAlt:     embAlt,
+		EmbeddingModel:   m.EmbeddingModel,
+		CreatedAt:        m.CreatedAt.UTC().Round(0),
+		UpdatedAt:        m.UpdatedAt.UTC().Round(0),
 	}, nil
 }
 
@@ -354,6 +370,10 @@ func recordToMCP(rec mcpRecord) (models.MCPServer, error) {
 	env, err := unmarshalStringMap(rec.EnvJSON)
 	if err != nil {
 		return models.MCPServer{}, fmt.Errorf("unmarshal mcp env: %w", err)
+	}
+	deps, err := unmarshalDependencies(rec.DependenciesJSON)
+	if err != nil {
+		return models.MCPServer{}, fmt.Errorf("unmarshal mcp dependencies: %w", err)
 	}
 	tags, err := unmarshalStringSlice(rec.TagsJSON)
 	if err != nil {
@@ -375,6 +395,7 @@ func recordToMCP(rec mcpRecord) (models.MCPServer, error) {
 		Headers:        headers,
 		Env:            env,
 		Cwd:            rec.Cwd,
+		Dependencies:   deps,
 		Tags:           tags,
 		Source:         rec.Source,
 		Validated:      rec.Validated,
@@ -767,4 +788,210 @@ func unmarshalValidation(raw string) (*models.ValidationReport, error) {
 		return nil, err
 	}
 	return &out, nil
+}
+
+func marshalDependencies(deps []models.MCPDependency) (string, error) {
+	if len(deps) == 0 {
+		return "[]", nil
+	}
+	data, err := json.Marshal(deps)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func unmarshalDependencies(raw string) ([]models.MCPDependency, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil, nil
+	}
+	var out []models.MCPDependency
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type pluginRecord struct {
+	UID                  string    `cbor:"uid"`
+	Slug                 string    `cbor:"slug"`
+	Name                 string    `cbor:"name"`
+	DisplayName          string    `cbor:"display_name"`
+	Version              string    `cbor:"version"`
+	Description          string    `cbor:"description"`
+	Author               string    `cbor:"author"`
+	AuthorURL            string    `cbor:"author_url"`
+	Homepage             string    `cbor:"homepage"`
+	Repository           string    `cbor:"repository"`
+	Logo                 string    `cbor:"logo"`
+	SuggestedPromptsJSON string    `cbor:"suggested_prompts_json"`
+	DisabledByDefault    bool      `cbor:"disabled_by_default"`
+	ManifestJSON         string    `cbor:"manifest_json"`
+	Readme               string    `cbor:"readme"`
+	MCPConfig            string    `cbor:"mcp_config"`
+	HooksJSON            string    `cbor:"hooks_json"`
+	RulesJSON            string    `cbor:"rules_json"`
+	AgentsJSON           string    `cbor:"agents_json"`
+	SkillsJSON           string    `cbor:"skills_json"`
+	MCPServersJSON       string    `cbor:"mcp_servers_json"`
+	ExtraFilesJSON       string    `cbor:"extra_files_json"`
+	TagsJSON             string    `cbor:"tags_json"`
+	Source               string    `cbor:"source"`
+	SHA256               string    `cbor:"sha256"`
+	ValidationStatus     string    `cbor:"validation_status"`
+	RiskScore            int       `cbor:"risk_score"`
+	ValidationJSON       string    `cbor:"validation_json"`
+	Shareable            bool      `cbor:"shareable"`
+	Embedding            []float32 `cbor:"embedding,omitempty"`
+	EmbeddingAlt         []float32 `cbor:"embedding_alt,omitempty"`
+	EmbeddingModel       string    `cbor:"embedding_model"`
+	CreatedAt            time.Time `cbor:"created_at"`
+	UpdatedAt            time.Time `cbor:"updated_at"`
+}
+
+func pluginToRecord(p *models.AntigravityPlugin) (pluginRecord, error) {
+	promptsJSON, err := marshalStringSlice(p.SuggestedPrompts)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin suggested prompts: %w", err)
+	}
+	rulesJSON, err := marshalStringMap(p.Rules)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin rules: %w", err)
+	}
+	agentsJSON, err := marshalStringMap(p.Agents)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin agents: %w", err)
+	}
+	extraJSON, err := marshalStringMap(p.ExtraFiles)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin extra files: %w", err)
+	}
+	tagsJSON, err := marshalStringSlice(p.Tags)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin tags: %w", err)
+	}
+	skillsBytes, err := json.Marshal(p.Skills)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin skills: %w", err)
+	}
+	mcpBytes, err := json.Marshal(p.MCPServers)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin mcp servers: %w", err)
+	}
+	validationJSON, err := marshalValidation(p.Validation)
+	if err != nil {
+		return pluginRecord{}, fmt.Errorf("marshal plugin validation: %w", err)
+	}
+	emb, embAlt := packEmbedding(p.Embedding)
+	return pluginRecord{
+		UID:                  p.ID,
+		Slug:                 p.Slug,
+		Name:                 p.Name,
+		DisplayName:          p.DisplayName,
+		Version:              p.Version,
+		Description:          p.Description,
+		Author:               p.Author,
+		AuthorURL:            p.AuthorURL,
+		Homepage:             p.Homepage,
+		Repository:           p.Repository,
+		Logo:                 p.Logo,
+		SuggestedPromptsJSON: promptsJSON,
+		DisabledByDefault:    p.DisabledByDefault,
+		ManifestJSON:         p.ManifestJSON,
+		Readme:               p.Readme,
+		MCPConfig:            p.MCPConfig,
+		HooksJSON:            p.HooksJSON,
+		RulesJSON:            rulesJSON,
+		AgentsJSON:           agentsJSON,
+		SkillsJSON:           string(skillsBytes),
+		MCPServersJSON:       string(mcpBytes),
+		ExtraFilesJSON:       extraJSON,
+		TagsJSON:             tagsJSON,
+		Source:               p.Source,
+		SHA256:               p.SHA256,
+		ValidationStatus:     string(p.ValidationStatus),
+		RiskScore:            p.RiskScore,
+		ValidationJSON:       validationJSON,
+		Shareable:            p.Shareable,
+		Embedding:            emb,
+		EmbeddingAlt:         embAlt,
+		EmbeddingModel:       p.EmbeddingModel,
+		CreatedAt:            p.CreatedAt.UTC().Round(0),
+		UpdatedAt:            p.UpdatedAt.UTC().Round(0),
+	}, nil
+}
+
+func recordToPlugin(rec pluginRecord) (models.AntigravityPlugin, error) {
+	prompts, err := unmarshalStringSlice(rec.SuggestedPromptsJSON)
+	if err != nil {
+		return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin suggested prompts: %w", err)
+	}
+	rules, err := unmarshalStringMap(rec.RulesJSON)
+	if err != nil {
+		return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin rules: %w", err)
+	}
+	agents, err := unmarshalStringMap(rec.AgentsJSON)
+	if err != nil {
+		return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin agents: %w", err)
+	}
+	extra, err := unmarshalStringMap(rec.ExtraFilesJSON)
+	if err != nil {
+		return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin extra files: %w", err)
+	}
+	tags, err := unmarshalStringSlice(rec.TagsJSON)
+	if err != nil {
+		return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin tags: %w", err)
+	}
+	var skills []models.Skill
+	if trimmed := strings.TrimSpace(rec.SkillsJSON); trimmed != "" && trimmed != "null" && trimmed != "[]" {
+		if err := json.Unmarshal([]byte(trimmed), &skills); err != nil {
+			return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin skills: %w", err)
+		}
+	}
+	var mcpServers []models.MCPServer
+	if trimmed := strings.TrimSpace(rec.MCPServersJSON); trimmed != "" && trimmed != "null" && trimmed != "[]" {
+		if err := json.Unmarshal([]byte(trimmed), &mcpServers); err != nil {
+			return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin mcp servers: %w", err)
+		}
+	}
+	validation, err := unmarshalValidation(rec.ValidationJSON)
+	if err != nil {
+		return models.AntigravityPlugin{}, fmt.Errorf("unmarshal plugin validation: %w", err)
+	}
+	return models.AntigravityPlugin{
+		ID:                rec.UID,
+		Slug:              rec.Slug,
+		Name:              rec.Name,
+		DisplayName:       rec.DisplayName,
+		Version:           rec.Version,
+		Description:       rec.Description,
+		Author:            rec.Author,
+		AuthorURL:         rec.AuthorURL,
+		Homepage:          rec.Homepage,
+		Repository:        rec.Repository,
+		Logo:              rec.Logo,
+		SuggestedPrompts:  prompts,
+		DisabledByDefault: rec.DisabledByDefault,
+		ManifestJSON:      rec.ManifestJSON,
+		Readme:            rec.Readme,
+		MCPConfig:         rec.MCPConfig,
+		HooksJSON:         rec.HooksJSON,
+		Rules:             rules,
+		Agents:            agents,
+		Skills:            skills,
+		MCPServers:        mcpServers,
+		ExtraFiles:        extra,
+		Tags:              tags,
+		Source:            rec.Source,
+		SHA256:            rec.SHA256,
+		ValidationStatus:  models.ValidationStatus(rec.ValidationStatus),
+		RiskScore:         rec.RiskScore,
+		Validation:        validation,
+		Shareable:         rec.Shareable,
+		Embedding:         unpackEmbedding(rec.Embedding, rec.EmbeddingAlt),
+		EmbeddingModel:    rec.EmbeddingModel,
+		CreatedAt:         rec.CreatedAt.UTC().Round(0),
+		UpdatedAt:         rec.UpdatedAt.UTC().Round(0),
+	}, nil
 }

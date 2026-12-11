@@ -92,7 +92,7 @@
         name: "discover_capabilities",
         arguments: {
           query: "security audit git review",
-          types: ["mcp", "skill", "role", "memory"],
+          types: ["mcp", "skill", "plugin", "role", "memory"],
           limit: 10
         }
       }
@@ -219,6 +219,51 @@
           include_workspace_agent: true
         }
       }
+    },
+    check_mcp_dependencies: {
+      jsonrpc: "2.0",
+      id: 17,
+      method: "tools/call",
+      params: {
+        name: "check_mcp_dependencies",
+        arguments: {
+          slug: "context7"
+        }
+      }
+    },
+    search_antigravity_plugins: {
+      jsonrpc: "2.0",
+      id: 18,
+      method: "tools/call",
+      params: {
+        name: "search_antigravity_plugins",
+        arguments: {
+          query: "",
+          tag: ""
+        }
+      }
+    },
+    get_antigravity_plugin: {
+      jsonrpc: "2.0",
+      id: 19,
+      method: "tools/call",
+      params: {
+        name: "get_antigravity_plugin",
+        arguments: {
+          slug: "my-plugin"
+        }
+      }
+    },
+    discover_installed_plugins: {
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: {
+        name: "discover_installed_plugins",
+        arguments: {
+          include_builtin: false
+        }
+      }
     }
   };
 
@@ -243,6 +288,9 @@
     },
     mcps: [],
     skills: [],
+    plugins: [],
+    installedPlugins: [],
+    depsEnv: null,
     roles: [],
     memories: [],
     relations: [],
@@ -257,6 +305,9 @@
       mcpTransport: "all",
       skillQuery: "",
       skillStatus: "all",
+      pluginQuery: "",
+      pluginStatus: "all",
+      pluginIncludeBuiltin: false,
       roleQuery: "",
       roleShareableOnly: false,
       roleSemanticActive: false,
@@ -272,7 +323,7 @@
     memoriesHub: {
       tab: "discovery",
       discoverQuery: "",
-      discoverTypes: ["mcp", "skill", "role", "memory"],
+      discoverTypes: ["mcp", "skill", "plugin", "role", "memory"],
       discoverLimit: 10,
       discoverResult: null,
       bootstrapProjectPath: "",
@@ -619,6 +670,39 @@
     state.skills = unwrapList(res, ["skills", "items"]);
   }
 
+  async function loadPlugins(silent) {
+    try {
+      const res = await apiFetch("/api/v1/plugins");
+      state.plugins = unwrapList(res, ["plugins", "items"]);
+    } catch (err) {
+      if (!silent) throw err;
+      state.plugins = [];
+    }
+  }
+
+  async function loadInstalledPlugins(silent) {
+    try {
+      const params = [];
+      if (state.projectDir) params.push("project_dir=" + encodeURIComponent(state.projectDir));
+      if (state.filters.pluginIncludeBuiltin) params.push("include_builtin=true");
+      const qs = params.length ? "?" + params.join("&") : "";
+      const res = await apiFetch("/api/v1/plugins/installed" + qs);
+      state.installedPlugins = unwrapList(res, ["plugins", "items"]);
+    } catch (err) {
+      if (!silent) throw err;
+      state.installedPlugins = [];
+    }
+  }
+
+  async function loadDepsEnv(silent) {
+    try {
+      state.depsEnv = await apiFetch("/api/v1/system/deps-env");
+    } catch (err) {
+      if (!silent) throw err;
+      state.depsEnv = null;
+    }
+  }
+
   async function loadRoles(silent) {
     try {
       const res = await apiFetch("/api/v1/roles");
@@ -724,6 +808,8 @@
             loadAudit(),
             loadMCPs(),
             loadSkills(),
+            loadPlugins(true),
+            loadDepsEnv(true),
             loadInstallations(),
             loadPeers(),
             loadRoles(true),
@@ -732,16 +818,19 @@
           ]);
           break;
         case "mcps":
-          await Promise.all([loadMCPs(), loadHarnesses()]);
+          await Promise.all([loadMCPs(), loadHarnesses(), loadDepsEnv(true)]);
           break;
         case "skills":
           await Promise.all([loadSkills(), loadHarnesses()]);
+          break;
+        case "plugins":
+          await Promise.all([loadPlugins(false), loadInstalledPlugins(true), loadMCPs(), loadSkills(), loadRoles(true)]);
           break;
         case "roles":
           await Promise.all([loadRoles(false), loadHarnesses(), loadSkills(), loadMCPs()]);
           break;
         case "memories":
-          await Promise.all([loadMemories(false), loadRelations(false), loadRoles(true), loadSkills(), loadMCPs(), loadHarnesses()]);
+          await Promise.all([loadMemories(false), loadRelations(false), loadRoles(true), loadSkills(), loadPlugins(true), loadMCPs(), loadHarnesses()]);
           break;
         case "harnesses":
           await Promise.all([loadHarnesses(), loadInstallations()]);
@@ -750,7 +839,7 @@
           await Promise.all([loadOrcaDiscovery(), loadMCPs(), loadSkills(), loadHarnesses()]);
           break;
         case "network":
-          await Promise.all([loadNetworkInfo(), loadPeers(), loadMeshStatus(false), loadRoles(true)]);
+          await Promise.all([loadNetworkInfo(), loadPeers(), loadMeshStatus(false), loadRoles(true), loadPlugins(true)]);
           break;
         case "playground":
           break;
@@ -765,7 +854,7 @@
   // Routing
   // =========================================================================
 
-  const VALID_ROUTES = ["dashboard", "mcps", "skills", "roles", "memories", "harnesses", "orca", "network", "playground"];
+  const VALID_ROUTES = ["dashboard", "mcps", "skills", "plugins", "roles", "memories", "harnesses", "orca", "network", "playground"];
 
   function resolveInitialRoute() {
     const hash = window.location.hash.replace(/^#\/?/, "");
@@ -802,12 +891,19 @@
 
     const harnesses = state.harnesses.length ? state.harnesses : FALLBACK_HARNESSES;
     const activeHarnesses = harnesses.filter(function (h) { return h.detected_global || h.detected_project; });
+    const totalPlugins = stats.total_plugins !== undefined ? stats.total_plugins : state.plugins.length;
+    const passedPlugins = stats.passed_plugins !== undefined ? stats.passed_plugins : state.plugins.filter(function (p) { return p.validation_status === "pass"; }).length;
+    const warnPlugins = stats.warn_plugins !== undefined ? stats.warn_plugins : state.plugins.filter(function (p) { return p.validation_status === "warn"; }).length;
+    const failedPlugins = stats.failed_plugins !== undefined ? stats.failed_plugins : state.plugins.filter(function (p) { return p.validation_status === "fail"; }).length;
     const totalInstalls = stats.total_installations !== undefined ? stats.total_installations : state.installations.length;
     const totalPeers = stats.total_peers !== undefined ? stats.total_peers : state.peers.length;
     const totalRoles = stats.total_roles !== undefined ? stats.total_roles : state.roles.length;
     const totalMemories = stats.total_memories !== undefined ? stats.total_memories : state.memories.length;
     const totalRelations = stats.total_relations !== undefined ? stats.total_relations : state.relations.length;
     const indexedEmbeddings = stats.indexed_embeddings !== undefined ? stats.indexed_embeddings : 0;
+    const hostEnvLabel = state.depsEnv && state.depsEnv.os
+      ? state.depsEnv.os + "/" + (state.depsEnv.arch || "?") + (state.depsEnv.primary_manager ? " · pkg: " + state.depsEnv.primary_manager : "")
+      : "";
 
     const denom = Math.max(totalSkills, 1);
     const passPct = totalSkills ? Math.round((passedSkills / denom) * 100) : 0;
@@ -847,12 +943,16 @@
     return (
       '<section class="hero-panel glass-surface">' +
         '<div class="hero-content">' +
-          '<span class="hero-eyebrow"><span class="status-dot dot-ok"></span> Security-First MCP &amp; Skill Control Plane</span>' +
-          '<h1 class="hero-title">Manage MCPs &amp; Agent Skills Across ' + escapeHtml(harnesses.length) + ' Harnesses</h1>' +
-          '<p class="hero-desc">Catalogue stdio &amp; HTTP/SSE servers, scan skills for credential harvesting, prompt injection, and RCE before deployment, and sync validated bundles across your team.</p>' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<span class="hero-eyebrow"><span class="status-dot dot-ok"></span> Security-First MCP &amp; Skill Control Plane</span>' +
+            (hostEnvLabel ? '<span class="m3-badge badge-subtle mono">' + escapeHtml(hostEnvLabel) + "</span>" : "") +
+          "</div>" +
+          '<h1 class="hero-title">Manage MCPs, Plugins &amp; Skills Across ' + escapeHtml(harnesses.length) + ' Harnesses</h1>' +
+          '<p class="hero-desc">Catalogue stdio &amp; HTTP/SSE servers with cross-platform dependency resolution, build or scan Antigravity plugins and agent skills for security risks, and sync validated bundles across your team.</p>' +
           '<div class="hero-actions">' +
             '<button type="button" class="m3-btn m3-btn-filled" id="dash-add-mcp">+ Add MCP Server</button>' +
             '<button type="button" class="m3-btn m3-btn-tonal" id="dash-add-skill">+ Scan &amp; Add Skill</button>' +
+            '<button type="button" class="m3-btn m3-btn-tonal" id="dash-add-plugin">+ Build Plugin</button>' +
             '<button type="button" class="m3-btn m3-btn-secondary" id="dash-discover-btn">Discover Capabilities</button>' +
             '<button type="button" class="m3-btn m3-btn-tonal" id="dash-bootstrap-btn">Bootstrap Blank Agent</button>' +
             '<button type="button" class="m3-btn m3-btn-tonal" id="dash-go-orca">Orca Workspaces</button>' +
@@ -877,13 +977,14 @@
             '<span style="color:var(--warn-fg);font-weight:700;">Warn: ' + escapeHtml(warnSkills) + "</span>" +
             '<span style="color:var(--fail-fg);font-weight:700;">Blocked: ' + escapeHtml(failedSkills) + "</span>" +
           "</div>" +
-          '<div style="font-size:12px;color:var(--text-muted);line-height:1.45;">Skills failing static security rules are quarantined automatically from harness deployment and peer sharing.</div>' +
+          '<div style="font-size:12px;color:var(--text-muted);line-height:1.45;">Skills and plugins failing static security rules are quarantined automatically from deployment and peer sharing.</div>' +
         "</div>" +
       "</section>" +
 
-      '<section class="stats-grid">' +
+      '<section class="stats-grid stats-grid-6">' +
         '<div class="stat-card glass-surface"><span class="stat-label">Total MCPs</span><span class="stat-value">' + escapeHtml(totalMCPs) + '</span><span class="stat-foot">' + escapeHtml(validatedMCPs) + " validated &middot; " + escapeHtml(shareableMCPs) + " shareable</span></div>" +
         '<div class="stat-card glass-surface"><span class="stat-label">Validated Skills</span><span class="stat-value" style="color:var(--pass-fg);">' + escapeHtml(passedSkills + warnSkills) + '</span><span class="stat-foot">' + escapeHtml(totalSkills) + " total &middot; " + escapeHtml(failedSkills) + " fail</span></div>" +
+        '<div class="stat-card glass-surface stat-card-clickable" id="kpi-plugins-card" tabindex="0" role="button"><span class="stat-label">Antigravity Plugins</span><span class="stat-value" style="color:var(--m3-primary);">' + escapeHtml(totalPlugins) + '</span><span class="stat-foot">' + escapeHtml(passedPlugins + warnPlugins) + " safe &middot; " + escapeHtml(failedPlugins) + " fail</span></div>" +
         '<div class="stat-card glass-surface"><span class="stat-label">Active Harnesses</span><span class="stat-value" style="color:var(--m3-secondary);">' + escapeHtml(activeHarnesses.length) + '</span><span class="stat-foot">of ' + escapeHtml(harnesses.length) + " supported agents</span></div>" +
         '<div class="stat-card glass-surface"><span class="stat-label">Network Peers</span><span class="stat-value" style="color:var(--m3-primary);">' + escapeHtml(totalPeers) + '</span><span class="stat-foot">Zero-trust bundle sync</span></div>' +
         '<div class="stat-card glass-surface"><span class="stat-label">Installations</span><span class="stat-value" style="color:var(--m3-tertiary);">' + escapeHtml(totalInstalls) + '</span><span class="stat-foot">Global &amp; project deployments</span></div>' +
@@ -920,6 +1021,13 @@
     if (b1) b1.addEventListener("click", function () { openMCPDialog(null); });
     const b2 = document.getElementById("dash-add-skill");
     if (b2) b2.addEventListener("click", function () { openSkillDialog(null); });
+    const bPlug = document.getElementById("dash-add-plugin");
+    if (bPlug) bPlug.addEventListener("click", function () { openBuildPluginModal(); });
+    const kPlugins = document.getElementById("kpi-plugins-card");
+    if (kPlugins) {
+      kPlugins.addEventListener("click", function () { navigateTo("plugins"); });
+      kPlugins.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); navigateTo("plugins"); } });
+    }
     const bDiscover = document.getElementById("dash-discover-btn");
     if (bDiscover) {
       bDiscover.addEventListener("click", function () {
@@ -989,6 +1097,12 @@
       const tags = (Array.isArray(m.tags) ? m.tags : []).map(function (t) {
         return '<span class="m3-badge badge-subtle">#' + escapeHtml(t) + "</span>";
       }).join("");
+      const explicitDeps = Array.isArray(m.dependencies) ? m.dependencies : [];
+      const depBadge = explicitDeps.length > 0
+        ? '<span class="m3-badge badge-primary">deps: ' + escapeHtml(explicitDeps.length) + "</span>"
+        : (transport === "stdio" && m.command
+          ? '<span class="m3-badge badge-subtle">auto-dep: ' + escapeHtml(m.command) + "</span>"
+          : "");
 
       return (
         '<article class="item-card glass-surface" data-mcp-slug="' + escapeHtml(m.slug) + '">' +
@@ -1004,10 +1118,12 @@
           '<div class="tags-row">' +
             '<span class="m3-badge ' + (m.validated ? "badge-pass" : "badge-warn") + '">' + (m.validated ? "Validated" : "Needs Review") + "</span>" +
             '<span class="m3-badge ' + (m.shareable ? "badge-secondary" : "badge-subtle") + '">' + (m.shareable ? "Shareable" : "Private") + "</span>" +
+            depBadge +
             tags +
           "</div>" +
           '<div class="card-actions">' +
             '<button type="button" class="m3-btn m3-btn-sm m3-btn-filled" data-action="deploy-mcp" data-slug="' + escapeHtml(m.slug) + '">Deploy</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-action="deps-mcp" data-slug="' + escapeHtml(m.slug) + '">Deps</button>' +
             '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-action="snippets-mcp" data-slug="' + escapeHtml(m.slug) + '">Snippets</button>' +
             '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" data-action="edit-mcp" data-slug="' + escapeHtml(m.slug) + '">Edit</button>' +
             '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-action="delete-mcp" data-slug="' + escapeHtml(m.slug) + '">Delete</button>' +
@@ -1072,6 +1188,13 @@
       btn.addEventListener("click", function () {
         const m = state.mcps.find(function (x) { return x.slug === btn.getAttribute("data-slug"); });
         if (m) openDeployDialog("mcp", m);
+      });
+    });
+
+    document.querySelectorAll("[data-action='deps-mcp']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const m = state.mcps.find(function (x) { return x.slug === btn.getAttribute("data-slug"); });
+        if (m) openMCPDepsModal(m);
       });
     });
 
@@ -1210,6 +1333,11 @@
           "</div>" +
         "</div>" +
 
+        '<div class="field-group">' +
+          '<label class="field-label" for="mcp-deps">Dependencies (one per line: <code class="mono">name&gt;=min_ver | kind=runtime | package=pkg | hint=... | optional</code> or JSON array)</label>' +
+          '<textarea id="mcp-deps" class="m3-textarea mono" style="min-height:76px;" placeholder="node>=20.0.0 | kind=runtime&#10;uv&#10;docker | optional | hint=Install Docker Desktop">' + escapeHtml(formatDependenciesInput(m.dependencies)) + "</textarea>" +
+        "</div>" +
+
         '<div class="switch-row">' +
           '<div>' +
             '<div style="font-size:13px;font-weight:700;">Shareable with Network Peers</div>' +
@@ -1246,11 +1374,19 @@
     root.querySelector("#mcp-save-btn").addEventListener("click", async function () {
       const btn = this;
       const transportVal = trEl.value;
+      let parsedDeps = [];
+      try {
+        parsedDeps = parseDependenciesInput(root.querySelector("#mcp-deps").value);
+      } catch (depErr) {
+        showToast("Invalid dependencies format: " + depErr.message, "warn");
+        return;
+      }
       const payload = {
         slug: normalizeSlug(slugEl.value || nameEl.value),
         name: nameEl.value.trim(),
         description: root.querySelector("#mcp-desc").value.trim(),
         transport: transportVal,
+        dependencies: parsedDeps,
         tags: root.querySelector("#mcp-tags").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
         shareable: root.querySelector("#mcp-shareable").checked
       };
@@ -1294,6 +1430,373 @@
         btn.disabled = false;
       }
     });
+  }
+
+  function formatDependenciesInput(deps) {
+    if (!Array.isArray(deps) || !deps.length) return "";
+    const pkgManagers = ["brew", "port", "apt", "dnf", "yum", "pacman", "zypper", "apk", "nix", "winget", "scoop", "choco", "npm", "pnpm", "bun", "uv", "pip", "go", "cargo", "darwin", "linux", "windows"];
+    return deps.map(function (d) {
+      if (!d || !d.name) return "";
+      let head = d.name;
+      if (d.min_version) head += ">=" + d.min_version;
+      const parts = [head];
+      if (d.kind) parts.push("kind=" + d.kind);
+      if (d.check_cmd && d.check_cmd !== d.name) parts.push("cmd=" + d.check_cmd);
+      if (d.version_arg) parts.push("verarg=" + d.version_arg);
+      if (d.package) parts.push("package=" + d.package);
+      if (d.packages && typeof d.packages === "object") {
+        Object.keys(d.packages).sort().forEach(function (k) {
+          if (d.packages[k] && pkgManagers.includes(k)) {
+            parts.push(k + "=" + d.packages[k]);
+          } else if (d.packages[k]) {
+            parts.push("pkg:" + k + "=" + d.packages[k]);
+          }
+        });
+      }
+      if (d.install_hint) parts.push("hint=" + d.install_hint);
+      if (d.optional) parts.push("optional");
+      return parts.join(" | ");
+    }).filter(Boolean).join("\n");
+  }
+
+  function parseDependenciesInput(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return [];
+    if (text.startsWith("[")) {
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) throw new Error("JSON dependencies must be an array");
+      return parsed.filter(function (x) { return x && x.name; });
+    }
+    const pkgManagers = new Set(["brew", "port", "apt", "dnf", "yum", "pacman", "zypper", "apk", "nix", "winget", "scoop", "choco", "npm", "pnpm", "bun", "uv", "pip", "go", "cargo", "darwin", "linux", "windows"]);
+    const out = [];
+    text.split(/\r?\n/).forEach(function (line) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) return;
+      const segs = trimmed.split("|").map(function (s) { return s.trim(); }).filter(Boolean);
+      if (!segs.length) return;
+      let spec = segs[0];
+      let minVer = "";
+      const geIdx = spec.indexOf(">=");
+      const atIdx = spec.indexOf("@");
+      if (geIdx > 0) {
+        minVer = spec.slice(geIdx + 2).trim();
+        spec = spec.slice(0, geIdx).trim();
+      } else if (atIdx > 0) {
+        minVer = spec.slice(atIdx + 1).trim();
+        spec = spec.slice(0, atIdx).trim();
+      }
+      if (!spec) return;
+      const dep = { name: spec };
+      if (minVer) dep.min_version = minVer;
+      const pkgs = {};
+      segs.slice(1).forEach(function (part) {
+        const lower = part.toLowerCase();
+        if (lower === "optional" || lower === "optional=true") {
+          dep.optional = true;
+          return;
+        }
+        const eq = part.indexOf("=");
+        if (eq <= 0) return;
+        const k = part.slice(0, eq).trim().toLowerCase();
+        const v = part.slice(eq + 1).trim();
+        if (!v) return;
+        if (k === "kind") dep.kind = v;
+        else if (k === "cmd" || k === "check_cmd") dep.check_cmd = v;
+        else if (k === "verarg" || k === "version_arg") dep.version_arg = v;
+        else if (k === "min_version" || k === "min") dep.min_version = v;
+        else if (k === "package" || k === "pkg") dep.package = v;
+        else if (k === "hint" || k === "install_hint") dep.install_hint = v;
+        else if (k.startsWith("pkg:")) pkgs[k.slice(4)] = v;
+        else if (pkgManagers.has(k)) pkgs[k] = v;
+      });
+      if (Object.keys(pkgs).length) dep.packages = pkgs;
+      out.push(dep);
+    });
+    return out;
+  }
+
+  function renderDepInstallReportHtml(rep) {
+    if (!rep) return "";
+    const results = Array.isArray(rep.results) ? rep.results : [];
+    const errors = Array.isArray(rep.errors) ? rep.errors : [];
+    const headerBadge = rep.dry_run
+      ? '<span class="m3-badge badge-secondary">DRY RUN</span>'
+      : (rep.all_satisfied ? '<span class="m3-badge badge-pass">ALL SATISFIED</span>' : '<span class="m3-badge badge-warn">INCOMPLETE</span>');
+
+    const rows = results.map(function (r) {
+      const st = String(r.status || "").toLowerCase();
+      const cls = st === "installed" || st === "already_installed" ? "badge-pass" : (st === "planned" ? "badge-secondary" : (st === "failed" ? "badge-fail" : "badge-warn"));
+      return (
+        '<div class="dep-row">' +
+          '<div class="dep-row-head">' +
+            '<div><strong class="mono">' + escapeHtml(r.name) + '</strong> <span class="m3-badge ' + cls + '">' + escapeHtml(st.toUpperCase()) + "</span></div>" +
+            (r.duration_ms ? '<span class="mono" style="font-size:11px;color:var(--text-muted);">' + escapeHtml(r.duration_ms) + "ms</span>" : "") +
+          "</div>" +
+          (r.plan && r.plan.display_cmd ? '<div class="dep-cmd-box">' + escapeHtml((r.plan.manager ? "[" + r.plan.manager + "] " : "") + r.plan.display_cmd) + "</div>" : "") +
+          (r.output ? '<pre class="dep-log-box">' + escapeHtml(r.output) + "</pre>" : "") +
+          (r.error ? '<div style="font-size:12px;color:var(--fail-fg);">' + escapeHtml(r.error) + "</div>" : "") +
+        "</div>"
+      );
+    }).join("");
+
+    return (
+      '<div style="display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:12px;border:1px solid var(--glass-border, rgba(255,255,255,0.12));background:rgba(255,255,255,0.03);">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span class="field-label" style="margin:0;">Dependency Installation Report</span>' +
+          headerBadge +
+        "</div>" +
+        (rows || '<div style="font-size:12.5px;color:var(--text-secondary);">No dependencies required execution.</div>') +
+        (errors.length ? '<pre class="dep-log-box" style="color:var(--fail-fg);">' + escapeHtml(errors.join("\n")) + "</pre>" : "") +
+      "</div>"
+    );
+  }
+
+  async function openMCPDepsModal(mcp) {
+    let currentMCP = mcp;
+    let checkReport = null;
+    let installReport = null;
+
+    function renderEnvSection(env) {
+      if (!env) return "";
+      const sys = Array.isArray(env.system_managers) ? env.system_managers : [];
+      const eco = Array.isArray(env.ecosystem_managers) ? env.ecosystem_managers : [];
+      const renderMgrChips = function (list) {
+        return list.map(function (mgr) {
+          const cls = mgr.available ? "badge-pass" : "badge-subtle";
+          return '<span class="m3-badge ' + cls + '" title="' + escapeHtml(mgr.path || mgr.command || "") + '">' +
+            escapeHtml(mgr.id) + (mgr.primary ? " ★" : "") + (mgr.available ? " ✓" : "") +
+          "</span>";
+        }).join("");
+      };
+      return (
+        '<div class="field-group" style="padding:12px;border-radius:12px;border:1px solid var(--glass-border, rgba(255,255,255,0.12));background:rgba(255,255,255,0.03);gap:8px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:13px;">Host Environment: ' + escapeHtml((env.os || "?") + "/" + (env.arch || "?")) + "</strong>" +
+            '<div class="tags-row">' +
+              (env.shell ? '<span class="m3-badge badge-subtle mono">shell: ' + escapeHtml(env.shell) + "</span>" : "") +
+              '<span class="m3-badge ' + (env.elevated ? "badge-warn" : "badge-subtle") + '">' + (env.elevated ? "Elevated" : "Standard User") + "</span>" +
+              (env.primary_manager ? '<span class="m3-badge badge-primary">Primary: ' + escapeHtml(env.primary_manager) + "</span>" : "") +
+            "</div>" +
+          "</div>" +
+          (sys.length ? '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"><span style="font-size:11.5px;color:var(--text-muted);font-weight:700;">System:</span>' + renderMgrChips(sys) + "</div>" : "") +
+          (eco.length ? '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"><span style="font-size:11.5px;color:var(--text-muted);font-weight:700;">Ecosystems:</span>' + renderMgrChips(eco) + "</div>" : "") +
+        "</div>"
+      );
+    }
+
+    function buildDepsBody() {
+      if (!checkReport) {
+        return '<div class="empty-state"><strong>Probing host package managers &amp; dependency binaries...</strong></div>';
+      }
+      const items = Array.isArray(checkReport.dependencies) ? checkReport.dependencies : [];
+      const explicitNames = new Set((Array.isArray(currentMCP.dependencies) ? currentMCP.dependencies : []).map(function (d) { return String(d.name || "").toLowerCase(); }));
+      const statusBadge = checkReport.all_satisfied
+        ? '<span class="m3-badge badge-pass">ALL REQUIRED SATISFIED</span>'
+        : '<span class="m3-badge badge-warn">' + escapeHtml(checkReport.missing_count || 0) + " MISSING</span>";
+
+      const depRows = items.length
+        ? items.map(function (it) {
+            const d = it.dependency || {};
+            const depName = d.name || "";
+            const isExplicit = explicitNames.has(depName.toLowerCase());
+            const badgeCls = it.satisfied ? "badge-pass" : (d.optional ? "badge-warn" : "badge-fail");
+            const badgeTxt = it.satisfied ? "SATISFIED" : (d.optional ? "OPTIONAL MISSING" : "MISSING");
+            const plan = it.install_plan || null;
+            return (
+              '<div class="dep-row">' +
+                '<div class="dep-row-head">' +
+                  '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                    '<strong class="mono">' + escapeHtml(depName) + "</strong>" +
+                    (d.min_version ? '<span class="m3-badge badge-subtle mono">&ge; ' + escapeHtml(d.min_version) + "</span>" : "") +
+                    '<span class="m3-badge ' + badgeCls + '">' + badgeTxt + "</span>" +
+                    '<span class="m3-badge badge-subtle">' + (it.inferred ? "Auto-inferred" : "Mapped") + "</span>" +
+                    (d.kind ? '<span class="m3-badge badge-subtle">' + escapeHtml(d.kind) + "</span>" : "") +
+                  "</div>" +
+                  '<div style="display:flex;align-items:center;gap:6px;">' +
+                    (it.version ? '<span class="mono" style="font-size:11.5px;color:var(--pass-fg);">' + escapeHtml(it.version) + "</span>" : "") +
+                    (isExplicit ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-unmap-dep="' + escapeHtml(depName) + '">Unmap</button>' : "") +
+                  "</div>" +
+                "</div>" +
+                (it.found_path ? '<div class="mono" style="font-size:11.5px;color:var(--text-muted);">Path: ' + escapeHtml(it.found_path) + "</div>" : "") +
+                (plan ? '<div class="dep-cmd-box">' +
+                  '<span style="font-weight:700;">' + escapeHtml(plan.manager || "installer") + (plan.needs_sudo ? " (sudo)" : "") + ":</span> " +
+                  escapeHtml(plan.display_cmd || "") +
+                "</div>" : "") +
+                (d.install_hint ? '<div style="font-size:12px;color:var(--text-secondary);">Hint: ' + escapeHtml(d.install_hint) + "</div>" : "") +
+                (it.error ? '<div style="font-size:12px;color:var(--warn-fg);">' + escapeHtml(it.error) + "</div>" : "") +
+              "</div>"
+            );
+          }).join("")
+        : '<div class="empty-state"><strong>No dependencies required or inferred</strong><span>HTTP/SSE servers or standalone binaries without external runtimes need no extra packages.</span></div>';
+
+      return (
+        renderEnvSection(checkReport.environment || state.depsEnv) +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<span class="field-label" style="margin:0;">Mapped &amp; Inferred Prerequisites (' + escapeHtml(items.length) + ")</span>" +
+            statusBadge +
+          "</div>" +
+          '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="deps-refresh-btn">Re-Check</button>' +
+        "</div>" +
+        '<div style="display:flex;flex-direction:column;gap:8px;">' + depRows + "</div>" +
+        '<div class="field-group" style="padding:12px;border-radius:12px;border:1px solid var(--glass-border, rgba(255,255,255,0.12));background:rgba(255,255,255,0.03);gap:8px;">' +
+          '<span class="field-label" style="margin:0;">Map Explicit Dependency</span>' +
+          '<div class="form-grid-2">' +
+            '<input id="dep-map-name" class="m3-input mono" placeholder="Command / runtime e.g. node, uv, docker">' +
+            '<select id="dep-map-kind" class="m3-select">' +
+              '<option value="runtime">runtime</option>' +
+              '<option value="binary">binary</option>' +
+              '<option value="npm">npm</option>' +
+              '<option value="uv">uv</option>' +
+              '<option value="pip">pip</option>' +
+              '<option value="go">go</option>' +
+              '<option value="cargo">cargo</option>' +
+              '<option value="system">system</option>' +
+            "</select>" +
+          "</div>" +
+          '<div class="form-grid-2">' +
+            '<input id="dep-map-minver" class="m3-input mono" placeholder="Min version (optional, e.g. 20.0.0)">' +
+            '<input id="dep-map-pkg" class="m3-input mono" placeholder="Package override (optional, e.g. nodejs)">' +
+          "</div>" +
+          '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+            '<input id="dep-map-hint" class="m3-input" style="flex:1;min-width:200px;" placeholder="Manual install hint (optional)">' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;"><input id="dep-map-optional" type="checkbox"> Optional</label>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" id="dep-map-add-btn">+ Map Dependency</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:12.5px;font-weight:700;">Include Optional Dependencies During Install</div>' +
+            '<div style="font-size:11px;color:var(--text-muted);">Applies the resolved cross-platform manager (brew, apt/dnf/pacman, winget/scoop/choco, npm/uv/pip/go/cargo).</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="deps-include-optional" type="checkbox"><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+        (installReport ? renderDepInstallReportHtml(installReport) : "")
+      );
+    }
+
+    const root = openModal(
+      'Dependencies — "' + (mcp.name || mcp.slug) + '"',
+      '<div id="mcp-deps-modal-body" style="display:flex;flex-direction:column;gap:14px;">' + buildDepsBody() + "</div>",
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-tonal" id="deps-dryrun-btn">Dry-Run Plan</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="deps-install-btn">Install Missing Deps</button>',
+      { wide: true }
+    );
+
+    const bodyEl = root.querySelector("#mcp-deps-modal-body");
+
+    function bindBodyEvents() {
+      const refBtn = root.querySelector("#deps-refresh-btn");
+      if (refBtn) {
+        refBtn.addEventListener("click", function () {
+          loadCheck();
+        });
+      }
+      root.querySelectorAll("[data-unmap-dep]").forEach(function (btn) {
+        btn.addEventListener("click", async function () {
+          const target = btn.getAttribute("data-unmap-dep").toLowerCase();
+          const nextDeps = (Array.isArray(currentMCP.dependencies) ? currentMCP.dependencies : []).filter(function (d) {
+            return String(d.name || "").toLowerCase() !== target;
+          });
+          await saveUpdatedDeps(nextDeps, 'Removed explicit dependency "' + target + '"');
+        });
+      });
+      const addBtn = root.querySelector("#dep-map-add-btn");
+      if (addBtn) {
+        addBtn.addEventListener("click", async function () {
+          const depName = root.querySelector("#dep-map-name").value.trim();
+          if (!depName) {
+            showToast("Dependency command/name is required", "warn");
+            return;
+          }
+          const newDep = {
+            name: depName,
+            kind: root.querySelector("#dep-map-kind").value,
+            optional: root.querySelector("#dep-map-optional").checked
+          };
+          const minV = root.querySelector("#dep-map-minver").value.trim();
+          const pkgV = root.querySelector("#dep-map-pkg").value.trim();
+          const hintV = root.querySelector("#dep-map-hint").value.trim();
+          if (minV) newDep.min_version = minV;
+          if (pkgV) newDep.package = pkgV;
+          if (hintV) newDep.install_hint = hintV;
+
+          const cur = (Array.isArray(currentMCP.dependencies) ? currentMCP.dependencies : []).filter(function (d) {
+            return String(d.name || "").toLowerCase() !== depName.toLowerCase();
+          });
+          cur.push(newDep);
+          await saveUpdatedDeps(cur, 'Mapped dependency "' + depName + '"');
+        });
+      }
+    }
+
+    async function saveUpdatedDeps(nextDeps, msg) {
+      try {
+        const updatedPayload = Object.assign({}, currentMCP, { dependencies: nextDeps });
+        const saved = await apiFetch("/api/v1/mcps/" + encodeURIComponent(currentMCP.slug), {
+          method: "PUT",
+          body: updatedPayload
+        });
+        if (saved && saved.slug) currentMCP = saved;
+        else currentMCP = updatedPayload;
+        showToast(msg, "pass");
+        await loadCheck();
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+      }
+    }
+
+    async function loadCheck() {
+      try {
+        checkReport = await apiFetch("/api/v1/mcps/" + encodeURIComponent(currentMCP.slug) + "/deps");
+        bodyEl.innerHTML = buildDepsBody();
+        bindBodyEvents();
+      } catch (err) {
+        bodyEl.innerHTML = '<div class="finding-card" style="border-color:var(--fail-border);color:var(--fail-fg);">Failed to check dependencies: ' + escapeHtml(err.message) + "</div>";
+      }
+    }
+
+    async function runInstall(dryRun) {
+      const dryBtn = root.querySelector("#deps-dryrun-btn");
+      const instBtn = root.querySelector("#deps-install-btn");
+      const incEl = root.querySelector("#deps-include-optional");
+      const includeOptional = incEl ? Boolean(incEl.checked) : false;
+      dryBtn.disabled = true;
+      instBtn.disabled = true;
+      try {
+        installReport = await apiFetch("/api/v1/mcps/" + encodeURIComponent(currentMCP.slug) + "/deps/install", {
+          method: "POST",
+          body: { dry_run: dryRun, include_optional: includeOptional }
+        });
+        if (installReport && installReport.post_check && installReport.post_check.dependencies) {
+          checkReport = installReport.post_check;
+        } else {
+          checkReport = await apiFetch("/api/v1/mcps/" + encodeURIComponent(currentMCP.slug) + "/deps");
+        }
+        bodyEl.innerHTML = buildDepsBody();
+        const newInc = root.querySelector("#deps-include-optional");
+        if (newInc) newInc.checked = includeOptional;
+        bindBodyEvents();
+        showToast(
+          dryRun
+            ? "Dry-run install plan computed"
+            : (installReport.all_satisfied ? "All required dependencies satisfied" : "Dependency install finished with warnings"),
+          dryRun || installReport.all_satisfied ? "pass" : "warn"
+        );
+        if (!dryRun) await loadHealth();
+      } catch (err) {
+        showToast(err.message, "fail");
+      } finally {
+        dryBtn.disabled = false;
+        instBtn.disabled = false;
+      }
+    }
+
+    root.querySelector("#deps-dryrun-btn").addEventListener("click", function () { runInstall(true); });
+    root.querySelector("#deps-install-btn").addEventListener("click", function () { runInstall(false); });
+    loadCheck();
   }
 
   function renderHarnessSnippet(harnessID, mcp) {
@@ -1457,6 +1960,15 @@
           "</div>" +
         "</div>" +
         '<div id="deploy-harness-list" class="harness-checklist"></div>' +
+        (itemType === "mcp"
+          ? '<div class="switch-row">' +
+              '<div>' +
+                '<div style="font-size:12.5px;font-weight:700;">Auto-Install Missing MCP Dependencies</div>' +
+                '<div style="font-size:11px;color:var(--text-muted);">Detects OS package manager (brew, apt/dnf/pacman, winget/scoop/choco, npm, uv) and installs prerequisites before applying.</div>' +
+              "</div>" +
+              '<label class="m3-switch"><input id="deploy-install-deps" type="checkbox"><span class="m3-switch-track"></span></label>' +
+            "</div>"
+          : "") +
         '<div id="deploy-results-box" style="display:none;"></div>' +
       "</div>";
 
@@ -1559,12 +2071,15 @@
       const endpoint = itemType === "mcp"
         ? "/api/v1/mcps/" + encodeURIComponent(item.slug) + "/apply"
         : "/api/v1/skills/" + encodeURIComponent(item.slug) + "/apply";
+      const installDepsEl = itemType === "mcp" ? root.querySelector("#deploy-install-deps") : null;
+      const reqBody = { targets: targets, scope: scope, project_dir: projectPath };
+      if (installDepsEl && installDepsEl.checked) reqBody.install_deps = true;
 
       btn.disabled = true;
       try {
         const res = await apiFetch(endpoint, {
           method: "POST",
-          body: { targets: targets, scope: scope, project_dir: projectPath }
+          body: reqBody
         });
         const results = unwrapList(res, ["results", "apply_results", "items"]);
         const okCount = results.filter(function (r) { return r.action === "applied"; }).length;
@@ -1573,7 +2088,8 @@
         const rBox = root.querySelector("#deploy-results-box");
         rBox.style.display = "block";
         rBox.innerHTML =
-          '<div class="field-label" style="margin-bottom:8px;">Deployment Results</div>' +
+          (res && res.dep_install ? renderDepInstallReportHtml(res.dep_install) : "") +
+          '<div class="field-label" style="margin-bottom:8px;margin-top:' + (res && res.dep_install ? "10px" : "0") + ';">Deployment Results</div>' +
           '<div class="audit-list">' +
             results.map(function (r) {
               const badge = r.error || r.action === "error" ? "badge-fail" : (r.action === "applied" ? "badge-pass" : "badge-warn");
@@ -2667,6 +3183,681 @@
   }
 
   // =========================================================================
+  // View 3B: Antigravity Plugins
+  // =========================================================================
+
+  function renderPluginsView() {
+    const q = state.filters.pluginQuery.trim().toLowerCase();
+    const st = state.filters.pluginStatus;
+
+    const filtered = state.plugins.filter(function (p) {
+      const pStatus = String(p.validation_status || "pending").toLowerCase();
+      if (st !== "all" && pStatus !== st) return false;
+      if (!q) return true;
+      const hay = [
+        p.slug, p.name, p.display_name, p.description, p.author, p.repository,
+        Array.isArray(p.tags) ? p.tags.join(" ") : ""
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    const cards = filtered.map(function (p) {
+      const pStatus = String(p.validation_status || "pending").toLowerCase();
+      const mcpCount = Array.isArray(p.mcp_servers) ? p.mcp_servers.length : 0;
+      const skillCount = Array.isArray(p.skills) ? p.skills.length : 0;
+      const agentCount = p.agents && typeof p.agents === "object" ? Object.keys(p.agents).length : 0;
+      const ruleCount = p.rules && typeof p.rules === "object" ? Object.keys(p.rules).length : 0;
+      const hasHooks = Boolean(String(p.hooks_json || "").trim());
+      const tags = (Array.isArray(p.tags) ? p.tags : []).map(function (t) {
+        return '<span class="m3-badge badge-subtle">#' + escapeHtml(t) + "</span>";
+      }).join("");
+      const blocked = pStatus === "fail";
+
+      return (
+        '<article class="item-card glass-surface" data-plugin-slug="' + escapeHtml(p.slug) + '">' +
+          '<div class="card-head">' +
+            '<div style="min-width:0;">' +
+              '<h3 class="card-title">' + escapeHtml(p.display_name || p.name || p.slug) + "</h3>" +
+              '<div class="card-slug">' + escapeHtml(p.slug) + (p.version ? " &middot; v" + escapeHtml(p.version) : "") + "</div>" +
+            "</div>" +
+            '<span class="m3-badge ' + statusBadgeClass(pStatus) + '">' + escapeHtml(pStatus.toUpperCase()) + "</span>" +
+          "</div>" +
+          '<p class="card-desc">' + escapeHtml(p.description || "Antigravity plugin bundle.") + "</p>" +
+          '<div class="plugin-comp-row">' +
+            '<span class="m3-badge badge-primary">MCPs: ' + escapeHtml(mcpCount) + "</span>" +
+            '<span class="m3-badge badge-secondary">Skills: ' + escapeHtml(skillCount) + "</span>" +
+            '<span class="m3-badge badge-subtle">Agents: ' + escapeHtml(agentCount) + "</span>" +
+            '<span class="m3-badge badge-subtle">Rules: ' + escapeHtml(ruleCount) + "</span>" +
+            (hasHooks ? '<span class="m3-badge badge-warn">Hooks</span>' : "") +
+          "</div>" +
+          '<div class="tags-row">' +
+            '<span class="m3-badge badge-subtle">Risk ' + escapeHtml(p.risk_score || 0) + "</span>" +
+            '<span class="m3-badge ' + (p.shareable ? "badge-secondary" : "badge-subtle") + '">' + (p.shareable ? "Shareable" : "Private") + "</span>" +
+            tags +
+          "</div>" +
+          '<div class="card-actions">' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-filled" data-action="apply-plugin" data-slug="' + escapeHtml(p.slug) + '"' + (blocked ? ' disabled title="Blocked due to failed security scan"' : "") + ">Apply</button>" +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-action="inspect-plugin" data-slug="' + escapeHtml(p.slug) + '">Inspect</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" data-action="revalidate-plugin" data-slug="' + escapeHtml(p.slug) + '">Re-validate</button>' +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-action="delete-plugin" data-slug="' + escapeHtml(p.slug) + '">Delete</button>' +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+
+    const installed = Array.isArray(state.installedPlugins) ? state.installedPlugins : [];
+    const installedRows = installed.map(function (it) {
+      const mcpN = Array.isArray(it.mcp_servers) ? it.mcp_servers.length : 0;
+      const skillN = Array.isArray(it.skills) ? it.skills.length : 0;
+      const agentN = Array.isArray(it.agents) ? it.agents.length : 0;
+      const ruleN = Array.isArray(it.rules) ? it.rules.length : 0;
+      const targetSlug = it.catalog_slug || it.dir_name || normalizeSlug(it.name);
+      const isBuiltin = it.read_only || String(it.scope || "").toLowerCase() === "builtin";
+      return (
+        "<tr>" +
+          "<td><strong>" + escapeHtml(it.display_name || it.name || it.dir_name) + '</strong>' +
+            (it.version ? ' <span class="m3-badge badge-subtle">v' + escapeHtml(it.version) + "</span>" : "") +
+            '<div class="mono" style="font-size:11px;color:var(--text-muted);">' + escapeHtml(it.dir_name || "") + "</div>" +
+          "</td>" +
+          '<td><span class="m3-badge ' + (it.scope === "project" ? "badge-secondary" : (isBuiltin ? "badge-subtle" : "badge-primary")) + '">' + escapeHtml(it.scope || "global") + "</span></td>" +
+          '<td><span class="m3-badge ' + (it.enabled ? "badge-pass" : "badge-warn") + '">' + (it.enabled ? "Enabled" : "Disabled") + "</span>" +
+            (it.read_only ? ' <span class="m3-badge badge-subtle">Read-Only</span>' : "") +
+          "</td>" +
+          '<td class="mono" style="font-size:12px;">M:' + escapeHtml(mcpN) + " S:" + escapeHtml(skillN) + " A:" + escapeHtml(agentN) + " R:" + escapeHtml(ruleN) + (it.has_hooks ? " H" : "") + "</td>" +
+          '<td>' + (it.catalog_slug ? '<span class="m3-badge badge-pass mono">' + escapeHtml(it.catalog_slug) + "</span>" : '<span class="m3-badge badge-subtle">unimported</span>') + "</td>" +
+          '<td class="mono" style="font-size:11.5px;max-width:280px;word-break:break-all;">' + escapeHtml(it.path || "") + "</td>" +
+          '<td>' +
+            (!isBuiltin && targetSlug
+              ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-danger" data-action="remove-installed-plugin" data-slug="' + escapeHtml(targetSlug) + '" data-scope="' + escapeHtml(it.scope || "global") + '">Remove</button>'
+              : '<span style="font-size:11.5px;color:var(--text-muted);">Built-in</span>') +
+          "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    return (
+      '<section class="view-header glass-surface">' +
+        '<div>' +
+          '<h1 class="view-title">Antigravity Plugins</h1>' +
+          '<p class="view-subtitle">Build, import, security-scan, and deploy Google Antigravity plugin bundles (<code class="mono">~/.gemini/config/plugins</code> &amp; <code class="mono">.agents/plugins</code>).</p>' +
+        "</div>" +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+          '<button type="button" class="m3-btn m3-btn-outlined" id="btn-scan-plugins">Scan Disk</button>' +
+          '<button type="button" class="m3-btn m3-btn-tonal" id="btn-import-plugin">Import Plugin</button>' +
+          '<button type="button" class="m3-btn m3-btn-filled" id="btn-build-plugin">+ Build Plugin</button>' +
+        "</div>" +
+      "</section>" +
+
+      '<section class="panel glass-surface filter-bar">' +
+        '<div class="search-box">' +
+          '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+          '<input type="search" id="plugin-search-input" class="m3-input" placeholder="Search plugins by slug, name, description, author, tag..." value="' + escapeHtml(state.filters.pluginQuery) + '">' +
+        "</div>" +
+        '<div class="chip-group">' +
+          ["all", "pass", "warn", "fail", "pending"].map(function (s) {
+            return '<button type="button" class="m3-filter-chip' + (st === s ? " active" : "") + '" data-plugin-filter="' + s + '">' + escapeHtml(s === "all" ? "All Statuses" : s.toUpperCase()) + "</button>";
+          }).join("") +
+        "</div>" +
+      "</section>" +
+
+      (cards
+        ? '<section class="cards-grid">' + cards + "</section>"
+        : '<section class="empty-state glass-surface"><strong>No Antigravity plugins match your filter</strong><span>Build a plugin from your validated MCPs/skills/roles, import from GitHub/npx/local disk, or click Scan Disk.</span></section>') +
+
+      '<section class="panel glass-surface" style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+          '<div>' +
+            '<h2 style="margin:0;font-size:17px;font-weight:800;">Installed on Disk (' + escapeHtml(installed.length) + ")</h2>" +
+            '<p style="margin:3px 0 0;font-size:12.5px;color:var(--text-secondary);">Active global (<code class="mono">~/.gemini/config/plugins</code>), project (<code class="mono">.agents/plugins</code>), and optional built-in Antigravity plugins.</p>' +
+          "</div>" +
+          '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">' +
+              '<input type="checkbox" id="plugin-include-builtin"' + (state.filters.pluginIncludeBuiltin ? " checked" : "") + "> Include Built-in" +
+            "</label>" +
+            '<button type="button" class="m3-btn m3-btn-sm m3-btn-outlined" id="btn-refresh-installed-plugins">Refresh</button>' +
+          "</div>" +
+        "</div>" +
+        (installed.length
+          ? '<div class="table-wrap"><table class="m3-table"><thead><tr><th>Plugin</th><th>Scope</th><th>State</th><th>Components</th><th>Catalogue</th><th>Path</th><th>Action</th></tr></thead><tbody>' + installedRows + "</tbody></table></div>"
+          : '<div class="empty-state"><strong>No Antigravity plugins found on disk</strong><span>Apply a plugin from the catalogue above or toggle Include Built-in.</span></div>') +
+      "</section>"
+    );
+  }
+
+  function bindPluginsEvents() {
+    const buildBtn = document.getElementById("btn-build-plugin");
+    if (buildBtn) buildBtn.addEventListener("click", function () { openBuildPluginModal(); });
+
+    const importBtn = document.getElementById("btn-import-plugin");
+    if (importBtn) importBtn.addEventListener("click", function () { openImportPluginModal(""); });
+
+    const scanBtn = document.getElementById("btn-scan-plugins");
+    if (scanBtn) {
+      scanBtn.addEventListener("click", async function () {
+        scanBtn.disabled = true;
+        scanBtn.textContent = "Scanning...";
+        try {
+          const res = await apiFetch("/api/v1/plugins/scan", {
+            method: "POST",
+            body: { project_dir: state.projectDir || "", shareable: true }
+          });
+          showToast(
+            "Disk scan: " + (res.imported || 0) + " imported, " + (res.skipped || 0) + " unchanged, " + (res.blocked || 0) + " blocked",
+            (res.blocked || 0) > 0 ? "warn" : "pass"
+          );
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message, "fail");
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = "Scan Disk";
+        }
+      });
+    }
+
+    const search = document.getElementById("plugin-search-input");
+    if (search) {
+      search.addEventListener("input", function () {
+        state.filters.pluginQuery = this.value;
+        renderActiveView();
+        const el = document.getElementById("plugin-search-input");
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-plugin-filter]").forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        state.filters.pluginStatus = this.getAttribute("data-plugin-filter");
+        renderActiveView();
+      });
+    });
+
+    const builtinToggle = document.getElementById("plugin-include-builtin");
+    if (builtinToggle) {
+      builtinToggle.addEventListener("change", async function () {
+        state.filters.pluginIncludeBuiltin = this.checked;
+        await loadInstalledPlugins(false);
+        renderActiveView();
+      });
+    }
+
+    const refreshInstalledBtn = document.getElementById("btn-refresh-installed-plugins");
+    if (refreshInstalledBtn) {
+      refreshInstalledBtn.addEventListener("click", async function () {
+        await loadInstalledPlugins(false);
+        renderActiveView();
+        showToast("Refreshed installed plugins list", "info");
+      });
+    }
+
+    document.querySelectorAll("[data-action='apply-plugin']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const p = state.plugins.find(function (x) { return x.slug === btn.getAttribute("data-slug"); });
+        if (p) openApplyPluginModal(p);
+      });
+    });
+
+    document.querySelectorAll("[data-action='inspect-plugin']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const p = state.plugins.find(function (x) { return x.slug === btn.getAttribute("data-slug"); });
+        if (p) openInspectPluginModal(p);
+      });
+    });
+
+    document.querySelectorAll("[data-action='revalidate-plugin']").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const slug = btn.getAttribute("data-slug");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/plugins/" + encodeURIComponent(slug) + "/revalidate", { method: "POST", body: {} });
+          const st = res && res.plugin ? res.plugin.validation_status : "done";
+          showToast('Re-validated "' + slug + '": ' + String(st).toUpperCase(), st === "fail" ? "fail" : "pass");
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message, "fail");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-action='delete-plugin']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const slug = btn.getAttribute("data-slug");
+        confirmAction(
+          "Delete Antigravity Plugin",
+          'Remove plugin "' + slug + '" from the MCP PITA catalogue? Files already deployed on disk remain until removed separately.',
+          "Delete Plugin",
+          async function () {
+            await apiFetch("/api/v1/plugins/" + encodeURIComponent(slug), { method: "DELETE" });
+            showToast('Deleted plugin "' + slug + '"', "pass");
+            await refreshCurrentView();
+          }
+        );
+      });
+    });
+
+    document.querySelectorAll("[data-action='remove-installed-plugin']").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const slug = btn.getAttribute("data-slug");
+        const scope = btn.getAttribute("data-scope") || "global";
+        confirmAction(
+          "Remove Installed Plugin from Disk",
+          'Uninstall "' + slug + '" from ' + scope + " Antigravity plugins directory?",
+          "Remove Plugin",
+          async function () {
+            const res = await apiFetch("/api/v1/plugins/" + encodeURIComponent(slug) + "/remove", {
+              method: "POST",
+              body: { scope: scope, project_dir: scope === "project" ? (state.projectDir || ".") : "" }
+            });
+            const r = res && res.result ? res.result : {};
+            showToast(r.error ? r.error : ('Removed "' + slug + '" (' + (r.action || "done") + ")"), r.error ? "fail" : "pass");
+            await refreshCurrentView();
+          }
+        );
+      });
+    });
+  }
+
+  function openBuildPluginModal() {
+    const validatedMCPs = state.mcps.filter(function (m) { return m.validated; });
+    const safeSkills = state.skills.filter(function (s) { return String(s.validation_status || "").toLowerCase() !== "fail"; });
+    const roles = Array.isArray(state.roles) ? state.roles : [];
+
+    const renderChecks = function (list, clsName, emptyText, labelFn) {
+      if (!list.length) return '<div style="font-size:12px;color:var(--text-muted);">' + escapeHtml(emptyText) + "</div>";
+      return '<div class="harness-checklist">' + list.map(function (item) {
+        return (
+          '<label class="harness-check-item">' +
+            '<input type="checkbox" class="' + clsName + '" value="' + escapeHtml(item.slug) + '">' +
+            '<div style="min-width:0;">' +
+              '<div style="font-size:12.5px;font-weight:700;">' + escapeHtml(labelFn(item)) + "</div>" +
+              '<div class="mono" style="font-size:11px;color:var(--text-muted);">' + escapeHtml(item.slug) + "</div>" +
+            "</div>" +
+          "</label>"
+        );
+      }).join("") + "</div>";
+    };
+
+    const body =
+      '<div style="display:flex;flex-direction:column;gap:12px;">' +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-display">Display Name *</label>' +
+            '<input id="plug-display" class="m3-input" placeholder="e.g. Go Security Bundle">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-slug">Slug *</label>' +
+            '<input id="plug-slug" class="m3-input mono" placeholder="go-security-bundle">' +
+          "</div>" +
+        "</div>" +
+        '<div class="form-grid-3">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-version">Version</label>' +
+            '<input id="plug-version" class="m3-input mono" value="1.0.0">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-author">Author</label>' +
+            '<input id="plug-author" class="m3-input" placeholder="zer0touch">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-tags">Tags (comma separated)</label>' +
+            '<input id="plug-tags" class="m3-input" placeholder="golang, security, mcp">' +
+          "</div>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="plug-desc">Description</label>' +
+          '<input id="plug-desc" class="m3-input" placeholder="Curated Antigravity plugin bundling validated MCP servers, skills, and custom agents.">' +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-repo">Repository HTTPS URL (optional)</label>' +
+            '<input id="plug-repo" class="m3-input mono" placeholder="https://github.com/org/plugin">' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-prompts">Suggested Prompts (one per line)</label>' +
+            '<textarea id="plug-prompts" class="m3-textarea" style="min-height:60px;" placeholder="Audit recent diff for security issues"></textarea>' +
+          "</div>" +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Bundle Validated MCP Servers (' + escapeHtml(validatedMCPs.length) + ")</span>" +
+          renderChecks(validatedMCPs, "plug-mcp-cb", "No validated MCPs in catalogue yet.", function (m) { return m.name || m.slug; }) +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Bundle Safe Skills (' + escapeHtml(safeSkills.length) + ")</span>" +
+          renderChecks(safeSkills, "plug-skill-cb", "No pass/warn skills in catalogue yet.", function (s) { return s.name || s.slug; }) +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Bundle Agent Roles as Plugin Agents (' + escapeHtml(roles.length) + ")</span>" +
+          renderChecks(roles, "plug-role-cb", "No roles defined yet.", function (r) { return r.name || r.slug; }) +
+        "</div>" +
+        '<div class="form-grid-2">' +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-rules">Rules Markdown (optional rules/AGENTS.md)</label>' +
+            '<textarea id="plug-rules" class="m3-textarea mono" style="min-height:80px;" placeholder="# Workspace Rules&#10;Always run tests before merging."></textarea>' +
+          "</div>" +
+          '<div class="field-group">' +
+            '<label class="field-label" for="plug-hooks">Hooks JSON (optional hooks.json)</label>' +
+            '<textarea id="plug-hooks" class="m3-textarea mono" style="min-height:80px;" placeholder="{}"></textarea>' +
+          "</div>" +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Shareable with Network Peers</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Bundled MCP credentials are automatically redacted before peer export.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="plug-shareable" type="checkbox" checked><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+      "</div>";
+
+    const root = openModal(
+      "Build Antigravity Plugin from Catalogue",
+      body,
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Cancel</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="plug-build-submit">Build &amp; Validate Plugin</button>',
+      { wide: true }
+    );
+
+    const dispEl = root.querySelector("#plug-display");
+    const slugEl = root.querySelector("#plug-slug");
+    dispEl.addEventListener("input", function () {
+      if (!slugEl.dataset.touched) slugEl.value = normalizeSlug(dispEl.value);
+    });
+    slugEl.addEventListener("input", function () {
+      slugEl.dataset.touched = "1";
+    });
+
+    root.querySelector("#plug-build-submit").addEventListener("click", async function () {
+      const btn = this;
+      const slug = normalizeSlug(slugEl.value || dispEl.value);
+      const displayName = dispEl.value.trim();
+      if (!slug) {
+        showToast("Plugin slug is required", "warn");
+        return;
+      }
+      const checkedVals = function (cls) {
+        return Array.from(root.querySelectorAll("." + cls + ":checked")).map(function (cb) { return cb.value; });
+      };
+      const payload = {
+        slug: slug,
+        name: slug,
+        display_name: displayName || slug,
+        version: root.querySelector("#plug-version").value.trim() || "1.0.0",
+        description: root.querySelector("#plug-desc").value.trim(),
+        author: root.querySelector("#plug-author").value.trim(),
+        repository: root.querySelector("#plug-repo").value.trim(),
+        tags: root.querySelector("#plug-tags").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
+        suggested_prompts: root.querySelector("#plug-prompts").value.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean),
+        mcp_slugs: checkedVals("plug-mcp-cb"),
+        skill_slugs: checkedVals("plug-skill-cb"),
+        role_slugs: checkedVals("plug-role-cb"),
+        rules_markdown: root.querySelector("#plug-rules").value,
+        hooks_json: root.querySelector("#plug-hooks").value.trim(),
+        shareable: root.querySelector("#plug-shareable").checked
+      };
+
+      btn.disabled = true;
+      try {
+        const created = await apiFetch("/api/v1/plugins/build", { method: "POST", body: payload });
+        showToast('Built plugin "' + created.slug + '" (' + String(created.validation_status || "pass").toUpperCase() + ")", created.validation_status === "fail" ? "warn" : "pass");
+        closeModal();
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function openImportPluginModal(initialSource) {
+    const body =
+      '<div style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="field-group">' +
+          '<label class="field-label" for="plug-imp-source">Plugin Source (GitHub URL, .zip archive, marketplace.json, or local plugin directory) *</label>' +
+          '<input id="plug-imp-source" class="m3-input mono" placeholder="https://github.com/org/antigravity-plugin or ~/.gemini/config/plugins/my-plugin" value="' + escapeHtml(initialSource || "") + '">' +
+        "</div>" +
+        '<div class="field-group">' +
+          '<label class="field-label" for="plug-imp-tags">Extra Tags (comma separated)</label>' +
+          '<input id="plug-imp-tags" class="m3-input" placeholder="imported, team">' +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Shareable with Network Peers</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Unsafe plugins (status fail) are automatically blocked from saving &amp; sharing.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="plug-imp-shareable" type="checkbox" checked><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+        '<div class="switch-row">' +
+          '<div>' +
+            '<div style="font-size:13px;font-weight:700;">Include Agy CLI Validation (local directory sources)</div>' +
+            '<div style="font-size:11.5px;color:var(--text-muted);">Augments static plugin checks with <code class="mono">agy</code> CLI verification when available.</div>' +
+          "</div>" +
+          '<label class="m3-switch"><input id="plug-imp-agy" type="checkbox"><span class="m3-switch-track"></span></label>' +
+        "</div>" +
+        '<div id="plug-import-results" style="display:none;"></div>' +
+      "</div>";
+
+    const root = openModal(
+      "Import Antigravity Plugin",
+      body,
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-tonal" id="plug-imp-preview-btn">Scan Preview</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="plug-imp-submit-btn">Scan &amp; Import</button>',
+      { wide: true }
+    );
+
+    async function runPluginImport(previewOnly) {
+      const source = root.querySelector("#plug-imp-source").value.trim();
+      if (!source) {
+        showToast("Enter a plugin GitHub URL, npx package, or local directory", "warn");
+        return;
+      }
+      const pBtn = root.querySelector("#plug-imp-preview-btn");
+      const sBtn = root.querySelector("#plug-imp-submit-btn");
+      const rBox = root.querySelector("#plug-import-results");
+      pBtn.disabled = true;
+      sBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/v1/plugins/import", {
+          method: "POST",
+          body: {
+            source: source,
+            save: !previewOnly,
+            shareable: root.querySelector("#plug-imp-shareable").checked,
+            tags: root.querySelector("#plug-imp-tags").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
+            agy_validate: root.querySelector("#plug-imp-agy").checked
+          }
+        });
+        const items = Array.isArray(res.plugins) ? res.plugins : [];
+        const blocked = Array.isArray(res.blocked) ? res.blocked : [];
+        const errs = Array.isArray(res.errors) ? res.errors : [];
+        rBox.style.display = "flex";
+        rBox.style.flexDirection = "column";
+        rBox.style.gap = "10px";
+        rBox.innerHTML =
+          '<div class="import-result-card">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<strong>Source: ' + escapeHtml(res.source_kind || "import") + "</strong>" +
+              '<div class="tags-row">' +
+                '<span class="m3-badge badge-primary">Found: ' + escapeHtml(items.length) + "</span>" +
+                (!previewOnly ? '<span class="m3-badge badge-pass">Saved: ' + escapeHtml(res.saved || 0) + "</span>" : "") +
+                (blocked.length ? '<span class="m3-badge badge-fail">Blocked: ' + escapeHtml(blocked.length) + "</span>" : "") +
+              "</div>" +
+            "</div>" +
+          "</div>" +
+          items.map(function (p) {
+            return (
+              '<div class="import-result-card">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+                  '<strong class="mono">' + escapeHtml(p.slug || p.name) + "</strong>" +
+                  '<span class="m3-badge ' + statusBadgeClass(p.validation_status) + '">' + escapeHtml(String(p.validation_status || "").toUpperCase()) + " (risk " + escapeHtml(p.risk_score || 0) + ")</span>" +
+                "</div>" +
+                (p.description ? '<div style="font-size:12px;color:var(--text-secondary);">' + escapeHtml(p.description) + "</div>" : "") +
+              "</div>"
+            );
+          }).join("") +
+          (errs.length ? '<pre class="dep-log-box" style="color:var(--fail-fg);">' + escapeHtml(errs.join("\n")) + "</pre>" : "");
+
+        showToast(
+          previewOnly ? "Preview scanned " + items.length + " plugin(s)" : "Imported " + (res.saved || 0) + " plugin(s)",
+          blocked.length || errs.length ? "warn" : "pass"
+        );
+        if (!previewOnly && (res.saved || 0) > 0) await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+      } finally {
+        pBtn.disabled = false;
+        sBtn.disabled = false;
+      }
+    }
+
+    root.querySelector("#plug-imp-preview-btn").addEventListener("click", function () { runPluginImport(true); });
+    root.querySelector("#plug-imp-submit-btn").addEventListener("click", function () { runPluginImport(false); });
+  }
+
+  function openInspectPluginModal(plugin) {
+    let cur = plugin;
+
+    function buildContent() {
+      const mcps = Array.isArray(cur.mcp_servers) ? cur.mcp_servers : [];
+      const skills = Array.isArray(cur.skills) ? cur.skills : [];
+      const agentKeys = cur.agents && typeof cur.agents === "object" ? Object.keys(cur.agents).sort() : [];
+      const ruleKeys = cur.rules && typeof cur.rules === "object" ? Object.keys(cur.rules).sort() : [];
+      const report = cur.validation || {
+        status: cur.validation_status,
+        risk_score: cur.risk_score,
+        summary: "Plugin validation metadata.",
+        findings: [],
+        checked_rules: 0,
+        scanned_at: cur.updated_at
+      };
+      return (
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+          '<div class="mono" style="font-size:12px;color:var(--text-muted);">Slug: ' + escapeHtml(cur.slug) + " &middot; SHA256: " + escapeHtml(cur.sha256 || "—") + "</div>" +
+          '<span class="m3-badge ' + (cur.shareable ? "badge-secondary" : "badge-subtle") + '">' + (cur.shareable ? "Shareable" : "Private") + "</span>" +
+        "</div>" +
+        renderValidationFindingsHtml(report) +
+        '<div class="field-group">' +
+          '<span class="field-label">Bundled Components</span>' +
+          '<div class="plugin-comp-row">' +
+            '<span class="m3-badge badge-primary">MCPs: ' + escapeHtml(mcps.map(function (m) { return m.slug || m.name; }).join(", ") || "0") + "</span>" +
+            '<span class="m3-badge badge-secondary">Skills: ' + escapeHtml(skills.map(function (s) { return s.slug || s.name; }).join(", ") || "0") + "</span>" +
+            '<span class="m3-badge badge-subtle">Agents: ' + escapeHtml(agentKeys.join(", ") || "0") + "</span>" +
+            '<span class="m3-badge badge-subtle">Rules: ' + escapeHtml(ruleKeys.join(", ") || "0") + "</span>" +
+          "</div>" +
+        "</div>" +
+        (cur.manifest_json ? '<div class="field-group"><span class="field-label">plugin.json Manifest</span><pre class="pre-code">' + escapeHtml(cur.manifest_json) + "</pre></div>" : "") +
+        (cur.hooks_json ? '<div class="field-group"><span class="field-label">hooks.json</span><pre class="pre-code">' + escapeHtml(cur.hooks_json) + "</pre></div>" : "")
+      );
+    }
+
+    const canApply = String(cur.validation_status || "").toLowerCase() !== "fail";
+    const root = openModal(
+      'Plugin Inspector — "' + (cur.display_name || cur.name || cur.slug) + '"',
+      '<div id="plugin-inspect-body" style="display:flex;flex-direction:column;gap:14px;">' + buildContent() + "</div>",
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-tonal" id="plugin-reval-btn">Re-validate</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="plugin-apply-shortcut-btn"' + (canApply ? "" : " disabled") + ">Apply to Antigravity</button>",
+      { wide: true }
+    );
+    const bodyEl = root.querySelector("#plugin-inspect-body");
+    hydrateGhosttyViewers(bodyEl);
+
+    root.querySelector("#plugin-reval-btn").addEventListener("click", async function () {
+      const btn = this;
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/v1/plugins/" + encodeURIComponent(cur.slug) + "/revalidate", { method: "POST", body: {} });
+        if (res && res.plugin) cur = res.plugin;
+        bodyEl.innerHTML = buildContent();
+        hydrateGhosttyViewers(bodyEl);
+        root.querySelector("#plugin-apply-shortcut-btn").disabled = String(cur.validation_status || "").toLowerCase() === "fail";
+        showToast("Re-validated plugin: " + String(cur.validation_status || "").toUpperCase(), cur.validation_status === "fail" ? "fail" : "pass");
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    root.querySelector("#plugin-apply-shortcut-btn").addEventListener("click", function () {
+      closeModal();
+      openApplyPluginModal(cur);
+    });
+  }
+
+  function openApplyPluginModal(plugin) {
+    let scope = "global";
+    const body =
+      '<div style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="field-group">' +
+          '<span class="field-label">Installation Scope</span>' +
+          '<div class="chip-group">' +
+            '<button type="button" class="m3-filter-chip active" data-plug-scope="global">Global (~/.gemini/config/plugins)</button>' +
+            '<button type="button" class="m3-filter-chip" data-plug-scope="project">Project (.agents/plugins)</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="field-group" id="plug-proj-group" style="display:none;">' +
+          '<label class="field-label" for="plug-apply-proj">Project Directory *</label>' +
+          '<input id="plug-apply-proj" class="m3-input mono" value="' + escapeHtml(state.projectDir || ".") + '">' +
+        "</div>" +
+        '<div id="plug-apply-result" style="display:none;"></div>' +
+      "</div>";
+
+    const root = openModal(
+      'Apply Plugin — "' + (plugin.display_name || plugin.name || plugin.slug) + '"',
+      body,
+      '<button type="button" class="m3-btn m3-btn-outlined" data-close-modal="1">Close</button>' +
+      '<button type="button" class="m3-btn m3-btn-filled" id="plug-apply-submit">Install Plugin</button>'
+    );
+
+    root.querySelectorAll("[data-plug-scope]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        scope = this.getAttribute("data-plug-scope");
+        root.querySelectorAll("[data-plug-scope]").forEach(function (b) { b.classList.toggle("active", b === btn); });
+        root.querySelector("#plug-proj-group").style.display = scope === "project" ? "flex" : "none";
+      });
+    });
+
+    root.querySelector("#plug-apply-submit").addEventListener("click", async function () {
+      const btn = this;
+      const projDir = scope === "project" ? root.querySelector("#plug-apply-proj").value.trim() : "";
+      if (scope === "project" && !projDir) {
+        showToast("Project directory is required for project scope", "warn");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/v1/plugins/" + encodeURIComponent(plugin.slug) + "/apply", {
+          method: "POST",
+          body: { scope: scope, project_dir: projDir }
+        });
+        const r = res && res.result ? res.result : {};
+        const rBox = root.querySelector("#plug-apply-result");
+        rBox.style.display = "block";
+        rBox.innerHTML =
+          '<div class="audit-row">' +
+            '<div>' +
+              '<strong>' + escapeHtml(r.harness_name || "Antigravity") + '</strong> ' +
+              '<span class="m3-badge badge-pass">' + escapeHtml(r.action || "applied") + "</span>" +
+              '<div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;word-break:break-all;">' + escapeHtml(r.target_path || "") + "</div>" +
+            "</div>" +
+          "</div>";
+        showToast('Installed plugin "' + plugin.slug + '" (' + scope + ")", "pass");
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message, "fail");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // =========================================================================
   // View 4: Agent Roles & Personas
   // =========================================================================
 
@@ -3177,6 +4368,7 @@
     const groups = [
       { key: "mcps", title: "MCP Servers", items: Array.isArray(res.mcps) ? res.mcps : [], type: "mcp" },
       { key: "skills", title: "Validated Skills", items: Array.isArray(res.skills) ? res.skills : [], type: "skill" },
+      { key: "plugins", title: "Antigravity Plugins", items: Array.isArray(res.plugins) ? res.plugins : [], type: "plugin" },
       { key: "roles", title: "Agent Roles", items: Array.isArray(res.roles) ? res.roles : [], type: "role" },
       { key: "memories", title: "Agent Memories", items: Array.isArray(res.memories) ? res.memories : [], type: "memory" }
     ];
@@ -3317,9 +4509,9 @@
           '<button type="button" class="m3-btn m3-btn-filled" id="discover-run-btn">Discover</button>' +
         "</div>" +
         '<div class="chip-group">' +
-          ["mcp", "skill", "role", "memory"].map(function (t) {
+          ["mcp", "skill", "plugin", "role", "memory"].map(function (t) {
             const on = activeTypes.includes(t);
-            const label = t === "mcp" ? "MCPs" : (t === "skill" ? "Skills" : (t === "role" ? "Roles" : "Memories"));
+            const label = t === "mcp" ? "MCPs" : (t === "skill" ? "Skills" : (t === "plugin" ? "Plugins" : (t === "role" ? "Roles" : "Memories")));
             return '<button type="button" class="m3-filter-chip' + (on ? " active" : "") + '" data-discover-type="' + t + '">' + escapeHtml(label) + "</button>";
           }).join("") +
         "</div>" +
@@ -3628,6 +4820,9 @@
         } else if (iType === "skill") {
           const s = state.skills.find(function (x) { return x.slug === slug; });
           if (s) openSecurityReportModal(s); else navigateTo("skills");
+        } else if (iType === "plugin") {
+          const p = state.plugins.find(function (x) { return x.slug === slug; });
+          if (p) openInspectPluginModal(p); else navigateTo("plugins");
         } else if (iType === "role") {
           const r = state.roles.find(function (x) { return x.slug === slug; });
           if (r) openRoleDialog(r); else navigateTo("roles");
@@ -4942,12 +6137,15 @@
     const safeSkills = (stats.passed_skills || 0) + (stats.warn_skills || 0);
     const shareableSkills = stats.shareable_skills || 0;
     const unsharedSkills = Math.max(0, safeSkills - shareableSkills);
+    const safePlugins = (stats.passed_plugins || 0) + (stats.warn_plugins || 0);
+    const shareablePlugins = stats.shareable_plugins || 0;
+    const unsharedPlugins = Math.max(0, safePlugins - shareablePlugins);
     const totalRoles = Array.isArray(state.roles) ? state.roles.length : (stats.total_roles || 0);
     const unsharedRoles = Array.isArray(state.roles)
       ? state.roles.filter(function (r) { return !r.shareable; }).length
       : 0;
     const shareableRoles = Math.max(0, totalRoles - unsharedRoles);
-    const unsharedTotal = unsharedMCPs + unsharedSkills + unsharedRoles;
+    const unsharedTotal = unsharedMCPs + unsharedSkills + unsharedPlugins + unsharedRoles;
 
     const shareabilityHtml =
       '<div class="field-group" style="padding:10px 12px;border-radius:12px;border:1px solid var(--glass-border, rgba(255,255,255,0.12));background:rgba(255,255,255,0.03);gap:8px;">' +
@@ -4960,6 +6158,9 @@
         '<div style="display:flex;gap:7px;flex-wrap:wrap;">' +
           '<span class="m3-badge ' + (shareableMCPs > 0 ? "badge-pass" : "badge-subtle") + '">MCPs: ' + escapeHtml(shareableMCPs) + "/" + escapeHtml(validatedMCPs) + " shareable</span>" +
           '<span class="m3-badge ' + (shareableSkills > 0 ? "badge-pass" : "badge-subtle") + '">Skills: ' + escapeHtml(shareableSkills) + "/" + escapeHtml(safeSkills) + " shareable</span>" +
+          (safePlugins > 0 || shareablePlugins > 0
+            ? '<span class="m3-badge ' + (shareablePlugins > 0 ? "badge-pass" : "badge-subtle") + '">Plugins: ' + escapeHtml(shareablePlugins) + "/" + escapeHtml(safePlugins) + " shareable</span>"
+            : "") +
           (totalRoles > 0
             ? '<span class="m3-badge ' + (shareableRoles > 0 ? "badge-pass" : "badge-subtle") + '">Roles: ' + escapeHtml(shareableRoles) + "/" + escapeHtml(totalRoles) + " shareable</span>"
             : "") +
@@ -4994,7 +6195,7 @@
       : "";
 
     const meshRows = discoveredPeers.map(function (dp) {
-      const counts = "M:" + (dp.mcp_count || 0) + " S:" + (dp.skill_count || 0) + " R:" + (dp.role_count || 0) + " K:" + (dp.memory_count || 0);
+      const counts = "M:" + (dp.mcp_count || 0) + " S:" + (dp.skill_count || 0) + " P:" + (dp.plugin_count || 0) + " R:" + (dp.role_count || 0) + " K:" + (dp.memory_count || 0);
       const syncStatus = dp.last_sync_status || (dp.saved_peer ? "pinned" : "discovered");
       const syncBadgeCls = syncStatus.toLowerCase().includes("err") || syncStatus.toLowerCase().includes("fail")
         ? "badge-fail"
@@ -5184,7 +6385,7 @@
         try {
           const res = await apiFetch("/api/v1/network/share-all", { method: "POST", body: {} });
           showToast(
-            "Marked " + (res.total_updated || 0) + " item(s) shareable (M:" + (res.mcps_updated || 0) + " S:" + (res.skills_updated || 0) + " R:" + (res.roles_updated || 0) + ")",
+            "Marked " + (res.total_updated || 0) + " item(s) shareable (M:" + (res.mcps_updated || 0) + " S:" + (res.skills_updated || 0) + " P:" + (res.plugins_updated || 0) + " R:" + (res.roles_updated || 0) + ")",
             "pass"
           );
           await refreshCurrentView();
@@ -5219,6 +6420,9 @@
                 acc.skills_added += r.skills_added || 0;
                 acc.skills_updated += r.skills_updated || 0;
                 acc.skills_skipped += r.skills_skipped || 0;
+                acc.plugins_added += r.plugins_added || 0;
+                acc.plugins_updated += r.plugins_updated || 0;
+                acc.plugins_skipped += r.plugins_skipped || 0;
                 acc.roles_added += r.roles_added || 0;
                 acc.roles_updated += r.roles_updated || 0;
                 acc.roles_skipped += r.roles_skipped || 0;
@@ -5227,6 +6431,9 @@
                 acc.memories_skipped += r.memories_skipped || 0;
                 if (Array.isArray(r.skills_rejected)) {
                   acc.skills_rejected = acc.skills_rejected.concat(r.skills_rejected);
+                }
+                if (Array.isArray(r.plugins_rejected)) {
+                  acc.plugins_rejected = acc.plugins_rejected.concat(r.plugins_rejected);
                 }
                 if (Array.isArray(r.errors)) {
                   acc.errors = acc.errors.concat(r.errors);
@@ -5241,6 +6448,9 @@
                 skills_added: 0,
                 skills_updated: 0,
                 skills_skipped: 0,
+                plugins_added: 0,
+                plugins_updated: 0,
+                plugins_skipped: 0,
                 roles_added: 0,
                 roles_updated: 0,
                 roles_skipped: 0,
@@ -5248,6 +6458,7 @@
                 memories_updated: 0,
                 memories_skipped: 0,
                 skills_rejected: [],
+                plugins_rejected: [],
                 errors: []
               });
               openSyncResultModal(agg);
@@ -5388,19 +6599,22 @@
 
   function openSyncResultModal(res) {
     const rejected = Array.isArray(res.skills_rejected) ? res.skills_rejected : [];
+    const rejectedPlugins = Array.isArray(res.plugins_rejected) ? res.plugins_rejected : [];
     const errors = Array.isArray(res.errors) ? res.errors : [];
     const totalChanged = (res.mcps_added || 0) + (res.mcps_updated || 0) +
       (res.skills_added || 0) + (res.skills_updated || 0) +
+      (res.plugins_added || 0) + (res.plugins_updated || 0) +
       (res.roles_added || 0) + (res.roles_updated || 0) +
       (res.memories_added || 0) + (res.memories_updated || 0);
     const totalSkipped = (res.mcps_skipped || 0) + (res.skills_skipped || 0) +
+      (res.plugins_skipped || 0) +
       (res.roles_skipped || 0) + (res.memories_skipped || 0);
 
     const skippedHtml = totalSkipped > 0
-      ? '<div style="font-size:12.5px;color:var(--text-secondary);padding:8px 12px;border-radius:10px;background:rgba(255,255,255,0.04);">Unchanged / Skipped: M:' + escapeHtml(res.mcps_skipped || 0) + " S:" + escapeHtml(res.skills_skipped || 0) + " R:" + escapeHtml(res.roles_skipped || 0) + " K:" + escapeHtml(res.memories_skipped || 0) + " (already up to date or local copy is newer).</div>"
+      ? '<div style="font-size:12.5px;color:var(--text-secondary);padding:8px 12px;border-radius:10px;background:rgba(255,255,255,0.04);">Unchanged / Skipped: M:' + escapeHtml(res.mcps_skipped || 0) + " S:" + escapeHtml(res.skills_skipped || 0) + " P:" + escapeHtml(res.plugins_skipped || 0) + " R:" + escapeHtml(res.roles_skipped || 0) + " K:" + escapeHtml(res.memories_skipped || 0) + " (already up to date or local copy is newer).</div>"
       : "";
 
-    const zeroShareWarningHtml = (totalChanged === 0 && totalSkipped === 0 && rejected.length === 0 && errors.length === 0)
+    const zeroShareWarningHtml = (totalChanged === 0 && totalSkipped === 0 && rejected.length === 0 && rejectedPlugins.length === 0 && errors.length === 0)
       ? '<div class="finding-card" style="border-color:var(--warn-border, #f59e0b);background:rgba(245,158,11,0.1);padding:12px 14px;border-radius:12px;">' +
           '<div style="font-weight:700;font-size:13px;margin-bottom:4px;">Remote Peer Exported 0 Shareable Items</div>' +
           '<div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">Items marked private (<code class="mono">shareable: false</code>) or failing validation are not exported over the mesh. Open the remote host&rsquo;s Network tab and click <strong>Share All Validated Items</strong>, or run <code class="mono">mcp-pita sync share-all</code> on that host.</div>' +
@@ -5421,6 +6635,20 @@
         }).join("")
       : '<p style="margin:0;color:var(--pass-fg);font-size:13px;font-weight:600;">Zero skills rejected — all received skills passed local security scanning.</p>';
 
+    const rejectedPluginsHtml = rejectedPlugins.length
+      ? rejectedPlugins.map(function (r) {
+          return (
+            '<div class="finding-card" style="border-color:var(--fail-border);">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+                '<strong class="mono">' + escapeHtml(r.slug) + "</strong>" +
+                '<span class="m3-badge badge-fail">' + escapeHtml(String(r.status || "fail").toUpperCase()) + " &middot; Risk " + escapeHtml(r.risk_score || 0) + "</span>" +
+              "</div>" +
+              '<div style="font-size:12.5px;color:var(--text-secondary);">' + escapeHtml(r.reason || "Rejected by local plugin security scanner") + "</div>" +
+            "</div>"
+          );
+        }).join("")
+      : '<p style="margin:0;color:var(--pass-fg);font-size:13px;font-weight:600;">Zero plugins rejected — all received plugins passed local security scanning.</p>';
+
     const body =
       '<div style="display:flex;flex-direction:column;gap:14px;">' +
         '<div style="font-size:12.5px;color:var(--text-secondary);">Peer: <code class="mono">' + escapeHtml(res.peer_url || "—") + "</code> &middot; " + escapeHtml(formatTime(res.synced_at)) + "</div>" +
@@ -5430,6 +6658,12 @@
           '<div class="stat-card glass-surface"><span class="stat-label">Skills Added</span><span class="stat-value" style="color:var(--pass-fg);">' + escapeHtml(res.skills_added || 0) + "</span></div>" +
           '<div class="stat-card glass-surface"><span class="stat-label">Skills Updated</span><span class="stat-value">' + escapeHtml(res.skills_updated || 0) + "</span></div>" +
         "</div>" +
+        ((res.plugins_added || res.plugins_updated)
+          ? '<div class="stats-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">' +
+              '<div class="stat-card glass-surface"><span class="stat-label">Plugins Added</span><span class="stat-value" style="color:var(--pass-fg);">' + escapeHtml(res.plugins_added || 0) + "</span></div>" +
+              '<div class="stat-card glass-surface"><span class="stat-label">Plugins Updated</span><span class="stat-value">' + escapeHtml(res.plugins_updated || 0) + "</span></div>" +
+            "</div>"
+          : "") +
         ((res.roles_added || res.roles_updated || res.memories_added || res.memories_updated)
           ? '<div class="stats-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));">' +
               '<div class="stat-card glass-surface"><span class="stat-label">Roles Added</span><span class="stat-value">' + escapeHtml(res.roles_added || 0) + "</span></div>" +
@@ -5443,6 +6677,10 @@
         '<div class="field-group">' +
           '<span class="field-label">Skills Rejected by Local Security Scanner (' + escapeHtml(rejected.length) + ")</span>" +
           rejectedHtml +
+        "</div>" +
+        '<div class="field-group">' +
+          '<span class="field-label">Plugins Rejected by Local Security Scanner (' + escapeHtml(rejectedPlugins.length) + ")</span>" +
+          rejectedPluginsHtml +
         "</div>" +
         (errors.length
           ? '<div class="field-group"><span class="field-label" style="color:var(--fail-fg);">Errors</span><pre class="pre-code">' + escapeHtml(errors.join("\n")) + "</pre></div>"
@@ -5674,6 +6912,7 @@
   function openQuickAddModal() {
     if (state.route === "mcps") { openMCPDialog(null); return; }
     if (state.route === "skills") { openSkillDialog(null); return; }
+    if (state.route === "plugins") { openBuildPluginModal(); return; }
     if (state.route === "roles") { openRoleDialog(null); return; }
     if (state.route === "memories") { openMemoryDialog(null); return; }
 
@@ -5690,6 +6929,14 @@
         '<button type="button" class="harness-check-item" id="qa-import-skill" style="justify-content:space-between;">' +
           '<div><strong>Import Skill from GitHub / npx</strong><div class="field-hint">Fetch &amp; Dual Scan skills from GitHub, skills.sh, or npm packages</div></div>' +
           '<span class="m3-badge badge-secondary">Import</span>' +
+        "</button>" +
+        '<button type="button" class="harness-check-item" id="qa-build-plugin" style="justify-content:space-between;">' +
+          '<div><strong>Build Antigravity Plugin</strong><div class="field-hint">Bundle validated MCPs, skills, agents, rules, and hooks for Antigravity</div></div>' +
+          '<span class="m3-badge badge-primary">Plugin</span>' +
+        "</button>" +
+        '<button type="button" class="harness-check-item" id="qa-import-plugin" style="justify-content:space-between;">' +
+          '<div><strong>Import Antigravity Plugin</strong><div class="field-hint">Fetch &amp; security-validate a plugin from GitHub, .zip, marketplace.json, or local directory</div></div>' +
+          '<span class="m3-badge badge-secondary">Plugin</span>' +
         "</button>" +
         '<button type="button" class="harness-check-item" id="qa-add-role" style="justify-content:space-between;">' +
           '<div><strong>Add Agent Role</strong><div class="field-hint">Define a persona with capabilities, skills, and MCP recommendations</div></div>' +
@@ -5713,6 +6960,8 @@
     root.querySelector("#qa-add-mcp").addEventListener("click", function () { closeModal(); openMCPDialog(null); });
     root.querySelector("#qa-add-skill").addEventListener("click", function () { closeModal(); openSkillDialog(null); });
     root.querySelector("#qa-import-skill").addEventListener("click", function () { closeModal(); openSkillImportDialog(""); });
+    root.querySelector("#qa-build-plugin").addEventListener("click", function () { closeModal(); openBuildPluginModal(); });
+    root.querySelector("#qa-import-plugin").addEventListener("click", function () { closeModal(); openImportPluginModal(""); });
     root.querySelector("#qa-add-role").addEventListener("click", function () { closeModal(); openRoleDialog(null); });
     root.querySelector("#qa-add-memory").addEventListener("click", function () { closeModal(); openMemoryDialog(null); });
     root.querySelector("#qa-go-orca").addEventListener("click", function () { closeModal(); navigateTo("orca"); });
@@ -5739,6 +6988,10 @@
       case "skills":
         container.innerHTML = renderSkillsView();
         bindSkillsEvents();
+        break;
+      case "plugins":
+        container.innerHTML = renderPluginsView();
+        bindPluginsEvents();
         break;
       case "roles":
         container.innerHTML = renderRolesView();

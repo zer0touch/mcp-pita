@@ -909,3 +909,76 @@ func TestV3ImportAndOrcaModelsJSONRoundTrip(t *testing.T) {
 func filepathJoinLike(base, rel string) string {
 	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(rel, "/")
 }
+
+func TestComputePluginSHA256AndDependenciesJSON(t *testing.T) {
+	p1 := AntigravityPlugin{
+		Slug:         "demo-plugin",
+		Name:         "demo-plugin",
+		ManifestJSON: `{"name":"demo-plugin","version":"1.0.0"}`,
+		Readme:       "# Demo Plugin",
+		MCPConfig:    `{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"]}}}`,
+		HooksJSON:    `{"PreToolUse":[]}`,
+		Rules: map[string]string{
+			"rules/AGENTS.md": "Use strict mode.",
+			"rules/safety.md": "Never leak keys.",
+		},
+		Agents: map[string]string{
+			"agents/reviewer.md": "# Reviewer",
+		},
+		ExtraFiles: map[string]string{
+			"assets/logo.svg": "<svg/>",
+		},
+		Skills: []Skill{
+			{Slug: "beta", Name: "beta", Content: "---\nname: beta\n---\nBeta body."},
+			{Slug: "alpha", Name: "alpha", Content: "---\nname: alpha\n---\nAlpha body."},
+		},
+	}
+	p2 := p1
+	// Reverse skills slice and use nil ExtraFiles edge vs populated copy -> skills order invariance must hold.
+	p2.Skills = []Skill{p1.Skills[1], p1.Skills[0]}
+
+	h1 := ComputePluginSHA256(p1)
+	h2 := ComputePluginSHA256(p2)
+	if len(h1) != 64 {
+		t.Fatalf("expected 64-char digest, got %d", len(h1))
+	}
+	if h1 != h2 {
+		t.Fatalf("expected skill-order invariant ComputePluginSHA256: %s != %s", h1, h2)
+	}
+	p2.HooksJSON = `{"PreToolUse":[{"command":"echo hi"}]}`
+	if ComputePluginSHA256(p2) == h1 {
+		t.Fatal("expected hooks change to change ComputePluginSHA256")
+	}
+
+	mcp := MCPServer{
+		Slug:      "dep-mcp",
+		Name:      "Dep MCP",
+		Transport: TransportStdio,
+		Command:   "ripgrep-mcp",
+		Dependencies: []MCPDependency{
+			{
+				Name:       "ripgrep",
+				Kind:       "binary",
+				CheckCmd:   "rg",
+				VersionArg: "--version",
+				Package:    "ripgrep",
+				Packages: map[string]string{
+					"brew":   "ripgrep",
+					"winget": "BurntSushi.ripgrep.MSVC",
+					"apt":    "ripgrep",
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(mcp)
+	if err != nil {
+		t.Fatalf("json.Marshal(MCPServer) err = %v", err)
+	}
+	var got MCPServer
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal(MCPServer) err = %v", err)
+	}
+	if !reflect.DeepEqual(got.Dependencies, mcp.Dependencies) {
+		t.Fatalf("MCP dependencies round-trip mismatch: %+v != %+v", got.Dependencies, mcp.Dependencies)
+	}
+}

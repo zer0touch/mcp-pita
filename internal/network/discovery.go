@@ -45,6 +45,7 @@ type lanBeacon struct {
 	SkillCount   int       `json:"skill_count"`
 	RoleCount    int       `json:"role_count"`
 	MemoryCount  int       `json:"memory_count"`
+	PluginCount  int       `json:"plugin_count,omitempty"`
 	SentAt       time.Time `json:"sent_at"`
 }
 
@@ -58,6 +59,7 @@ type DiscoveryConfig struct {
 	ShareURLs        []string
 	AuthRequired     bool
 	StatsFunc        func(ctx context.Context) (mcps, skills, roles, memories int)
+	PluginCountFunc  func(ctx context.Context) int
 	DiscoveryPort    int
 	MulticastGroup   string
 	ListenAddr       string   // Optional override (e.g. "127.0.0.1:0" for hermetic tests)
@@ -586,6 +588,7 @@ func (s *DiscoveryService) upsertDiscoveredPeer(pkt lanBeacon, srcIP, method str
 		SkillCount:      pkt.SkillCount,
 		RoleCount:       pkt.RoleCount,
 		MemoryCount:     pkt.MemoryCount,
+		PluginCount:     pkt.PluginCount,
 		DiscoveryMethod: mergedMethod,
 		FirstSeenAt:     firstSeen,
 		LastSeenAt:      now,
@@ -600,7 +603,8 @@ func (s *DiscoveryService) upsertDiscoveredPeer(pkt lanBeacon, srcIP, method str
 	countsChanged := exists && (existing.MCPCount != peerOut.MCPCount ||
 		existing.SkillCount != peerOut.SkillCount ||
 		existing.RoleCount != peerOut.RoleCount ||
-		existing.MemoryCount != peerOut.MemoryCount)
+		existing.MemoryCount != peerOut.MemoryCount ||
+		existing.PluginCount != peerOut.PluginCount)
 	if !exists || existing.URL != peerOut.URL || countsChanged {
 		for _, fn := range listeners {
 			fn(peerOut)
@@ -645,9 +649,14 @@ func (s *DiscoveryService) expireStalePeers() {
 }
 
 func (s *DiscoveryService) buildBeacon(ctx context.Context, msgType string) lanBeacon {
-	mcps, skills, roles, memories := 0, 0, 0, 0
-	if msgType == "announce" && s.cfg.StatsFunc != nil {
-		mcps, skills, roles, memories = s.cfg.StatsFunc(ctx)
+	mcps, skills, roles, memories, pluginsCount := 0, 0, 0, 0, 0
+	if msgType == "announce" {
+		if s.cfg.StatsFunc != nil {
+			mcps, skills, roles, memories = s.cfg.StatsFunc(ctx)
+		}
+		if s.cfg.PluginCountFunc != nil {
+			pluginsCount = s.cfg.PluginCountFunc(ctx)
+		}
 	}
 	return lanBeacon{
 		Proto:        DiscoveryProtocol,
@@ -662,6 +671,7 @@ func (s *DiscoveryService) buildBeacon(ctx context.Context, msgType string) lanB
 		SkillCount:   skills,
 		RoleCount:    roles,
 		MemoryCount:  memories,
+		PluginCount:  pluginsCount,
 		SentAt:       time.Now().UTC(),
 	}
 }

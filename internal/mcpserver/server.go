@@ -17,11 +17,13 @@ import (
 	"time"
 
 	"github.com/zer0touch/mcp-pita/internal/agentscan"
+	"github.com/zer0touch/mcp-pita/internal/deps"
 	"github.com/zer0touch/mcp-pita/internal/embeddings"
 	"github.com/zer0touch/mcp-pita/internal/harness"
 	"github.com/zer0touch/mcp-pita/internal/models"
 	"github.com/zer0touch/mcp-pita/internal/network"
 	"github.com/zer0touch/mcp-pita/internal/orca"
+	"github.com/zer0touch/mcp-pita/internal/plugins"
 	"github.com/zer0touch/mcp-pita/internal/skillimport"
 	"github.com/zer0touch/mcp-pita/internal/store"
 	"github.com/zer0touch/mcp-pita/internal/validator"
@@ -53,6 +55,7 @@ type Config struct {
 	AgentScanner      *agentscan.Scanner        // optional; used by validate_skill_content & skill import if requested
 	Orca              *orca.Client              // optional; defaults to orca.NewClient(env) if nil in New(cfg)
 	Importer          *skillimport.Importer     // optional; defaults to skillimport.NewImporter if nil in New(cfg)
+	DepsRunner        *deps.Runner              // optional; defaults to deps.NewDefaultRunner() if nil in New(cfg)
 	Discovery         *network.DiscoveryService // optional; populated by serve/ui when LAN discovery is active
 	AutoSync          *network.AutoSyncManager  // optional; populated by serve/ui when mesh auto-sync is active
 	Version           string
@@ -80,6 +83,9 @@ func New(cfg Config) *Server {
 	}
 	if cfg.Importer == nil {
 		cfg.Importer = skillimport.NewImporter(cfg.Store, cfg.Embedder, cfg.AgentScanner)
+	}
+	if cfg.DepsRunner == nil {
+		cfg.DepsRunner = deps.NewDefaultRunner()
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
@@ -112,6 +118,13 @@ func (s *Server) skillImporter() *skillimport.Importer {
 		return s.cfg.Importer
 	}
 	return skillimport.NewImporter(s.cfg.Store, s.embedder(), s.cfg.AgentScanner)
+}
+
+func (s *Server) depsRunner() *deps.Runner {
+	if s.cfg.DepsRunner != nil {
+		return s.cfg.DepsRunner
+	}
+	return deps.NewDefaultRunner()
 }
 
 type rpcRequest struct {
@@ -556,6 +569,12 @@ func (s *Server) resourceDefinitions() []ResourceDefinition {
 			MimeType:    "application/json",
 		},
 		{
+			URI:         "pita://plugins",
+			Name:        "Validated Antigravity Plugins",
+			Description: "Validated Antigravity plugin bundles (pass or warn status only, with bundled MCP secrets redacted).",
+			MimeType:    "application/json",
+		},
+		{
 			URI:         "pita://catalogue/roles",
 			Name:        "Agent Role Personas",
 			Description: "Configured agent role personas and recommended skills/MCPs.",
@@ -622,6 +641,16 @@ func (s *Server) handleResourcesRead(ctx context.Context, rawParams json.RawMess
 			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
 		}
 		payload = skills
+
+	case "pita://plugins":
+		if s.cfg.Store == nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: "store is not configured"}
+		}
+		plugs, err := s.listSafeValidatedPlugins(ctx, models.PluginFilter{ValidatedOnly: true})
+		if err != nil {
+			return nil, &rpcError{Code: errCodeInternalError, Message: err.Error()}
+		}
+		payload = plugs
 
 	case "pita://catalogue/roles":
 		if s.cfg.Store == nil {
@@ -775,7 +804,7 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 					"query": map[string]any{"type": "string", "description": "Natural-language search query."},
 					"types": map[string]any{
 						"type":        "array",
-						"items":       map[string]any{"type": "string", "enum": []string{"mcp", "skill", "role", "memory"}},
+						"items":       map[string]any{"type": "string", "enum": []string{"mcp", "skill", "plugin", "role", "memory"}},
 						"description": "Optional item types to search (defaults to all types).",
 					},
 					"limit": map[string]any{"type": "integer", "description": "Maximum results per type (default 8)."},
@@ -922,7 +951,51 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 				"properties": map[string]any{
 					"probe":      map[string]any{"type": "boolean", "description": "Actively broadcast a discovery probe before reading live peers."},
 					"timeout_ms": map[string]any{"type": "integer", "description": "Probe wait window in milliseconds (100..5000, default 1500)."},
-					"sync":       map[string]any{"type": "boolean", "description": "When true, synchronize validated MCPs, pass/warn skills, roles, and memories from discovered peers."},
+					"sync":       map[string]any{"type": "boolean", "description": "When true, synchronize validated MCPs, pass/warn skills, plugins, roles, and memories from discovered peers."},
+				},
+			},
+		},
+		{
+			Name:        "check_mcp_dependencies",
+			Description: "Inspect host OS, architecture, installed package managers (brew, apt, dnf, pacman, winget, scoop, choco, npm, uv, etc.), and required/inferred prerequisites for an MCP server.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"slug": map[string]any{"type": "string", "description": "MCP server slug."},
+				},
+			},
+		},
+		{
+			Name:        "search_antigravity_plugins",
+			Description: "Search validated Antigravity plugins in the catalogue (pass or warn only; bundled MCP secrets automatically redacted).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Substring filter on slug, name, displayName, or description."},
+					"tag":   map[string]any{"type": "string", "description": "Filter by tag."},
+				},
+			},
+		},
+		{
+			Name:        "get_antigravity_plugin",
+			Description: "Retrieve a single validated Antigravity plugin bundle (pass or warn only, with bundled MCP secrets redacted).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slug"},
+				"properties": map[string]any{
+					"slug": map[string]any{"type": "string", "description": "Antigravity plugin slug."},
+				},
+			},
+		},
+		{
+			Name:        "discover_installed_plugins",
+			Description: "Discover Antigravity plugins installed on disk across global (~/.gemini/config/plugins), project (.agents/plugins), and optionally built-in plugins.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_dir":     map[string]any{"type": "string", "description": "Optional project directory for .agents/plugins discovery."},
+					"include_builtin": map[string]any{"type": "boolean", "description": "Include read-only built-in Antigravity plugins."},
 				},
 			},
 		},
@@ -930,6 +1003,33 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 
 	if s.cfg.AllowInstall {
 		tools = append(tools,
+			ToolDefinition{
+				Name:        "install_mcp_dependencies",
+				Description: "Dynamically resolve and install (or dry-run) missing dependencies for an MCP server using safe native argv-only commands for macOS, Linux, or Windows.",
+				InputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"slug"},
+					"properties": map[string]any{
+						"slug":             map[string]any{"type": "string", "description": "MCP server slug."},
+						"dry_run":          map[string]any{"type": "boolean", "default": true, "description": "When true (default), return resolved native install plans without executing commands."},
+						"names":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional subset of dependency names to install."},
+						"include_optional": map[string]any{"type": "boolean", "description": "Also install optional dependencies."},
+					},
+				},
+			},
+			ToolDefinition{
+				Name:        "install_antigravity_plugin",
+				Description: "Install a validated Antigravity plugin (pass or warn only) into ~/.gemini/config/plugins/<slug> (global) or <project>/.agents/plugins/<slug> (project).",
+				InputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"slug", "scope"},
+					"properties": map[string]any{
+						"slug":        map[string]any{"type": "string", "description": "Validated plugin slug."},
+						"scope":       map[string]any{"type": "string", "enum": []string{"global", "project"}, "description": "Target installation scope."},
+						"project_dir": map[string]any{"type": "string", "description": "Project directory (required for project scope if server has no default)."},
+					},
+				},
+			},
 			ToolDefinition{
 				Name:        "install_catalogue_item",
 				Description: "Deploy a validated MCP server or skill to one or more target coding harnesses.",
@@ -1026,6 +1126,24 @@ func (s *Server) handleToolsCall(ctx context.Context, rawParams json.RawMessage)
 		return s.toolDiscoverOrcaWorkspaces(ctx, args), nil
 	case "discover_lan_peers":
 		return s.toolDiscoverLANPeers(ctx, args), nil
+	case "check_mcp_dependencies":
+		return s.toolCheckMCPDependencies(ctx, args), nil
+	case "search_antigravity_plugins":
+		return s.toolSearchAntigravityPlugins(ctx, args), nil
+	case "get_antigravity_plugin":
+		return s.toolGetAntigravityPlugin(ctx, args), nil
+	case "discover_installed_plugins":
+		return s.toolDiscoverInstalledPlugins(args), nil
+	case "install_mcp_dependencies":
+		if !s.cfg.AllowInstall {
+			return toolErrorResult("install_mcp_dependencies is disabled (AllowInstall is false)"), nil
+		}
+		return s.toolInstallMCPDependencies(ctx, args), nil
+	case "install_antigravity_plugin":
+		if !s.cfg.AllowInstall {
+			return toolErrorResult("install_antigravity_plugin is disabled (AllowInstall is false)"), nil
+		}
+		return s.toolInstallAntigravityPlugin(ctx, args), nil
 	case "install_catalogue_item":
 		if !s.cfg.AllowInstall {
 			return toolErrorResult("install_catalogue_item is disabled (AllowInstall is false)"), nil
@@ -1426,6 +1544,18 @@ func (s *Server) toolDiscoverCapabilities(ctx context.Context, rawArgs json.RawM
 			safeSkills = append(safeSkills, hit)
 		}
 		res.Skills = safeSkills
+	}
+	if len(res.Plugins) > 0 {
+		safePlugins := make([]models.SemanticHit, 0, len(res.Plugins))
+		for _, hit := range res.Plugins {
+			if status, ok := hit.Metadata["validation_status"].(string); ok {
+				if !isAllowedSkillStatus(models.ValidationStatus(status)) {
+					continue
+				}
+			}
+			safePlugins = append(safePlugins, hit)
+		}
+		res.Plugins = safePlugins
 	}
 
 	return toolJSONResult(res, false)
@@ -2017,6 +2147,203 @@ func (s *Server) toolDiscoverLANPeers(ctx context.Context, rawArgs json.RawMessa
 	return toolJSONResult(resp, false)
 }
 
+func (s *Server) toolCheckMCPDependencies(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+	m, err := s.cfg.Store.GetMCPBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("mcp server %q not found: %v", slug, err))
+	}
+	return toolJSONResult(s.depsRunner().CheckMCP(ctx, *m), false)
+}
+
+func (s *Server) toolInstallMCPDependencies(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug            string   `json:"slug"`
+		DryRun          *bool    `json:"dry_run"`
+		Names           []string `json:"names"`
+		IncludeOptional bool     `json:"include_optional"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+	m, err := s.cfg.Store.GetMCPBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("mcp server %q not found: %v", slug, err))
+	}
+	dryRun := true
+	if args.DryRun != nil {
+		dryRun = *args.DryRun
+	}
+	report := s.depsRunner().InstallMCP(ctx, *m, deps.InstallOptions{
+		DryRun:          dryRun,
+		Names:           args.Names,
+		IncludeOptional: args.IncludeOptional,
+	})
+	if !dryRun {
+		_ = s.cfg.Store.AppendAudit(
+			ctx,
+			"mcp_deps_install",
+			m.Slug,
+			fmt.Sprintf("all_satisfied=%t results=%d", report.AllSatisfied, len(report.Results)),
+		)
+	}
+	return toolJSONResult(report, len(report.Errors) > 0)
+}
+
+func (s *Server) toolSearchAntigravityPlugins(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Query string `json:"query"`
+		Tag   string `json:"tag"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	plugs, err := s.listSafeValidatedPlugins(ctx, models.PluginFilter{
+		Query:         args.Query,
+		Tag:           args.Tag,
+		ValidatedOnly: true,
+	})
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	return toolJSONResult(plugs, false)
+}
+
+func (s *Server) toolGetAntigravityPlugin(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+	p, err := s.cfg.Store.GetPluginBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("plugin %q not found: %v", slug, err))
+	}
+	if !isAllowedSkillStatus(p.ValidationStatus) {
+		return toolErrorResult(fmt.Sprintf("plugin %q refused: validation status is %q (pass or warn required)", p.Slug, p.ValidationStatus))
+	}
+	return toolJSONResult(plugins.RedactPluginForSharing(*p), false)
+}
+
+func (s *Server) toolDiscoverInstalledPlugins(rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		ProjectDir     string `json:"project_dir"`
+		IncludeBuiltin bool   `json:"include_builtin"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	projectDir := strings.TrimSpace(args.ProjectDir)
+	if projectDir == "" {
+		projectDir = strings.TrimSpace(s.cfg.DefaultProjectDir)
+	}
+	installed, err := plugins.DiscoverInstalled(s.cfg.Registry.Env(), projectDir, args.IncludeBuiltin)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+	if installed == nil {
+		installed = []models.InstalledAntigravityPlugin{}
+	}
+	return toolJSONResult(installed, false)
+}
+
+func (s *Server) toolInstallAntigravityPlugin(ctx context.Context, rawArgs json.RawMessage) CallToolResult {
+	if s.cfg.Store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	var args struct {
+		Slug       string `json:"slug"`
+		Scope      string `json:"scope"`
+		ProjectDir string `json:"project_dir"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	slug := strings.TrimSpace(args.Slug)
+	if slug == "" {
+		return toolErrorResult("slug is required")
+	}
+	scope := models.Scope(strings.ToLower(strings.TrimSpace(args.Scope)))
+	if scope != models.ScopeGlobal && scope != models.ScopeProject {
+		return toolErrorResult(fmt.Sprintf("invalid scope %q: must be 'global' or 'project'", args.Scope))
+	}
+	projectDir := strings.TrimSpace(args.ProjectDir)
+	if projectDir == "" && scope == models.ScopeProject {
+		projectDir = strings.TrimSpace(s.cfg.DefaultProjectDir)
+	}
+	if scope == models.ScopeProject && projectDir == "" {
+		return toolErrorResult("project_dir is required for project scope")
+	}
+
+	p, err := s.cfg.Store.GetPluginBySlug(ctx, slug)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("plugin %q not found: %v", slug, err))
+	}
+	if !isAllowedSkillStatus(p.ValidationStatus) {
+		return toolErrorResult(fmt.Sprintf("plugin %q refused: validation status is %q (pass or warn required)", p.Slug, p.ValidationStatus))
+	}
+
+	res, applyErr := plugins.InstallPlugin(s.cfg.Registry.Env(), *p, scope, projectDir)
+	if applyErr != nil {
+		return toolErrorResult(applyErr.Error())
+	}
+
+	instProjectPath := ""
+	if scope == models.ScopeProject {
+		instProjectPath = projectDir
+	}
+	itemHash := p.SHA256
+	if itemHash == "" {
+		itemHash = models.ComputePluginSHA256(*p)
+	}
+	inst := &models.Installation{
+		ItemType:      "plugin",
+		ItemSlug:      p.Slug,
+		HarnessID:     "antigravity",
+		Scope:         scope,
+		ProjectPath:   instProjectPath,
+		TargetPath:    res.TargetPath,
+		InstalledHash: itemHash,
+	}
+	if recErr := s.cfg.Store.RecordInstallation(ctx, inst); recErr != nil {
+		res.Action = "error"
+		res.Error = fmt.Sprintf("record installation: %v", recErr)
+		return toolJSONResult(res, true)
+	}
+	_ = s.cfg.Store.AppendAudit(ctx, "plugin_install", p.Slug, fmt.Sprintf("scope=%s target=%s", scope, res.TargetPath))
+	return toolJSONResult(res, false)
+}
+
 func (s *Server) buildBootstrapContext(ctx context.Context, rawProjectPath, rawTask, rawRoleSlug string, limit int) (models.BootstrapContext, error) {
 	projectPath := s.resolveProjectDir(rawProjectPath)
 	task := strings.TrimSpace(rawTask)
@@ -2046,6 +2373,9 @@ func (s *Server) buildBootstrapContext(ctx context.Context, rawProjectPath, rawT
 	}
 	for i := range boot.ValidatedMCPs {
 		boot.ValidatedMCPs[i] = validator.RedactMCPForSharing(boot.ValidatedMCPs[i])
+	}
+	for i := range boot.ValidatedPlugins {
+		boot.ValidatedPlugins[i] = plugins.RedactPluginForSharing(boot.ValidatedPlugins[i])
 	}
 	return boot, nil
 }
@@ -2127,6 +2457,22 @@ func (s *Server) listSafeValidatedSkills(ctx context.Context, filter models.Skil
 			continue
 		}
 		out = append(out, sk)
+	}
+	return out, nil
+}
+
+func (s *Server) listSafeValidatedPlugins(ctx context.Context, filter models.PluginFilter) ([]models.AntigravityPlugin, error) {
+	filter.ValidatedOnly = true
+	raw, err := s.cfg.Store.ListPlugins(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.AntigravityPlugin, 0, len(raw))
+	for _, p := range raw {
+		if !isAllowedSkillStatus(p.ValidationStatus) {
+			continue
+		}
+		out = append(out, plugins.RedactPluginForSharing(p))
 	}
 	return out, nil
 }

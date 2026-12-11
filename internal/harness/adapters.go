@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -24,21 +25,24 @@ const (
 // Adapter describes a specific AI coding harness, its config/skill paths,
 // detection markers, and config schema serialization behavior.
 type Adapter struct {
-	id              string
-	name            string
-	vendor          string
-	configFormat    string
-	rootKey         string
-	schema          schemaKind
-	supportsGlobal  bool
-	supportsProject bool
-	supportsSkills  bool
-	projectMCPPath  string
-	projectSkillDir string
-	projectMarkers  []string
+	id                string
+	name              string
+	vendor            string
+	configFormat      string
+	rootKey           string
+	schema            schemaKind
+	supportsGlobal    bool
+	supportsProject   bool
+	supportsSkills    bool
+	supportsPlugins   bool
+	projectMCPPath    string
+	projectSkillDir   string
+	projectPluginsDir string
+	projectMarkers    []string
 
 	globalMCPPathFn    func(env Env) string
 	globalSkillsDirFn  func(env Env) string
+	globalPluginsDirFn func(env Env) string
 	detectGlobalCustom func(env Env) bool
 }
 
@@ -56,6 +60,9 @@ func (a *Adapter) ConfigFormat() string { return a.configFormat }
 
 // SupportsSkills reports whether this harness supports Agent Skills.
 func (a *Adapter) SupportsSkills() bool { return a.supportsSkills }
+
+// SupportsPlugins reports whether this harness supports bundled plugins (e.g. Antigravity plugins).
+func (a *Adapter) SupportsPlugins() bool { return a.supportsPlugins }
 
 // SupportsGlobal reports whether this harness supports global scope.
 func (a *Adapter) SupportsGlobal() bool { return a.supportsGlobal }
@@ -132,6 +139,31 @@ func (a *Adapter) SkillsDir(env Env, scope models.Scope, projectDir string) (str
 	}
 }
 
+// PluginsDir resolves the plugins directory path for harnesses supporting bundled plugins.
+func (a *Adapter) PluginsDir(env Env, scope models.Scope, projectDir string) (string, error) {
+	env = NormalizeEnv(env)
+	if !a.supportsPlugins {
+		return "", fmt.Errorf("harness %q does not support plugins", a.id)
+	}
+	switch scope {
+	case models.ScopeGlobal:
+		if !a.supportsGlobal || a.globalPluginsDirFn == nil {
+			return "", fmt.Errorf("harness %q does not support global plugins", a.id)
+		}
+		return a.globalPluginsDirFn(env), nil
+	case models.ScopeProject:
+		if !a.supportsProject || a.projectPluginsDir == "" {
+			return "", fmt.Errorf("harness %q does not support project plugins", a.id)
+		}
+		if strings.TrimSpace(projectDir) == "" {
+			return "", fmt.Errorf("project directory is required for project scope on harness %q", a.id)
+		}
+		return filepath.Join(projectDir, filepath.FromSlash(a.projectPluginsDir)), nil
+	default:
+		return "", fmt.Errorf("unsupported scope %q (must be global or project)", scope)
+	}
+}
+
 // DetectProject reports whether any of the harness's markers exist in projectDir.
 func (a *Adapter) DetectProject(projectDir string) bool {
 	if !a.supportsProject || strings.TrimSpace(projectDir) == "" {
@@ -181,6 +213,7 @@ func (a *Adapter) Info(env Env, projectDir string) models.HarnessInfo {
 		SupportsGlobal:  a.supportsGlobal,
 		SupportsProject: a.supportsProject,
 		SupportsSkills:  a.supportsSkills,
+		SupportsPlugins: a.supportsPlugins,
 		DetectedGlobal:  a.DetectGlobal(env),
 		DetectedProject: a.DetectProject(projectDir),
 		ProjectMarkers:  a.ProjectMarkers(),
@@ -192,16 +225,25 @@ func (a *Adapter) Info(env Env, projectDir string) models.HarnessInfo {
 	if a.supportsGlobal && a.supportsSkills && a.globalSkillsDirFn != nil {
 		info.GlobalSkillsDir = a.globalSkillsDirFn(env)
 	}
+	if a.supportsGlobal && a.supportsPlugins && a.globalPluginsDirFn != nil {
+		info.GlobalPluginsDir = a.globalPluginsDirFn(env)
+	}
 	if a.supportsProject {
 		if strings.TrimSpace(projectDir) != "" {
 			info.ProjectMCPPath = filepath.Join(projectDir, filepath.FromSlash(a.projectMCPPath))
 			if a.supportsSkills {
 				info.ProjectSkillsDir = filepath.Join(projectDir, filepath.FromSlash(a.projectSkillDir))
 			}
+			if a.supportsPlugins && a.projectPluginsDir != "" {
+				info.ProjectPluginsDir = filepath.Join(projectDir, filepath.FromSlash(a.projectPluginsDir))
+			}
 		} else {
 			info.ProjectMCPPath = filepath.FromSlash(a.projectMCPPath)
 			if a.supportsSkills {
 				info.ProjectSkillsDir = filepath.FromSlash(a.projectSkillDir)
+			}
+			if a.supportsPlugins && a.projectPluginsDir != "" {
+				info.ProjectPluginsDir = filepath.FromSlash(a.projectPluginsDir)
 			}
 		}
 	}
@@ -220,27 +262,33 @@ func pathExists(path string) bool {
 func defaultAdapters() []*Adapter {
 	return []*Adapter{
 		{
-			id:              "antigravity",
-			name:            "Google Antigravity",
-			vendor:          "Google",
-			configFormat:    formatJSON,
-			rootKey:         "mcpServers",
-			schema:          schemaStandard,
-			supportsGlobal:  true,
-			supportsProject: true,
-			supportsSkills:  true,
-			projectMCPPath:  ".agents/mcp_config.json",
-			projectSkillDir: ".agents/skills",
-			projectMarkers:  []string{".agents", ".agent", ".antigravity"},
+			id:                "antigravity",
+			name:              "Google Antigravity",
+			vendor:            "Google",
+			configFormat:      formatJSON,
+			rootKey:           "mcpServers",
+			schema:            schemaStandard,
+			supportsGlobal:    true,
+			supportsProject:   true,
+			supportsSkills:    true,
+			supportsPlugins:   true,
+			projectMCPPath:    ".agents/mcp_config.json",
+			projectSkillDir:   ".agents/skills",
+			projectPluginsDir: ".agents/plugins",
+			projectMarkers:    []string{".agents", ".agent", ".antigravity"},
 			globalMCPPathFn: func(env Env) string {
 				return filepath.Join(env.HomeDir, ".gemini", "antigravity", "mcp_config.json")
 			},
 			globalSkillsDirFn: func(env Env) string {
 				return filepath.Join(env.HomeDir, ".agents", "skills")
 			},
+			globalPluginsDirFn: func(env Env) string {
+				return filepath.Join(env.HomeDir, ".gemini", "config", "plugins")
+			},
 			detectGlobalCustom: func(env Env) bool {
 				return pathExists(filepath.Join(env.HomeDir, ".gemini", "antigravity")) ||
 					pathExists(filepath.Join(env.HomeDir, ".gemini", "antigravity", "mcp_config.json")) ||
+					pathExists(filepath.Join(env.HomeDir, ".gemini", "config", "plugins")) ||
 					pathExists(filepath.Join(env.HomeDir, ".agents")) ||
 					pathExists(filepath.Join(env.HomeDir, ".agents", "skills"))
 			},
@@ -952,4 +1000,63 @@ func asStringMap(v any) map[string]string {
 	default:
 		return nil
 	}
+}
+
+var standardMCPAdapter = &Adapter{
+	id:     "plugin",
+	schema: schemaStandard,
+}
+
+// ParseStandardMCPConfig parses a JSON/JSONC `mcpServers` (or flat server-map) configuration payload.
+func ParseStandardMCPConfig(raw []byte, source string) ([]models.MCPServer, error) {
+	trimmed := bytes.TrimSpace(stripJSONC(raw))
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	root, err := parseJSONConfig(source, raw)
+	if err != nil {
+		return nil, err
+	}
+	a := &Adapter{
+		id:      source,
+		rootKey: "mcpServers",
+		schema:  schemaStandard,
+	}
+	if _, ok := root["mcpServers"]; ok {
+		return a.parseMCPMap(root, source)
+	}
+	var servers []models.MCPServer
+	keys := make([]string, 0, len(root))
+	for k := range root {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if entry, ok := root[k].(map[string]any); ok {
+			if srv, valid := a.parseMCPEntry(k, entry); valid {
+				servers = append(servers, srv)
+			}
+		}
+	}
+	return servers, nil
+}
+
+// RenderStandardMCPConfig encodes servers into Antigravity `mcp_config.json` format (`{"mcpServers":{...}}`).
+func RenderStandardMCPConfig(servers []models.MCPServer) ([]byte, error) {
+	mcpMap := make(map[string]any, len(servers))
+	for _, srv := range servers {
+		key := strings.TrimSpace(srv.Slug)
+		if key == "" {
+			key = models.NormalizeSlug(srv.Name)
+		}
+		if key == "" {
+			continue
+		}
+		entry, err := standardMCPAdapter.buildMCPEntry(srv)
+		if err != nil {
+			return nil, fmt.Errorf("encode mcp %q: %w", key, err)
+		}
+		mcpMap[key] = entry
+	}
+	return encodeConfigMap(formatJSON, map[string]any{"mcpServers": mcpMap})
 }

@@ -73,6 +73,11 @@ Lists locally detected coding agent CLIs (and `MCP_PITA_AGENT_SCANNER_CMD` when 
 }
 ```
 
+#### `GET /api/v1/system/deps-env`
+Probes the local host operating system, architecture, active shell, elevation status, and available system (`brew`, `port`, `apt`, `dnf`, `yum`, `pacman`, `zypper`, `apk`, `nix`, `winget`, `scoop`, `choco`) and ecosystem (`npm`, `pnpm`, `bun`, `uv`, `pipx`, `pip`, `go`, `cargo`) package managers across macOS, Linux, and Windows.
+
+**Response (`200 OK`)**: `models.HostEnvironmentInfo` (`os`, `arch`, `shell`, `elevated`, `system_managers`, `ecosystem_managers`, `primary_manager`).
+
 ---
 
 ### MCP Servers
@@ -111,6 +116,13 @@ Creates or updates an MCP server by normalized `slug` (falling back to `name`), 
     "CONTEXT7_API_KEY": "ctx-secret"
   },
   "cwd": "",
+  "dependencies": [
+    {
+      "name": "node",
+      "kind": "runtime",
+      "min_version": "20.0.0"
+    }
+  ],
   "tags": ["docs", "mcp"],
   "shareable": true
 }
@@ -149,12 +161,20 @@ Deploys a validated MCP server to target harnesses and records installations in 
 {
   "targets": ["antigravity", "claude-code"],
   "scope": "project",
-  "project_dir": "/path/to/repo"
+  "project_dir": "/path/to/repo",
+  "install_deps": true
 }
 ```
 - `targets` / `harnesses`: Array of harness IDs, `"auto"`, or `"all"`.
 - `scope`: `"global"` or `"project"`.
 - `project_dir`: Required for `project` scope unless server was started with a default `--project`.
+- `install_deps` *(optional)*: When `true`, dynamically installs missing required MCP dependencies on the host before writing harness config files, attaching `"dep_install": DependencyInstallReport` to the response.
+
+#### `GET /api/v1/mcps/{slug}/deps`
+Checks all explicit and auto-inferred dependencies for an MCP server against the current host OS and returns resolved cross-platform install plans (`DependencyCheckReport`).
+
+#### `POST /api/v1/mcps/{slug}/deps/install`
+Previews (`{"dry_run": true}`) or executes (`{"dry_run": false}`) native package-manager installation commands safely without invoking a shell (`DependencyInstallReport`). Supports optional `"names": [...]` and `"include_optional": true`.
 
 **Response (`200 OK`)**:
 ```json
@@ -339,6 +359,35 @@ Deploys a validated skill (`pass` or `warn`) to target harnesses. If the skill h
 
 #### `POST /api/v1/skills/{slug}/remove`
 Removes `<skillsDir>/<slug>/` from target harnesses and cleans up installation records (`200 OK`: `{"results": [...]}`).
+
+---
+
+### Google Antigravity Plugins
+
+#### `GET /api/v1/plugins`
+Lists catalogued Antigravity plugin bundles (supports `?query=`, `?tag=`, `?status=pass|warn|fail|pending`, `?shareable=true`, `?validated=true`). Returns `{"plugins": [...], "items": [...]}`.
+
+#### `POST /api/v1/plugins` / `PUT /api/v1/plugins/{slug}` / `DELETE /api/v1/plugins/{slug}`
+Creates (`201`), updates (`200`), or deletes (`200`) an Antigravity plugin entry, validating its manifest, components, and hooks and computing vector embeddings.
+
+#### `GET /api/v1/plugins/{slug}`
+Fetches a single Antigravity plugin by slug (`200 OK` or `404 Not Found`).
+
+#### `POST /api/v1/plugins/build`
+Assembles a new Antigravity plugin bundle directly from existing validated MCP servers (`mcp_slugs`), pass/warn skills (`skill_slugs`), roles (`role_slugs` -> `agents/` markdown), optional `rules_markdown`, and `hooks_json` (`201 Created`). Refuses unvalidated or blocked components (`422`).
+
+#### `POST /api/v1/plugins/import`
+Imports or preview-scans (`{"save": false}`) Antigravity plugins from a GitHub URL, `.zip` archive, `marketplace.json`, or local plugin folder (`{"source": "...", "shareable": true, "agy_validate": false}`). Returns `{"source_kind", "plugins", "saved", "blocked", "errors"}`.
+
+#### `POST /api/v1/plugins/validate` & `POST /api/v1/plugins/{slug}/revalidate`
+Validates a candidate plugin payload or re-validates an existing stored plugin, updating embeddings and `sha256`.
+
+#### `GET /api/v1/plugins/installed` & `POST /api/v1/plugins/scan`
+- `GET /api/v1/plugins/installed?project_dir=...&include_builtin=true`: Discovers plugins installed on disk under `~/.gemini/config/plugins`, `<project_dir>/.agents/plugins`, and optional built-in Antigravity plugins.
+- `POST /api/v1/plugins/scan`: Scans disk-installed Antigravity plugins, validates each bundle, quarantines/blocks failing ones, and imports new/changed safe plugins into the catalogue.
+
+#### `POST /api/v1/plugins/{slug}/apply` & `POST /api/v1/plugins/{slug}/remove`
+Deploys a validated (`pass`/`warn`) plugin atomically to `~/.gemini/config/plugins/<slug>` (`scope: "global"`) or `<project_dir>/.agents/plugins/<slug>` (`scope: "project"`), or uninstalls it cleanly while updating tracked installations.
 
 ---
 
@@ -834,9 +883,9 @@ Runs an immediate conflict-safe, zero-trust synchronization pass (`AutoSyncManag
 - **Response (`200 OK`)**: `models.MeshSyncResult` (`synced_peers`, `failed_peers`, `results`, `synced_at`).
 
 #### `POST /api/v1/network/share-all`
-Marks existing safe/validated items in the local catalogue as `shareable: true` and immediately broadcasts updated catalogue counts to LAN peers (if any items changed). Never marks unvalidated MCPs, `fail`/`pending` skills, or expired memories as shareable.
-- **Optional Request Body**: `{"mcps": true, "skills": true, "roles": true, "memories": false}` *(all optional; `mcps`, `skills`, and `roles` default to `true`, while `memories` defaults to `false`)*.
-- **Response (`200 OK`)**: `{"mcps_updated", "skills_updated", "roles_updated", "memories_updated", "total_updated", "mcps_skipped", "skills_skipped", "memories_skipped", "shareable_mcps", "shareable_skills", "shareable_roles", "shareable_memories"}`.
+Marks existing safe/validated items in the local catalogue as `shareable: true` and immediately broadcasts updated catalogue counts to LAN peers (if any items changed). Never marks unvalidated MCPs, `fail`/`pending` skills or plugins, or expired memories as shareable.
+- **Optional Request Body**: `{"mcps": true, "skills": true, "plugins": true, "roles": true, "memories": false}` *(all optional; `mcps`, `skills`, `plugins`, and `roles` default to `true`, while `memories` defaults to `false`)*.
+- **Response (`200 OK`)**: `{"mcps_updated", "skills_updated", "plugins_updated", "roles_updated", "memories_updated", "total_updated", "mcps_skipped", "skills_skipped", "plugins_skipped", "memories_skipped", "shareable_mcps", "shareable_skills", "shareable_plugins", "shareable_roles", "shareable_memories"}`.
 
 #### `GET /api/v1/audit`
 Returns append-only audit log entries newest-first (`?limit=100` by default).
@@ -851,15 +900,16 @@ When `ShareToken` (`--token`) is configured on the server, all `/share/v1/*` rou
 
 Every `/share/v1/*` endpoint builds from `network.BuildShareBundle`, guaranteeing:
 - Only `shareable == true && validated == true` MCP servers are included, and **all** secrets are redacted via `RedactMCPForSharing`.
-- Only `shareable == true && (validation_status == "pass" || validation_status == "warn")` skills are included (`fail` and `pending` skills are never exposed), with `sha256` populated.
+- Only `shareable == true && (validation_status == "pass" || validation_status == "warn")` skills and Antigravity plugins are included (`fail` and `pending` entries are never exposed), with `sha256` populated and bundled plugin MCP credentials redacted.
 - Only `shareable == true` roles and `shareable == true` non-expired memories are included.
 
 | Method & Path | Description | Response Shape |
 |---|---|---|
-| `GET /share/v1/manifest` | Node summary and shareable counts | `{"version", "node_name", "node_id", "generated_at", "mcp_count", "skill_count", "role_count", "memory_count", "token_required"}` |
-| `GET /share/v1/catalogue` | Full portable peer sync bundle (`CatalogueBundle`) | `{"version", "node_name", "generated_at", "mcp_servers": [...], "skills": [...], "roles": [...], "memories": [...]}` |
+| `GET /share/v1/manifest` | Node summary and shareable counts | `{"version", "node_name", "node_id", "generated_at", "mcp_count", "skill_count", "plugin_count", "role_count", "memory_count", "token_required"}` |
+| `GET /share/v1/catalogue` | Full portable peer sync bundle (`CatalogueBundle`) | `{"version", "node_name", "generated_at", "mcp_servers": [...], "skills": [...], "plugins": [...], "roles": [...], "memories": [...]}` |
 | `GET /share/v1/mcps` | Shareable, validated, secret-redacted MCPs only | `{"mcps": [...]}` |
 | `GET /share/v1/skills` | Shareable, non-fail/non-pending skills only | `{"skills": [...]}` |
+| `GET /share/v1/plugins` | Shareable, non-fail/non-pending, secret-redacted Antigravity plugins | `{"plugins": [...]}` |
 
 ---
 
@@ -878,24 +928,25 @@ Served over:
 | `initialize` | `{"protocolVersion": "2025-03-26"}` | Negotiates `"2025-03-26"` or `"2024-11-05"` (default `"2024-11-05"`). Returns `protocolVersion`, `capabilities: {"tools": {}, "resources": {}}`, `serverInfo: {"name": "mcp-pita", "version": "..."}`. |
 | `notifications/initialized` (or any `notifications/*` without `id`) | Optional | Returns `202 Accepted` with empty body over HTTP; emits no output over stdio. |
 | `ping` | `{}` | Returns `{}`. |
-| `tools/list` | `{}` | Returns `{"tools": [...]}` (**18** tools by default, **20** when `--allow-install` is enabled). |
+| `tools/list` | `{}` | Returns `{"tools": [...]}` (**22** tools by default, **26** when `--allow-install` is enabled). |
 | `tools/call` | `{"name": "...", "arguments": {...}}` | Invokes tool and returns `{"content": [{"type": "text", "text": "..."}], "isError": bool}`. |
-| `resources/list` | `{}` | Returns `{"resources": [...]}` (**7** `pita://` JSON resources). |
+| `resources/list` | `{}` | Returns `{"resources": [...]}` (**8** `pita://` JSON resources). |
 | `resources/read` | `{"uri": "pita://..."}` | Returns `{"contents": [{"uri": "...", "mimeType": "application/json", "text": "..."}]}`. |
 
-### MCP Resources (`resources/list` & `resources/read` — 7 Resources)
+### MCP Resources (`resources/list` & `resources/read` — 8 Resources)
 
 | URI | Name | MIME Type | Description |
 |---|---|---|---|
 | `pita://catalogue/mcps` | Validated MCP Servers | `application/json` | Validated and secret-redacted MCP server definitions (`RedactMCPForSharing`). |
 | `pita://catalogue/skills` | Validated Agent Skills | `application/json` | Validated agent skills (`pass` or `warn` status only; `fail` and `pending` excluded). |
+| `pita://plugins` | Antigravity Plugins | `application/json` | Validated, secret-redacted Antigravity plugins (`pass` or `warn` only). |
 | `pita://catalogue/roles` | Agent Role Personas | `application/json` | Configured agent role personas and recommended skills/MCPs. |
 | `pita://memory/global` | Global Agent Memories | `application/json` | Non-expired global-scope memories shared across projects. |
-| `pita://bootstrap` | Default Project Bootstrap Context | `application/json` | Curated `BootstrapContext` (memories, relations, roles, validated skills, and redacted MCPs) for the server's default project directory. |
+| `pita://bootstrap` | Default Project Bootstrap Context | `application/json` | Curated `BootstrapContext` (memories, relations, roles, validated skills, validated plugins, and redacted MCPs) for the server's default project directory. |
 | `pita://harnesses` | Supported Coding Harnesses | `application/json` | All 13 `models.HarnessInfo` entries with paths and detection states. |
 | `pita://orca/workspaces` | Orca Projects & Workspaces | `application/json` | Discovered Orca projects, repositories, local/remote workspaces, and configured MCPs/skills. |
 
-### MCP Tools (`tools/list` & `tools/call` — 20 Tools)
+### MCP Tools (`tools/list` & `tools/call` — 26 Tools)
 
 #### 1. `search_validated_mcps`
 Search validated MCP servers with secret values automatically redacted (`${KEY_NAME}`).
@@ -1243,3 +1294,21 @@ Deploy or remove validated MCP servers and `pass`/`warn` skills inside a local O
     }
   }
   ```
+
+#### 21. `check_mcp_dependencies`
+Inspect host OS, architecture, installed package managers (`brew`, `apt`, `dnf`, `pacman`, `winget`, `scoop`, `choco`, `npm`, `uv`, etc.), and required or auto-inferred prerequisites for an MCP server (`{"slug": "<mcp-slug>"}`).
+
+#### 22. `search_antigravity_plugins`
+Search validated Antigravity plugins (`pass` or `warn` only; bundled MCP secrets redacted). Supports optional `query` and `tag`.
+
+#### 23. `get_antigravity_plugin`
+Fetch a single validated Antigravity plugin bundle by `slug` with bundled MCP secrets redacted.
+
+#### 24. `discover_installed_plugins`
+Discover Antigravity plugins installed on disk in global, project, and optional built-in directories (`project_dir`, `include_builtin`).
+
+#### 25. `install_mcp_dependencies` *(Only advertised & enabled when `--allow-install` is set)*
+Preview (`dry_run: true`) or execute cross-platform native dependency installation (`slug`, `dry_run`, `names`, `include_optional`).
+
+#### 26. `install_antigravity_plugin` *(Only advertised & enabled when `--allow-install` is set)*
+Deploy a validated (`pass`/`warn`) Antigravity plugin bundle (`slug`, `scope`: `"global"|"project"`, `project_dir`) to `~/.gemini/config/plugins` or `<project_dir>/.agents/plugins`.

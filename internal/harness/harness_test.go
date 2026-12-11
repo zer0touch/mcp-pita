@@ -57,6 +57,13 @@ func TestRegistryRegistrationsAndOrder(t *testing.T) {
 		if !info.SupportsGlobal {
 			t.Errorf("harness %q should support global scope", info.ID)
 		}
+		if info.ID == "antigravity" {
+			if !info.SupportsPlugins || info.GlobalPluginsDir == "" || info.ProjectPluginsDir == "" {
+				t.Errorf("antigravity should expose plugin paths in Info, got %+v", info)
+			}
+		} else if info.SupportsPlugins {
+			t.Errorf("unexpected SupportsPlugins=true on harness %q", info.ID)
+		}
 		if info.ID == "claude-desktop" {
 			if info.SupportsProject || info.SupportsSkills {
 				t.Errorf("claude-desktop should have SupportsProject=false, SupportsSkills=false, got %+v", info)
