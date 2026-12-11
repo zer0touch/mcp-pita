@@ -203,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/network/info", s.handleNetworkInfo)
 	mux.HandleFunc("GET /api/v1/network/discover", s.handleNetworkDiscover)
 	mux.HandleFunc("POST /api/v1/network/mesh/sync", s.handleNetworkMeshSync)
+	mux.HandleFunc("POST /api/v1/network/share-all", s.handleNetworkShareAll)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

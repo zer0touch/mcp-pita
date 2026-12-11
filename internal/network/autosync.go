@@ -222,6 +222,13 @@ func (m *AutoSyncManager) SyncNow(ctx context.Context) models.MeshSyncResult {
 			status := syncStatusSummary(res, pullErr)
 			syncTS := nonZeroTime(res.SyncedAt, time.Now().UTC())
 			_ = m.cfg.Store.UpdatePeerSyncStatus(ctx, p.ID, syncTS, status)
+			if m.cfg.Discovery != nil {
+				for _, dp := range m.cfg.Discovery.Peers() {
+					if discoveredPeerMatchesURL(dp, normURL) {
+						m.cfg.Discovery.UpdatePeerSyncStatus(dp.NodeID, syncTS, status)
+					}
+				}
+			}
 
 			if pullErr != nil {
 				out.FailedPeers++
@@ -306,6 +313,21 @@ func (m *AutoSyncManager) Status(ctx context.Context) models.MeshStatus {
 
 	AnnotateSavedPeers(ctx, m.cfg.Store, &st)
 	return st
+}
+
+func discoveredPeerMatchesURL(dp models.DiscoveredPeer, normURL string) bool {
+	if normURL == "" {
+		return false
+	}
+	if normalizePeerURLKey(dp.URL) == normURL {
+		return true
+	}
+	for _, candidate := range dp.URLs {
+		if normalizePeerURLKey(candidate) == normURL {
+			return true
+		}
+	}
+	return false
 }
 
 // AnnotateSavedPeers cross-references st.DiscoveredPeers against saved peers in store.

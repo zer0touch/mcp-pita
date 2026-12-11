@@ -112,6 +112,7 @@ func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
 		sk.Slug,
 		fmt.Sprintf("status=%s risk=%d shareable=%t", sk.ValidationStatus, sk.RiskScore, sk.Shareable),
 	)
+	s.cfg.Discovery.BroadcastNow(r.Context())
 
 	writeJSON(w, http.StatusCreated, sk)
 }
@@ -160,6 +161,9 @@ func (s *Server) handleImportSkills(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErrorJSON(w, status, err.Error())
 		return
+	}
+	if !req.ScanOnly {
+		s.cfg.Discovery.BroadcastNow(r.Context())
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -249,6 +253,7 @@ func (s *Server) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
 		sk.Slug,
 		fmt.Sprintf("status=%s risk=%d shareable=%t", sk.ValidationStatus, sk.RiskScore, sk.Shareable),
 	)
+	s.cfg.Discovery.BroadcastNow(r.Context())
 
 	writeJSON(w, http.StatusOK, sk)
 }

@@ -750,7 +750,7 @@
           await Promise.all([loadOrcaDiscovery(), loadMCPs(), loadSkills(), loadHarnesses()]);
           break;
         case "network":
-          await Promise.all([loadNetworkInfo(), loadPeers(), loadMeshStatus(false)]);
+          await Promise.all([loadNetworkInfo(), loadPeers(), loadMeshStatus(false), loadRoles(true)]);
           break;
         case "playground":
           break;
@@ -4935,6 +4935,39 @@
     const mesh = state.meshStatus || {};
     const discoveredPeers = unwrapList(mesh.discovered_peers, []);
     const rawUrls = unwrapList(info.share_urls || info.urls || info.addresses || [], []);
+    const stats = (state.health && state.health.stats) || {};
+    const validatedMCPs = stats.validated_mcps || 0;
+    const shareableMCPs = stats.shareable_mcps || 0;
+    const unsharedMCPs = Math.max(0, validatedMCPs - shareableMCPs);
+    const safeSkills = (stats.passed_skills || 0) + (stats.warn_skills || 0);
+    const shareableSkills = stats.shareable_skills || 0;
+    const unsharedSkills = Math.max(0, safeSkills - shareableSkills);
+    const totalRoles = Array.isArray(state.roles) ? state.roles.length : (stats.total_roles || 0);
+    const unsharedRoles = Array.isArray(state.roles)
+      ? state.roles.filter(function (r) { return !r.shareable; }).length
+      : 0;
+    const shareableRoles = Math.max(0, totalRoles - unsharedRoles);
+    const unsharedTotal = unsharedMCPs + unsharedSkills + unsharedRoles;
+
+    const shareabilityHtml =
+      '<div class="field-group" style="padding:10px 12px;border-radius:12px;border:1px solid var(--glass-border, rgba(255,255,255,0.12));background:rgba(255,255,255,0.03);gap:8px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span class="field-label" style="margin:0;">Local Catalogue Shareability</span>' +
+          (unsharedTotal > 0
+            ? '<button type="button" class="m3-btn m3-btn-sm m3-btn-filled" id="share-all-btn">Share All Validated Items</button>'
+            : '<span class="m3-badge badge-pass">All Safe Items Shared</span>') +
+        "</div>" +
+        '<div style="display:flex;gap:7px;flex-wrap:wrap;">' +
+          '<span class="m3-badge ' + (shareableMCPs > 0 ? "badge-pass" : "badge-subtle") + '">MCPs: ' + escapeHtml(shareableMCPs) + "/" + escapeHtml(validatedMCPs) + " shareable</span>" +
+          '<span class="m3-badge ' + (shareableSkills > 0 ? "badge-pass" : "badge-subtle") + '">Skills: ' + escapeHtml(shareableSkills) + "/" + escapeHtml(safeSkills) + " shareable</span>" +
+          (totalRoles > 0
+            ? '<span class="m3-badge ' + (shareableRoles > 0 ? "badge-pass" : "badge-subtle") + '">Roles: ' + escapeHtml(shareableRoles) + "/" + escapeHtml(totalRoles) + " shareable</span>"
+            : "") +
+        "</div>" +
+        (unsharedTotal > 0
+          ? '<div style="font-size:12px;color:var(--warn-fg, #f59e0b);line-height:1.4;">' + escapeHtml(unsharedTotal) + " validated/safe item(s) are marked private and hidden from LAN peers until shared.</div>"
+          : "") +
+      "</div>";
     const shareUrls = rawUrls.map(function (u) {
       return typeof u === "string" ? u : (u && u.url ? u.url : "");
     }).filter(Boolean);
@@ -5066,6 +5099,7 @@
               '<button type="button" class="m3-btn m3-btn-sm m3-btn-tonal" data-copy-text="' + escapeHtml(cliCommand) + '">Copy CLI</button>' +
             "</div>" +
           "</div>" +
+          shareabilityHtml +
         "</div>" +
 
         '<div class="panel glass-surface" style="display:flex;flex-direction:column;gap:12px;">' +
@@ -5143,6 +5177,24 @@
       });
     }
 
+    const shareAllBtn = document.getElementById("share-all-btn");
+    if (shareAllBtn) {
+      shareAllBtn.addEventListener("click", async function () {
+        shareAllBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/network/share-all", { method: "POST", body: {} });
+          showToast(
+            "Marked " + (res.total_updated || 0) + " item(s) shareable (M:" + (res.mcps_updated || 0) + " S:" + (res.skills_updated || 0) + " R:" + (res.roles_updated || 0) + ")",
+            "pass"
+          );
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message, "fail");
+          shareAllBtn.disabled = false;
+        }
+      });
+    }
+
     const syncMeshBtn = document.getElementById("sync-mesh-btn");
     if (syncMeshBtn) {
       syncMeshBtn.addEventListener("click", async function () {
@@ -5150,12 +5202,56 @@
         try {
           const res = await apiFetch("/api/v1/network/mesh/sync", { method: "POST", body: {} });
           const results = Array.isArray(res.results) ? res.results : [];
-          showToast(
-            "Mesh sync: " + (res.synced_peers || 0) + " synced, " + (res.failed_peers || 0) + " failed",
-            res.failed_peers ? "warn" : "pass"
-          );
-          if (results.length === 1) {
-            openSyncResultModal(results[0]);
+          if (results.length === 0) {
+            showToast("No LAN or auto-sync peers available to sync", "info");
+          } else {
+            showToast(
+              "Mesh sync: " + (res.synced_peers || 0) + " synced, " + (res.failed_peers || 0) + " failed",
+              res.failed_peers ? "warn" : "pass"
+            );
+            if (results.length === 1) {
+              openSyncResultModal(results[0]);
+            } else {
+              const agg = results.reduce(function (acc, r) {
+                acc.mcps_added += r.mcps_added || 0;
+                acc.mcps_updated += r.mcps_updated || 0;
+                acc.mcps_skipped += r.mcps_skipped || 0;
+                acc.skills_added += r.skills_added || 0;
+                acc.skills_updated += r.skills_updated || 0;
+                acc.skills_skipped += r.skills_skipped || 0;
+                acc.roles_added += r.roles_added || 0;
+                acc.roles_updated += r.roles_updated || 0;
+                acc.roles_skipped += r.roles_skipped || 0;
+                acc.memories_added += r.memories_added || 0;
+                acc.memories_updated += r.memories_updated || 0;
+                acc.memories_skipped += r.memories_skipped || 0;
+                if (Array.isArray(r.skills_rejected)) {
+                  acc.skills_rejected = acc.skills_rejected.concat(r.skills_rejected);
+                }
+                if (Array.isArray(r.errors)) {
+                  acc.errors = acc.errors.concat(r.errors);
+                }
+                return acc;
+              }, {
+                peer_url: results.length + " peers",
+                synced_at: res.synced_at,
+                mcps_added: 0,
+                mcps_updated: 0,
+                mcps_skipped: 0,
+                skills_added: 0,
+                skills_updated: 0,
+                skills_skipped: 0,
+                roles_added: 0,
+                roles_updated: 0,
+                roles_skipped: 0,
+                memories_added: 0,
+                memories_updated: 0,
+                memories_skipped: 0,
+                skills_rejected: [],
+                errors: []
+              });
+              openSyncResultModal(agg);
+            }
           }
           await refreshCurrentView();
         } catch (err) {
@@ -5293,6 +5389,23 @@
   function openSyncResultModal(res) {
     const rejected = Array.isArray(res.skills_rejected) ? res.skills_rejected : [];
     const errors = Array.isArray(res.errors) ? res.errors : [];
+    const totalChanged = (res.mcps_added || 0) + (res.mcps_updated || 0) +
+      (res.skills_added || 0) + (res.skills_updated || 0) +
+      (res.roles_added || 0) + (res.roles_updated || 0) +
+      (res.memories_added || 0) + (res.memories_updated || 0);
+    const totalSkipped = (res.mcps_skipped || 0) + (res.skills_skipped || 0) +
+      (res.roles_skipped || 0) + (res.memories_skipped || 0);
+
+    const skippedHtml = totalSkipped > 0
+      ? '<div style="font-size:12.5px;color:var(--text-secondary);padding:8px 12px;border-radius:10px;background:rgba(255,255,255,0.04);">Unchanged / Skipped: M:' + escapeHtml(res.mcps_skipped || 0) + " S:" + escapeHtml(res.skills_skipped || 0) + " R:" + escapeHtml(res.roles_skipped || 0) + " K:" + escapeHtml(res.memories_skipped || 0) + " (already up to date or local copy is newer).</div>"
+      : "";
+
+    const zeroShareWarningHtml = (totalChanged === 0 && totalSkipped === 0 && rejected.length === 0 && errors.length === 0)
+      ? '<div class="finding-card" style="border-color:var(--warn-border, #f59e0b);background:rgba(245,158,11,0.1);padding:12px 14px;border-radius:12px;">' +
+          '<div style="font-weight:700;font-size:13px;margin-bottom:4px;">Remote Peer Exported 0 Shareable Items</div>' +
+          '<div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">Items marked private (<code class="mono">shareable: false</code>) or failing validation are not exported over the mesh. Open the remote host&rsquo;s Network tab and click <strong>Share All Validated Items</strong>, or run <code class="mono">mcp-pita sync share-all</code> on that host.</div>' +
+        "</div>"
+      : "";
 
     const rejectedHtml = rejected.length
       ? rejected.map(function (r) {
@@ -5325,6 +5438,8 @@
               '<div class="stat-card glass-surface"><span class="stat-label">Memories Updated</span><span class="stat-value">' + escapeHtml(res.memories_updated || 0) + "</span></div>" +
             "</div>"
           : "") +
+        skippedHtml +
+        zeroShareWarningHtml +
         '<div class="field-group">' +
           '<span class="field-label">Skills Rejected by Local Security Scanner (' + escapeHtml(rejected.length) + ")</span>" +
           rejectedHtml +

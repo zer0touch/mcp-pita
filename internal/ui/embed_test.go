@@ -299,6 +299,11 @@ func TestV3AssetsContainRequiredFeatures(t *testing.T) {
 		"discover_orca_workspaces",
 		"configure_orca_workspace",
 		"Frontier Agent Harnesses",
+		"/api/v1/network/share-all",
+		"share-all-btn",
+		"Share All Validated Items",
+		"mcps_skipped",
+		"sync share-all",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)

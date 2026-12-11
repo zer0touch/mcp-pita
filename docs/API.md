@@ -563,7 +563,7 @@ Returns metadata, config paths, skills directories, project markers, and global/
 ```
 
 #### `POST /api/v1/harnesses/scan`
-Scans target harnesses for existing MCP servers and skills, runs static validation on every discovered item, and when `"import": true` computes embeddings and stores items in SurrealDB.
+Scans target harnesses for existing MCP servers and skills, runs static validation on every discovered item, and when `"import": true` computes embeddings and stores items in SurrealDB. Validated MCPs and `pass`/`warn` skills default to `"shareable": true` unless `"shareable": false` is explicitly passed (unvalidated MCPs and `fail` skills always stay `shareable: false`).
 
 **Request Body**:
 ```json
@@ -572,10 +572,11 @@ Scans target harnesses for existing MCP servers and skills, runs static validati
   "harness_id": "",
   "scope": "global",
   "project_dir": ".",
-  "import": true
+  "import": true,
+  "shareable": true
 }
 ```
-*(Defaults to `scope: "global"` and `targets: ["auto"]` when omitted; `harness_id` is used if `targets` is empty.)*
+*(Defaults to `scope: "global"`, `targets: ["auto"]`, and `shareable: true` when omitted; `harness_id` is used if `targets` is empty.)*
 
 **Response (`200 OK`)**:
 ```json
@@ -831,6 +832,11 @@ Returns the current `models.MeshStatus` and live LAN peers discovered via UDP mu
 Runs an immediate conflict-safe, zero-trust synchronization pass (`AutoSyncManager.SyncNow` with `PreserveNewer: true`) across all discovered LAN peers and saved `auto_sync` peers.
 - **Optional Request Body**: `{"api_token": "optional-bearer-override"}`
 - **Response (`200 OK`)**: `models.MeshSyncResult` (`synced_peers`, `failed_peers`, `results`, `synced_at`).
+
+#### `POST /api/v1/network/share-all`
+Marks existing safe/validated items in the local catalogue as `shareable: true` and immediately broadcasts updated catalogue counts to LAN peers (if any items changed). Never marks unvalidated MCPs, `fail`/`pending` skills, or expired memories as shareable.
+- **Optional Request Body**: `{"mcps": true, "skills": true, "roles": true, "memories": false}` *(all optional; `mcps`, `skills`, and `roles` default to `true`, while `memories` defaults to `false`)*.
+- **Response (`200 OK`)**: `{"mcps_updated", "skills_updated", "roles_updated", "memories_updated", "total_updated", "mcps_skipped", "skills_skipped", "memories_skipped", "shareable_mcps", "shareable_skills", "shareable_roles", "shareable_memories"}`.
 
 #### `GET /api/v1/audit`
 Returns append-only audit log entries newest-first (`?limit=100` by default).

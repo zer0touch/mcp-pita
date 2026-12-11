@@ -46,10 +46,16 @@ When `mcp-pita serve` binds to a non-loopback address (or whenever `--discover` 
 
 ### Multi-Host Convergence Rules ([`internal/network/autosync.go`](../internal/network/autosync.go))
 
-1. **Immediate Join & Periodic Sweep**: Joining peers wake `AutoSyncManager` immediately, and background sweeps run every `--sync-interval` (default `60s`) across both discovered LAN peers and saved `auto_sync: true` peers.
+1. **Immediate Join, Count-Change Wakeup & Periodic Sweep**: Joining peers (and live peers whose advertised `MCPCount`, `SkillCount`, `RoleCount`, or `MemoryCount` changes after CRUD, harness imports, or `share-all`) wake `AutoSyncManager` immediately, and background sweeps run every `--sync-interval` (default `60s`) across both discovered LAN peers and saved `auto_sync: true` peers.
 2. **Conflict-Safe Freshness & Zero Ping-Pong (`PreserveNewer`)**: Equal redacted content skips re-embedding and database writes completely; newer local edits (`local.UpdatedAt > remote.UpdatedAt`) are never overwritten by older peers.
 3. **Local Secret Preservation**: Pulling from peers preserves non-placeholder local `Env` / `Headers` credentials when a peer serves redacted `${KEY_NAME}` placeholders.
 4. **Zero-Trust Validation Preserved**: Every incoming skill still undergoes local `SHA-256` verification and 30-rule `validator.ValidateSkill` re-scanning regardless of remote verdicts.
+
+### Shareability Rules (`shareable`)
+
+- `/share/v1/*` only exports items marked `shareable: true` that also pass safety gates (`validated == true` for MCPs, `pass`/`warn` for skills, non-expired for memories).
+- `mcp add`, `skill add`, `skill import`, and harness imports (`POST /api/v1/harnesses/scan` / `mcp-pita harness scan --import`) default safe/validated items to `shareable: true` (opt out with `--no-share` or `"shareable": false`). Failing skills and unvalidated MCPs always stay private.
+- Existing private items can be promoted safely in bulk via `mcp-pita sync share-all`, `POST /api/v1/network/share-all`, or **Share All Validated Items** in the Web UI **Network** tab (`memories` remain private unless `--memories` / `{"memories": true}` is passed).
 
 ### CLI Discovery & Mesh Flags
 
@@ -59,6 +65,9 @@ mcp-pita sync discover --timeout 3s
 
 # Discover LAN hosts, pin them as auto-sync peers, and pull immediately
 mcp-pita sync discover --add --pull --token my-team-secret-token
+
+# Mark existing validated MCPs, pass/warn skills, and roles shareable on a host
+mcp-pita sync share-all
 
 # Fine-tune mesh settings on serve or ui
 mcp-pita serve --addr :8420 --token shared-secret --mesh-token shared-secret --sync-interval 30s

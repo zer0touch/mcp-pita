@@ -250,6 +250,154 @@ func (s *Server) handleNetworkMeshSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+type networkShareAllRequest struct {
+	MCPs     *bool `json:"mcps,omitempty"`
+	Skills   *bool `json:"skills,omitempty"`
+	Roles    *bool `json:"roles,omitempty"`
+	Memories *bool `json:"memories,omitempty"`
+}
+
+func (s *Server) handleNetworkShareAll(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStore(w) {
+		return
+	}
+	var req networkShareAllRequest
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	includeMCPs := req.MCPs == nil || *req.MCPs
+	includeSkills := req.Skills == nil || *req.Skills
+	includeRoles := req.Roles == nil || *req.Roles
+	includeMemories := req.Memories != nil && *req.Memories // default false to avoid unexpectedly sharing local memories
+
+	ctx := r.Context()
+	var (
+		mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated int
+		mcpsSkipped, skillsSkipped, memoriesSkipped               int
+		shareableMCPs, shareableSkills                            int
+		shareableRoles, shareableMemories                         int
+	)
+
+	allMCPs, err := s.cfg.Store.ListMCPs(ctx, models.MCPFilter{})
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list mcps: %v", err))
+		return
+	}
+	for _, m := range allMCPs {
+		if !m.Validated {
+			mcpsSkipped++
+			continue
+		}
+		if includeMCPs && !m.Shareable {
+			m.Shareable = true
+			if err := s.cfg.Store.UpsertMCP(ctx, &m); err != nil {
+				writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("share mcp %q: %v", m.Slug, err))
+				return
+			}
+			mcpsUpdated++
+		}
+		if m.Shareable {
+			shareableMCPs++
+		}
+	}
+
+	allSkills, err := s.cfg.Store.ListSkills(ctx, models.SkillFilter{})
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list skills: %v", err))
+		return
+	}
+	for _, sk := range allSkills {
+		safe := sk.ValidationStatus == models.StatusPass || sk.ValidationStatus == models.StatusWarn
+		if !safe {
+			skillsSkipped++
+			continue
+		}
+		if includeSkills && !sk.Shareable {
+			sk.Shareable = true
+			if err := s.cfg.Store.UpsertSkill(ctx, &sk); err != nil {
+				writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("share skill %q: %v", sk.Slug, err))
+				return
+			}
+			skillsUpdated++
+		}
+		if sk.Shareable {
+			shareableSkills++
+		}
+	}
+
+	allRoles, err := s.cfg.Store.ListRoles(ctx, models.RoleFilter{})
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list roles: %v", err))
+		return
+	}
+	for _, rl := range allRoles {
+		if includeRoles && !rl.Shareable {
+			rl.Shareable = true
+			if err := s.cfg.Store.UpsertRole(ctx, &rl); err != nil {
+				writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("share role %q: %v", rl.Slug, err))
+				return
+			}
+			rolesUpdated++
+		}
+		if rl.Shareable {
+			shareableRoles++
+		}
+	}
+
+	allMemories, err := s.cfg.Store.ListMemories(ctx, models.MemoryFilter{})
+	if err != nil {
+		writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("list memories: %v", err))
+		return
+	}
+	now := time.Now().UTC()
+	for _, mem := range allMemories {
+		expired := mem.ExpiresAt != nil && !mem.ExpiresAt.IsZero() && mem.ExpiresAt.Before(now)
+		if expired {
+			memoriesSkipped++
+			continue
+		}
+		if includeMemories && !mem.Shareable {
+			mem.Shareable = true
+			if err := s.cfg.Store.UpsertMemory(ctx, &mem); err != nil {
+				writeErrorJSON(w, http.StatusInternalServerError, fmt.Sprintf("share memory %q: %v", mem.Slug, err))
+				return
+			}
+			memoriesUpdated++
+		}
+		if mem.Shareable {
+			shareableMemories++
+		}
+	}
+
+	totalUpdated := mcpsUpdated + skillsUpdated + rolesUpdated + memoriesUpdated
+	if totalUpdated > 0 {
+		_ = s.cfg.Store.AppendAudit(
+			ctx,
+			"network_share_all",
+			"catalogue",
+			fmt.Sprintf("mcps=%d skills=%d roles=%d memories=%d", mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated),
+		)
+		s.cfg.Discovery.BroadcastNow(ctx)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mcps_updated":       mcpsUpdated,
+		"skills_updated":     skillsUpdated,
+		"roles_updated":      rolesUpdated,
+		"memories_updated":   memoriesUpdated,
+		"total_updated":      totalUpdated,
+		"mcps_skipped":       mcpsSkipped,
+		"skills_skipped":     skillsSkipped,
+		"memories_skipped":   memoriesSkipped,
+		"shareable_mcps":     shareableMCPs,
+		"shareable_skills":   shareableSkills,
+		"shareable_roles":    shareableRoles,
+		"shareable_memories": shareableMemories,
+	})
+}
+
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	if !s.requireStore(w) {
 		return

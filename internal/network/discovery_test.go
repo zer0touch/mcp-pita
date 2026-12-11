@@ -203,3 +203,106 @@ func TestDiscoveryServiceLoopbackPeerExchange(t *testing.T) {
 		t.Fatalf("expected discovery and expiry callbacks invoked, got disc=%d exp=%d", discLen, expLen)
 	}
 }
+
+func TestDiscoveryBroadcastNowAndCountChangeListener(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Nil receiver must safely no-op.
+	var nilSvc *DiscoveryService
+	nilSvc.BroadcastNow(ctx)
+
+	var (
+		mu      sync.Mutex
+		mcpCnt  int
+		skillCt int
+		events  []models.DiscoveredPeer
+	)
+
+	nodeB := NewDiscoveryService(DiscoveryConfig{
+		NodeID:           "node-b-counts",
+		NodeName:         "beta-counts",
+		HTTPPort:         18432,
+		ListenAddr:       "127.0.0.1:0",
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+		AnnounceInterval: 10 * time.Second,
+		PeerTTL:          15 * time.Second,
+		StatsFunc: func(context.Context) (int, int, int, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return mcpCnt, skillCt, 0, 0
+		},
+	})
+	if err := nodeB.Start(ctx); err != nil {
+		t.Fatalf("nodeB.Start error = %v", err)
+	}
+	defer func() { _ = nodeB.Stop() }()
+
+	nodeA := NewDiscoveryService(DiscoveryConfig{
+		NodeID:           "node-a-counts",
+		NodeName:         "alpha-counts",
+		HTTPPort:         18431,
+		ListenAddr:       "127.0.0.1:0",
+		PeerAddresses:    []string{nodeB.LocalUDPAddr()},
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+		AnnounceInterval: 10 * time.Second,
+		PeerTTL:          15 * time.Second,
+		OnPeerDiscovered: func(p models.DiscoveredPeer) {
+			mu.Lock()
+			events = append(events, p)
+			mu.Unlock()
+		},
+	})
+	if err := nodeA.Start(ctx); err != nil {
+		t.Fatalf("nodeA.Start error = %v", err)
+	}
+	defer func() { _ = nodeA.Stop() }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(events) == 0 {
+		mu.Unlock()
+		t.Fatal("expected initial peer discovery event")
+	}
+	mcpCnt = 2
+	skillCt = 5
+	before := len(events)
+	mu.Unlock()
+
+	nodeB.BroadcastNow(ctx)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n > before {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	mu.Lock()
+	after := len(events)
+	mu.Unlock()
+	if after <= before {
+		t.Fatalf("expected OnPeerDiscovered to re-fire after count change, before=%d after=%d", before, after)
+	}
+	peersA := nodeA.Peers()
+	if len(peersA) != 1 || peersA[0].MCPCount != 2 || peersA[0].SkillCount != 5 {
+		t.Fatalf("unexpected updated peer counts: %+v", peersA)
+	}
+}

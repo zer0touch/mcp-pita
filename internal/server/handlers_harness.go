@@ -29,6 +29,7 @@ type harnessScanRequest struct {
 	Scope      models.Scope `json:"scope"`
 	ProjectDir string       `json:"project_dir"`
 	Import     bool         `json:"import"`
+	Shareable  *bool        `json:"shareable,omitempty"`
 }
 
 func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +96,10 @@ func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
 	scanErrors := make([]string, 0)
 	mcpsImported := 0
 	skillsImported := 0
+	wantShareable := true
+	if req.Shareable != nil {
+		wantShareable = *req.Shareable
+	}
 
 	for _, adapter := range adapters {
 		scannedIDs = append(scannedIDs, adapter.ID())
@@ -114,9 +119,7 @@ func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
 				m.Name = m.Slug
 			}
 			validator.ValidateMCP(&m)
-			if !m.Validated {
-				m.Shareable = false
-			}
+			m.Shareable = wantShareable && m.Validated
 			if req.Import {
 				emb := s.embedder()
 				vec, embErr := emb.Embed(r.Context(), embeddings.TextForMCP(m))
@@ -146,6 +149,7 @@ func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
 			}
 			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
 			validator.ValidateSkill(&sk)
+			sk.Shareable = wantShareable && (sk.ValidationStatus == models.StatusPass || sk.ValidationStatus == models.StatusWarn)
 			if req.Import {
 				emb := s.embedder()
 				vec, embErr := emb.Embed(r.Context(), embeddings.TextForSkill(sk))
@@ -170,8 +174,11 @@ func (s *Server) handleScanHarnesses(w http.ResponseWriter, r *http.Request) {
 			r.Context(),
 			"harness_scan",
 			strings.Join(scannedIDs, ","),
-			fmt.Sprintf("scope=%s mcps_imported=%d skills_imported=%d", scope, mcpsImported, skillsImported),
+			fmt.Sprintf("scope=%s mcps_imported=%d skills_imported=%d shareable=%t", scope, mcpsImported, skillsImported, wantShareable),
 		)
+		if mcpsImported+skillsImported > 0 {
+			s.cfg.Discovery.BroadcastNow(r.Context())
+		}
 	}
 
 	msg := fmt.Sprintf("Scanned %d harness(es): discovered %d MCP(s) and %d skill(s)", len(scannedIDs), len(discoveredMCPs), len(discoveredSkills))

@@ -385,7 +385,7 @@ mcp-pita scanner status
 ```text
 mcp-pita harness list [--project <dir>]
 mcp-pita harness detect [--project <dir>]
-mcp-pita harness scan [--harness auto|all|<ids>] [--scope global|project] [--project <dir>] [--import]
+mcp-pita harness scan [--harness auto|all|<ids>] [--scope global|project] [--project <dir>] [--import] [--shareable=true] [--no-share]
 ```
 
 ### `orca` Commands
@@ -411,6 +411,7 @@ mcp-pita sync peer list
 mcp-pita sync peer remove <name-or-id>
 mcp-pita sync pull [<peer-name-or-url>] [--token <bearer-token>]   # pulls all saved peers when omitted
 mcp-pita sync discover [--timeout 3s] [--discover-port 8421] [--no-mdns] [--add] [--pull] [--token <bearer>]
+mcp-pita sync share-all [--no-mcps] [--no-skills] [--no-roles] [--memories]
 ```
 
 ### `serve`, `ui`, `mcp-stdio`, `version` & `help`

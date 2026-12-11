@@ -1636,11 +1636,15 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 		scopeStr   = string(models.ScopeGlobal)
 		projectDir = opts.ProjectDir
 		doImport   bool
+		shareable  = true
+		noShare    bool
 	)
 	fs.Var(&harnesses, "harness", "Target harness ID, 'auto', or 'all'")
 	fs.StringVar(&scopeStr, "scope", string(models.ScopeGlobal), "Scope (global|project)")
 	fs.StringVar(&projectDir, "project", opts.ProjectDir, "Project directory")
 	fs.BoolVar(&doImport, "import", false, "Import discovered MCPs & skills into catalogue")
+	fs.BoolVar(&shareable, "shareable", true, "Mark validated imported items as shareable for LAN/peer sync")
+	fs.BoolVar(&noShare, "no-share", false, "Keep imported items private (overrides --shareable)")
 
 	if err := fs.Parse(reorderFlags(args)); err != nil {
 		return 2
@@ -1701,6 +1705,7 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 	scanErrors := make([]string, 0)
 	mcpsImported := 0
 	skillsImported := 0
+	wantShareable := shareable && !noShare
 
 	for _, a := range adapters {
 		scannedIDs = append(scannedIDs, a.ID())
@@ -1717,9 +1722,7 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 				m.Name = m.Slug
 			}
 			validator.ValidateMCP(&m)
-			if !m.Validated {
-				m.Shareable = false
-			}
+			m.Shareable = wantShareable && m.Validated
 			if doImport {
 				vec, embErr := emb.Embed(ctx, embeddings.TextForMCP(m))
 				if embErr != nil {
@@ -1745,6 +1748,7 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 			}
 			sk.SHA256 = models.ComputeSkillSHA256(sk.Content, sk.Files)
 			validator.ValidateSkill(&sk)
+			sk.Shareable = wantShareable && (sk.ValidationStatus == models.StatusPass || sk.ValidationStatus == models.StatusWarn)
 			if doImport {
 				vec, embErr := emb.Embed(ctx, embeddings.TextForSkill(sk))
 				if embErr != nil {
@@ -1764,7 +1768,7 @@ func runHarnessScan(ctx context.Context, opts globalOptions, args []string, f *f
 	}
 
 	if doImport && len(scannedIDs) > 0 {
-		_ = st.AppendAudit(ctx, "harness_scan", strings.Join(scannedIDs, ","), fmt.Sprintf("scope=%s mcps_imported=%d skills_imported=%d", scope, mcpsImported, skillsImported))
+		_ = st.AppendAudit(ctx, "harness_scan", strings.Join(scannedIDs, ","), fmt.Sprintf("scope=%s mcps_imported=%d skills_imported=%d shareable=%t", scope, mcpsImported, skillsImported, wantShareable))
 	}
 
 	if opts.JSON {
@@ -1821,6 +1825,8 @@ func runSyncCmd(ctx context.Context, opts globalOptions, args []string, f *forma
 		return runSyncPullCmd(ctx, opts, args[1:], f)
 	case "discover":
 		return runSyncDiscoverCmd(ctx, opts, args[1:], f)
+	case "share-all":
+		return runSyncShareAllCmd(ctx, opts, args[1:], f)
 	default:
 		_, _ = fmt.Fprintf(f.err, "unknown sync subcommand %q\n", args[0])
 		printCommandHelp(f.err, "sync")
@@ -2179,6 +2185,168 @@ func runSyncDiscoverCmd(ctx context.Context, opts globalOptions, args []string, 
 	return 0
 }
 
+func runSyncShareAllCmd(ctx context.Context, opts globalOptions, args []string, f *formatter) int {
+	fs := newSubFlagSet("sync share-all", f.err)
+	var (
+		noMCPs          bool
+		noSkills        bool
+		noRoles         bool
+		includeMemories bool
+	)
+	fs.BoolVar(&noMCPs, "no-mcps", false, "Do not mark validated MCP servers as shareable")
+	fs.BoolVar(&noSkills, "no-skills", false, "Do not mark passed/warn skills as shareable")
+	fs.BoolVar(&noRoles, "no-roles", false, "Do not mark roles as shareable")
+	fs.BoolVar(&includeMemories, "memories", false, "Also mark non-expired memories as shareable")
+	if err := fs.Parse(reorderFlags(args)); err != nil {
+		return 2
+	}
+
+	st, err := openStore(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error opening store: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	includeMCPs := !noMCPs
+	includeSkills := !noSkills
+	includeRoles := !noRoles
+
+	var (
+		mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated int
+		mcpsSkipped, skillsSkipped, memoriesSkipped               int
+		shareableMCPs, shareableSkills                            int
+		shareableRoles, shareableMemories                         int
+	)
+
+	allMCPs, err := st.ListMCPs(ctx, models.MCPFilter{})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing mcps: %v\n", err)
+		return 1
+	}
+	for _, m := range allMCPs {
+		if !m.Validated {
+			mcpsSkipped++
+			continue
+		}
+		if includeMCPs && !m.Shareable {
+			m.Shareable = true
+			if err := st.UpsertMCP(ctx, &m); err != nil {
+				_, _ = fmt.Fprintf(f.err, "error sharing mcp %q: %v\n", m.Slug, err)
+				return 1
+			}
+			mcpsUpdated++
+		}
+		if m.Shareable {
+			shareableMCPs++
+		}
+	}
+
+	allSkills, err := st.ListSkills(ctx, models.SkillFilter{})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing skills: %v\n", err)
+		return 1
+	}
+	for _, sk := range allSkills {
+		safe := sk.ValidationStatus == models.StatusPass || sk.ValidationStatus == models.StatusWarn
+		if !safe {
+			skillsSkipped++
+			continue
+		}
+		if includeSkills && !sk.Shareable {
+			sk.Shareable = true
+			if err := st.UpsertSkill(ctx, &sk); err != nil {
+				_, _ = fmt.Fprintf(f.err, "error sharing skill %q: %v\n", sk.Slug, err)
+				return 1
+			}
+			skillsUpdated++
+		}
+		if sk.Shareable {
+			shareableSkills++
+		}
+	}
+
+	allRoles, err := st.ListRoles(ctx, models.RoleFilter{})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing roles: %v\n", err)
+		return 1
+	}
+	for _, rl := range allRoles {
+		if includeRoles && !rl.Shareable {
+			rl.Shareable = true
+			if err := st.UpsertRole(ctx, &rl); err != nil {
+				_, _ = fmt.Fprintf(f.err, "error sharing role %q: %v\n", rl.Slug, err)
+				return 1
+			}
+			rolesUpdated++
+		}
+		if rl.Shareable {
+			shareableRoles++
+		}
+	}
+
+	allMemories, err := st.ListMemories(ctx, models.MemoryFilter{})
+	if err != nil {
+		_, _ = fmt.Fprintf(f.err, "error listing memories: %v\n", err)
+		return 1
+	}
+	now := time.Now().UTC()
+	for _, mem := range allMemories {
+		expired := mem.ExpiresAt != nil && !mem.ExpiresAt.IsZero() && mem.ExpiresAt.Before(now)
+		if expired {
+			memoriesSkipped++
+			continue
+		}
+		if includeMemories && !mem.Shareable {
+			mem.Shareable = true
+			if err := st.UpsertMemory(ctx, &mem); err != nil {
+				_, _ = fmt.Fprintf(f.err, "error sharing memory %q: %v\n", mem.Slug, err)
+				return 1
+			}
+			memoriesUpdated++
+		}
+		if mem.Shareable {
+			shareableMemories++
+		}
+	}
+
+	totalUpdated := mcpsUpdated + skillsUpdated + rolesUpdated + memoriesUpdated
+	if totalUpdated > 0 {
+		_ = st.AppendAudit(
+			ctx,
+			"network_share_all",
+			"catalogue",
+			fmt.Sprintf("mcps=%d skills=%d roles=%d memories=%d", mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated),
+		)
+	}
+
+	if opts.JSON {
+		return writeJSONOut(f.out, map[string]any{
+			"mcps_updated":       mcpsUpdated,
+			"skills_updated":     skillsUpdated,
+			"roles_updated":      rolesUpdated,
+			"memories_updated":   memoriesUpdated,
+			"total_updated":      totalUpdated,
+			"mcps_skipped":       mcpsSkipped,
+			"skills_skipped":     skillsSkipped,
+			"memories_skipped":   memoriesSkipped,
+			"shareable_mcps":     shareableMCPs,
+			"shareable_skills":   shareableSkills,
+			"shareable_roles":    shareableRoles,
+			"shareable_memories": shareableMemories,
+		})
+	}
+
+	_, _ = fmt.Fprintf(f.out, "Marked shareable: %d MCP(s), %d skill(s), %d role(s), %d memory/ies (total updated: %d).\n",
+		mcpsUpdated, skillsUpdated, rolesUpdated, memoriesUpdated, totalUpdated)
+	_, _ = fmt.Fprintf(f.out, "Total shareable now: MCPs=%d Skills=%d Roles=%d Memories=%d\n",
+		shareableMCPs, shareableSkills, shareableRoles, shareableMemories)
+	if mcpsSkipped > 0 || skillsSkipped > 0 {
+		_, _ = fmt.Fprintf(f.out, "Kept private (unvalidated/blocked): %d MCP(s), %d skill(s).\n", mcpsSkipped, skillsSkipped)
+	}
+	return 0
+}
+
 // =========================================================================
 // `serve`, `ui`, and `mcp-stdio` Commands
 // =========================================================================
@@ -2313,11 +2481,39 @@ func runServeCmd(ctx context.Context, opts globalOptions, args []string, stdout,
 			StatsFunc: func(sCtx context.Context) (int, int, int, int) {
 				qCtx, cancel := context.WithTimeout(sCtx, 2*time.Second)
 				defer cancel()
-				stats, statsErr := st.Stats(qCtx)
-				if statsErr != nil {
+				mcps, mcpErr := st.ListMCPs(qCtx, models.MCPFilter{ValidatedOnly: true, ShareableOnly: true})
+				skills, skErr := st.ListSkills(qCtx, models.SkillFilter{ValidatedOnly: true, ShareableOnly: true})
+				roles, rlErr := st.ListRoles(qCtx, models.RoleFilter{ShareableOnly: true})
+				memories, memErr := st.ListMemories(qCtx, models.MemoryFilter{ShareableOnly: true})
+				if mcpErr != nil && skErr != nil && rlErr != nil && memErr != nil {
 					return 0, 0, 0, 0
 				}
-				return stats.ShareableMCPs, stats.ShareableSkills, stats.TotalRoles, stats.TotalMemories
+				validMCPs := 0
+				for _, m := range mcps {
+					if m.Validated && m.Shareable {
+						validMCPs++
+					}
+				}
+				safeSkills := 0
+				for _, sk := range skills {
+					if sk.Shareable && (sk.ValidationStatus == models.StatusPass || sk.ValidationStatus == models.StatusWarn) {
+						safeSkills++
+					}
+				}
+				shareRoles := 0
+				for _, r := range roles {
+					if r.Shareable {
+						shareRoles++
+					}
+				}
+				now := time.Now().UTC()
+				shareMems := 0
+				for _, mem := range memories {
+					if mem.Shareable && (mem.ExpiresAt == nil || mem.ExpiresAt.IsZero() || !mem.ExpiresAt.Before(now)) {
+						shareMems++
+					}
+				}
+				return validMCPs, safeSkills, shareRoles, shareMems
 			},
 		})
 		if discErr := discSvc.Start(ctx); discErr != nil {
@@ -2787,7 +2983,7 @@ Commands:
   scanner status                              Inspect embedded libghostty-vt & detected agent CLIs
   harness list|detect|scan                    Inspect & reverse-import across 13 coding harnesses (incl. orca)
   orca discover|projects|workspaces|configure Discover & configure Orca projects & workspaces
-  sync peer add|list|remove | pull | discover Share & auto-sync catalogues over LAN peers
+  sync peer|pull|discover|share-all          Share, discover & auto-sync catalogues over LAN peers
   serve                                       Start REST API, peer share server, /mcp, and Web UI
   ui                                          Launch Web UI server and open browser
   mcp-stdio                                   Run MCP JSON-RPC 2.0 server over stdio
@@ -2858,7 +3054,7 @@ Subcommands:
 Subcommands:
   list [--project dir]
   detect [--project dir]
-  scan [--harness auto|all|<id>] [--scope global|project] [--project dir] [--import]
+  scan [--harness auto|all|<id>] [--scope global|project] [--project dir] [--import] [--shareable=true] [--no-share]
 `)
 	case "orca":
 		_, _ = fmt.Fprint(w, `Usage: mcp-pita orca <subcommand> [flags]
@@ -2878,6 +3074,7 @@ Subcommands:
   peer remove <name-or-id>
   pull [<peer-name-or-url>] [--token ...]
   discover [--timeout 3s] [--discover-port 8421] [--no-mdns] [--add] [--pull] [--token ...]
+  share-all [--no-mcps] [--no-skills] [--no-roles] [--memories]
 `)
 	case "serve":
 		_, _ = fmt.Fprint(w, "Usage: mcp-pita serve [--addr :8420|ip[:port]] [--host ...] [--port ...] [--token ...] [--allow-install] [--node-name ...] [--discover|--no-discover] [--discover-port 8421] [--no-mdns] [--auto-sync|--no-auto-sync] [--sync-interval 60s] [--mesh-token ...]\n")

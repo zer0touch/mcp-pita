@@ -267,3 +267,141 @@ func TestAutoSyncMeshTwoHostsConvergeAndProtectNewer(t *testing.T) {
 		t.Fatalf("unexpected discovered peer URL: %q", meshSt.DiscoveredPeers[0].URL)
 	}
 }
+
+func TestAutoSyncCountChangeWakeupAndSavedPeerDiscoveryStatus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stA := openTestStore(t)
+	stB := openTestStore(t)
+	defer func() { _ = stA.Close(); _ = stB.Close() }()
+
+	srvA, portA := newShareTestHTTPServer(stA, "wake-host-a")
+	defer srvA.Close()
+	srvB, portB := newShareTestHTTPServer(stB, "wake-host-b")
+	defer srvB.Close()
+
+	shareCountStats := func(st *store.Store) func(context.Context) (int, int, int, int) {
+		return func(ctx context.Context) (int, int, int, int) {
+			skills, _ := st.ListSkills(ctx, models.SkillFilter{ValidatedOnly: true, ShareableOnly: true})
+			return 0, len(skills), 0, 0
+		}
+	}
+
+	discB := NewDiscoveryService(DiscoveryConfig{
+		NodeID:           "wake-node-b",
+		NodeName:         "wake-host-b",
+		HTTPPort:         portB,
+		ListenAddr:       "127.0.0.1:0",
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+		AnnounceInterval: 30 * time.Second,
+		PeerTTL:          60 * time.Second,
+		StatsFunc:        shareCountStats(stB),
+	})
+	if err := discB.Start(ctx); err != nil {
+		t.Fatalf("discB.Start error = %v", err)
+	}
+	defer func() { _ = discB.Stop() }()
+
+	discA := NewDiscoveryService(DiscoveryConfig{
+		NodeID:           "wake-node-a",
+		NodeName:         "wake-host-a",
+		HTTPPort:         portA,
+		ListenAddr:       "127.0.0.1:0",
+		PeerAddresses:    []string{discB.LocalUDPAddr()},
+		DisableMulticast: true,
+		DisableBroadcast: true,
+		DisableMDNS:      true,
+		AnnounceInterval: 30 * time.Second,
+		PeerTTL:          60 * time.Second,
+		StatsFunc:        shareCountStats(stA),
+	})
+	if err := discA.Start(ctx); err != nil {
+		t.Fatalf("discA.Start error = %v", err)
+	}
+	defer func() { _ = discA.Stop() }()
+
+	mgrA := NewAutoSyncManager(AutoSyncConfig{
+		Store:          stA,
+		Discovery:      discA,
+		Interval:       30 * time.Second,
+		SyncDiscovered: true,
+		SyncSavedAuto:  true,
+		SelfURLs:       []string{srvA.URL},
+	})
+	if err := mgrA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer mgrA.Stop()
+
+	// Wait for initial discovery with 0 shareable skills.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && len(discA.Peers()) == 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(discA.Peers()) != 1 {
+		t.Fatalf("expected discA to discover discB, got %+v", discA.Peers())
+	}
+
+	// Host B shares a new skill and broadcasts immediately; Host A must wake and sync it.
+	skill1 := models.Skill{
+		Slug:      "newly-shared-skill",
+		Name:      "Newly Shared Skill",
+		Version:   "1.0.0",
+		Content:   "---\nname: newly-shared-skill\ndescription: Shared after discovery\n---\nEcho ok.\n",
+		Shareable: true,
+	}
+	validator.ValidateSkill(&skill1)
+	if err := stB.UpsertSkill(ctx, &skill1); err != nil {
+		t.Fatal(err)
+	}
+	discB.BroadcastNow(ctx)
+
+	deadline = time.Now().Add(4 * time.Second)
+	synced := false
+	for time.Now().Before(deadline) {
+		if _, err := stA.GetSkillBySlug(ctx, "newly-shared-skill"); err == nil {
+			synced = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !synced {
+		t.Fatalf("expected mgrA to wake on count change and pull newly-shared-skill; peers=%+v", discA.Peers())
+	}
+
+	// Pin discB's URL as a saved peer and share a second skill on Host B.
+	// Calling SyncNow runs SyncSavedAuto first; it must still update the discovered peer's status.
+	peersA := discA.Peers()
+	if err := stA.AddPeer(ctx, &models.SyncPeer{
+		Name:     "pinned-wake-b",
+		URL:      peersA[0].URL,
+		AutoSync: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	skill2 := models.Skill{
+		Slug:      "saved-peer-status-skill",
+		Name:      "Saved Peer Status Skill",
+		Version:   "1.0.0",
+		Content:   "---\nname: saved-peer-status-skill\ndescription: Triggers saved sync path\n---\nCheck status.\n",
+		Shareable: true,
+	}
+	validator.ValidateSkill(&skill2)
+	if err := stB.UpsertSkill(ctx, &skill2); err != nil {
+		t.Fatal(err)
+	}
+
+	discA.UpdatePeerSyncStatus("wake-node-b", time.Now().Add(-time.Hour).UTC(), "stale-before-saved-sync")
+
+	res := mgrA.SyncNow(ctx)
+	if res.SyncedPeers != 1 || len(res.Results) != 1 || res.Results[0].SkillsAdded != 1 {
+		t.Fatalf("expected SyncedPeers == 1 and SkillsAdded == 1, got %+v", res)
+	}
+	updatedPeers := discA.Peers()
+	if len(updatedPeers) != 1 || updatedPeers[0].LastSyncStatus != "ok" || updatedPeers[0].LastSyncAt == nil {
+		t.Fatalf("expected SyncSavedAuto to update discovered peer status to ok, got %+v", updatedPeers)
+	}
+}

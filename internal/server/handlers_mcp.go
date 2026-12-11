@@ -78,6 +78,7 @@ func (s *Server) handleCreateMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.cfg.Store.AppendAudit(r.Context(), "mcp_upsert", m.Slug, fmt.Sprintf("transport=%s validated=%t", m.Transport, m.Validated))
+	s.cfg.Discovery.BroadcastNow(r.Context())
 
 	writeJSON(w, http.StatusCreated, m)
 }
@@ -147,6 +148,7 @@ func (s *Server) handleUpdateMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.cfg.Store.AppendAudit(r.Context(), "mcp_update", m.Slug, fmt.Sprintf("transport=%s validated=%t", m.Transport, m.Validated))
+	s.cfg.Discovery.BroadcastNow(r.Context())
 
 	writeJSON(w, http.StatusOK, m)
 }

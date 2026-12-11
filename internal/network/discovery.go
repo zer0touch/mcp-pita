@@ -294,6 +294,26 @@ func (s *DiscoveryService) Probe(ctx context.Context) error {
 	return nil
 }
 
+// BroadcastNow immediately announces local presence and catalogue counts over UDP and mDNS.
+func (s *DiscoveryService) BroadcastNow(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.RLock()
+	running := s.running
+	s.mu.RUnlock()
+	if !running {
+		return
+	}
+	s.sendAnnounce(ctx, nil)
+	if !s.cfg.DisableMDNS {
+		s.sendMDNSAnnounce(ctx)
+	}
+}
+
 // Scan sends an active probe, waits up to timeout for peers to respond, and returns the live peer list.
 func (s *DiscoveryService) Scan(ctx context.Context, timeout time.Duration) ([]models.DiscoveredPeer, error) {
 	if timeout <= 0 {
@@ -577,7 +597,11 @@ func (s *DiscoveryService) upsertDiscoveredPeer(pkt lanBeacon, srcIP, method str
 	listeners = append([]func(models.DiscoveredPeer){}, s.discoveredC...)
 	s.mu.Unlock()
 
-	if !exists || existing.URL != peerOut.URL {
+	countsChanged := exists && (existing.MCPCount != peerOut.MCPCount ||
+		existing.SkillCount != peerOut.SkillCount ||
+		existing.RoleCount != peerOut.RoleCount ||
+		existing.MemoryCount != peerOut.MemoryCount)
+	if !exists || existing.URL != peerOut.URL || countsChanged {
 		for _, fn := range listeners {
 			fn(peerOut)
 		}
